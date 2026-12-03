@@ -24,6 +24,6 @@ Post-processing, on a file that is already playable (M3):
     postprocess - the three of them in sequence, one directory per clip
 """
 
-__version__ = "0.0.1"
+__version__ = "1.0.0"
 
 __all__ = ["__version__"]

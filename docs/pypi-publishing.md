@@ -19,7 +19,7 @@ owner 在 [#24 的 review](https://github.com/amyteq/at_wxclip/pull/24#discussio
 3. **作者**：`authors = [{ name = "Harry Sun", email = "harrysun2006@gmail.com" }]`，名字和邮箱都会显示在 PyPI 页面上。
 4. **mitmproxy 是默认依赖。** 它在 `dependencies` 里，`pip install wx-dlh` 一条命令就能 `capture`，不再有 `[proxy]` extra。这推翻了原来的「运行时零依赖」，新的取舍是「运行时依赖只有 mitmproxy 一个」，记在 `docs/development-plan.md`「技术选型」表下面。
 5. **边界与措辞**：`AGENTS.md` 的 Boundaries 原样适用，README 末尾「说明」那段就按现在的写法随 PyPI 页面公开。README 里的相对链接（`docs/…`）在 PyPI 上点不开，这一点接受；写给 PyPI 读者看的新内容用纯文本或绝对链接。
-6. **第一版是 `0.1.0`。** 仓库里现在还是 `0.0.1`，发版那次再改（见「每次发版」第 1 步）。版本号只在 `wx_dlh/__init__.py` 里改，`pyproject.toml` 从那里读。
+6. **首个发布版本为 `1.0.0`**，由 [m0 发布协调工单 #35](https://github.com/amyteq/at_wxclip/issues/35) 确认。包元数据、命令行和面板都读取 `wx_dlh/__init__.py` 中的 `__version__`。
 
 ## 开源那天要做的
 
@@ -33,8 +33,8 @@ owner 在 [#24 的 review](https://github.com/amyteq/at_wxclip/pull/24#discussio
 4. **开 donation**：先选平台，再在两处挂上链接。
    - 平台还没定。GitHub Sponsors 要先用个人账号申请开通、填好收款信息；也可以用 Ko-fi、Buy Me a Coffee、Liberapay，或者任意一个收款页面的 URL。
    - `.github/FUNDING.yml`：仓库页面上就会出现 Sponsor 按钮。格式见 [GitHub 文档](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/displaying-a-sponsor-button-in-your-repository)，例如 `github: [harrysun2006]`，或 `custom: ["<收款页 URL>"]`。
-   - `pyproject.toml` 的 `[project.urls]` 加一行 `Funding = "<同一个 URL>"`，PyPI 页面左栏会显示它。改了 `pyproject.toml` 就要发新版本才会生效，所以最好在发 `0.1.0` 之前加好。
-5. **做下一节的「一次性准备」**，然后按「每次发版」发 `0.1.0`。
+   - `pyproject.toml` 的 `[project.urls]` 加一行 `Funding = "<同一个 URL>"`，PyPI 页面左栏会显示它。改了 `pyproject.toml` 就要发新版本才会生效，所以最好在发 `1.0.0` 之前加好。
+5. **做下一节的「一次性准备」**，然后按「每次发版」发 `1.0.0`。
 
 ## 已经配好的
 
@@ -119,7 +119,7 @@ jobs:
 ```bash
 git switch main && git pull && git status       # 工作区要干净
 make lint test
-# 改版本号：只改 wx_dlh/__init__.py 里的 __version__，单独提交
+python -m wx_dlh --version                      # 首次发布应输出 wx-dlh 1.0.0
 rm -rf dist && uv build                         # dist/wx_dlh-<版本>.tar.gz 和 dist/wx_dlh-<版本>-py3-none-any.whl
 tar tzf dist/*.tar.gz                           # 只该有 wx_dlh/ web/ tests/ scripts/ tools/check-inject.mjs README.md LICENSE pyproject.toml PKG-INFO .gitignore
 unzip -l dist/*.whl                             # 必须有 wx_dlh/_web/inject.js、dashboard.* 和 licenses/LICENSE
@@ -148,20 +148,20 @@ UV_PUBLISH_TOKEN=<TestPyPI 的 token> uv publish --publish-url https://test.pypi
 
 ```bash
 cd "$(mktemp -d)" && python3.11 -m venv .venv
-.venv/bin/pip install -i https://test.pypi.org/simple/ --extra-index-url https://pypi.org/simple/ wx-dlh
+.venv/bin/pip install -i https://test.pypi.org/simple/ --extra-index-url https://pypi.org/simple/ "wx-dlh==1.0.0"
 .venv/bin/wx-dlh --version
 ```
 
 ### 3. 正式发布
 
 ```bash
-git tag -a v0.1.0 -m "wx-dlh 0.1.0" && git push origin v0.1.0
-gh release create v0.1.0 --generate-notes      # 触发 release.yml → PyPI（pypi 环境放行后）
+git tag -a v1.0.0 -m "wx-dlh 1.0.0" && git push origin v1.0.0
+gh release create v1.0.0 --generate-notes      # 触发 release.yml → PyPI（pypi 环境放行后）
 ```
 
 不用 workflow 的话：`UV_PUBLISH_TOKEN=<PyPI 的 token> uv publish dist/*`。
 
-发完在干净环境里 `pip install "wx-dlh==0.1.0"` 装一次确认。
+发完在干净环境里 `pip install "wx-dlh==1.0.0"` 装一次确认。
 
 **PyPI 上的版本号不能复用。** 传错了不能删了重传同一个号，只能 [yank](https://docs.pypi.org/project-management/yanking/)（之后 `pip install wx-dlh` 默认不再选它，钉了版本号的人仍能装到），再发下一个版本。
 
