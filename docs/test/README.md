@@ -6,8 +6,8 @@
 
 | 文件 | 内容 |
 |---|---|
-| `at-review-pr.md` | `at-review-pr` skill 的离线验证：启动形态与 flag 核对、参数与循环场景矩阵、仓库检查 |
-| `at-refine-issue.md` | `at-refine-issue` skill 的离线验证：字节前缀判定、AC 列表逐字节比对、目标解析与 marker 采纳场景 |
+| [at-review-pr.md](at-review-pr.md) | `at-review-pr` skill 的离线验证：启动形态与 flag 核对、参数与循环场景矩阵、仓库检查 |
+| [at-refine-issue.md](at-refine-issue.md) | `at-refine-issue` skill 的离线验证：字节前缀判定、AC 列表逐字节比对、目标解析与 marker 采纳场景 |
 
 ## 两个 skill 确实被 harness 发现（AC1）
 
