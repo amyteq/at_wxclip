@@ -20,9 +20,10 @@
             改在它从 res.wx.qq.com 加载的解密脚本前面加钩子
         │
         ▼
-③ 注入脚本 hook window.WeixinJSBridge.invoke，从 JSAPI 响应里取出每条
+③ 网页脚本 hook window.WeixinJSBridge.invoke，从 JSAPI 响应里取出每条
    media[] 的 url + url_token、decode_key、file_size、描述、作者
    （实测一次 capture 带 8 条，不是一条；参考实现只取 media[0]）
+   解密 Worker 的钩子从 CUT 消息里取单个视频的链接、decode_key 和文件大小
         │
         ▼
 ④ 回传给 wx-dlh：POST 同源的 /__wx-dlh/capture，代理拦下，不转发上游
@@ -42,7 +43,7 @@
 ### 三个容易搞错的地方
 
 1. **decoder 不是「解析真实下载地址」，而是解密已下载文件的头部。** 下载地址本身不需要解析，它就是 JSAPI 响应里的 `url + url_token`；`decrypt.js` 只负责用 `decode_key` 生成 keystream。项目介绍讨论里「再经过 decoder 来解析出真实的下载地址」这句话与参考实现的代码不一致，以代码为准。
-2. **只被动抓 URL 是不够的。** `decode_key` 不出现在任何网络请求里，只出现在 `WeixinJSBridge` 的 JSAPI 响应中，所以参考实现要注入脚本去 hook 它。拿到 URL 却没有 `decode_key`，下载到的文件前 128 KiB 是密文，播不了。
+2. **只被动抓 URL 是不够的。** 网页脚本从 `WeixinJSBridge` 的 JSAPI 响应里读 `decode_key`，解密 Worker 的钩子从 `CUT` 消息里读它。拿到 URL 却没有 `decode_key`，下载到的文件前 128 KiB 是密文，播不了。
 3. **`decode_key` 全程当字符串传。** 它是 64 位整数，wasm 侧签名是 `std::string`；一旦被当成 JS number 解析就会丢精度，keystream 完全不同而且不会报错。实测 `13835058055282163712` 与其 number 化后的 `13835058055282164000` 生成的 keystream 毫无关系。
 
 ## 技术栈
@@ -133,7 +134,7 @@ wx-dlh decrypt <file> --key <decode_key>     # 只对已下载的密文重跑解
 
 ### 面板（浏览器里挑）
 
-一次 capture 会带回整屏 feed（实测 8 条），命令行里只能靠 `--index` 猜编号；面板就是为这件事来的 —— 一眼看完再点哪条：
+网页一次 capture 会带回整屏 feed（实测 8 条），用命令行得靠 `--index` 猜编号。面板上可以看完再点要下载的那条。
 
 ```bash
 .venv/bin/python -m wx_dlh serve            # 默认 http://127.0.0.1:8080

@@ -187,12 +187,10 @@ class Dashboard:
     # -- what was captured ---------------------------------------------------------------
 
     def media(self) -> list[Media]:
-        """Every captured clip, newest capture first, one entry per clip.
+        """Captured media, newest capture first, one entry per bare `url` including the host.
 
-        Identity is the bare `url`, as in `pipeline`: `url_token` is reissued on every
-        capture of the same clip, so the copy worth keeping is the freshest one - an older
-        entry's token may well have expired. Hence newest log first and newest capture
-        event first within a log.
+        Each capture gets a fresh `url_token` and older tokens can expire, so we read
+        the newest log first and the newest capture first within each log.
 
         Inside one event the order is left alone, because that is the feed order the
         operator saw in WeChat and the numbering `wx-dlh download --index` uses. Reversing

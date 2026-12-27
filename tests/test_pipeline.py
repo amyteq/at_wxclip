@@ -1,6 +1,7 @@
 """Choosing what to download out of a capture, and doing it off the proxy's event loop."""
 
 import json
+import threading
 from pathlib import Path
 
 import pytest
@@ -93,6 +94,36 @@ def test_an_index_past_the_end_downloads_nothing_and_says_so(tmp_path):
 def test_all_takes_every_entry(tmp_path):
     _, recorder = run_once(tmp_path, capture_event(count=8), all_media=True, stop_after=0)
     assert len(recorder.calls) == 8
+
+
+def test_all_takes_every_entry_even_with_the_default_count(tmp_path):
+    _, recorder = run_once(tmp_path, capture_event(count=3), all_media=True)
+    assert len(recorder.calls) == 3
+
+
+@pytest.mark.parametrize(
+    ("stop_after", "fail_first", "expected_files"),
+    [(1, False, 1), (1, True, 1), (2, False, 2), (0, False, 3)],
+)
+def test_count_limits_queued_worker_downloads(tmp_path, stop_after, fail_first, expected_files):
+    queued = threading.Event()
+    recorder = Recorder()
+
+    def download(url, dest, **kw):
+        assert queued.wait(timeout=5)
+        recorder.fail = fail_first and not recorder.calls
+        return recorder(url, dest, **kw)
+
+    runner = CaptureRunner(tmp_path, download=download, stop_after=stop_after)
+    for n in range(3):
+        event = {"kind": "capture", "api": "decrypt-worker:CUT", "media": [media_payload(n)]}
+        runner.on_event(parse_event(json.dumps(event)))
+    queued.set()
+    runner.close()
+
+    assert len(recorder.calls) == expected_files + int(fail_first)
+    assert len(runner.failures) == int(fail_first)
+    assert len(runner.results) == expected_files
 
 
 def test_the_same_clip_is_not_downloaded_twice_across_captures(tmp_path):

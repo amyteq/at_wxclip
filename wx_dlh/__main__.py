@@ -356,8 +356,9 @@ def build_parser(defaults: Settings | None = None) -> argparse.ArgumentParser:
         help="inject, capture, download and decrypt in one go",
         description=(
             "Runs the proxy and, the moment the hook script reports a media response, "
-            "downloads and decrypts it. Stops once it has --count files. A capture event "
-            "carries the whole visible feed, so --index picks which entry of it to take."
+            "downloads and decrypts it. Stops the proxy after --count files. "
+            "Use --index to pick a clip from a page capture. Worker captures contain "
+            "one clip each, so --index values above 0 skip them."
         ),
     )
     _add_proxy_options(capture, defaults)

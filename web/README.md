@@ -2,7 +2,7 @@
 
 两件事：注入脚本（网页用一个，解密 Worker 用一个），和 M2 起的 dashboard（keystream 自 M1 起在 Python 侧）。注意这里的职责和讨论里的描述不一样，见 `docs/project-background.md`：
 
-1. **注入脚本（hook script）** —— `inject.js`，由代理注入到视频号 H5 页面里，hook `window.WeixinJSBridge.invoke`，从 JSAPI 响应里取出**每一条** `media[]` 的 `url + url_token`、`decode_key`、`file_size`，回传给 wx-dlh（实测一次 8 条；参考实现只取 `media[0]`，选哪一条由 `wx-dlh capture --index/--all` 决定）。**`decode_key` 只在这里拿得到**，被动抓请求是抓不到的。参考实现见 `electron/proxyServer.js` 里的 `injection_script`。
+1. 代理把网页注入脚本 `inject.js` 加到视频号 H5 页面里。脚本 hook `window.WeixinJSBridge.invoke`，从 JSAPI 响应里取出每一条 `media[]` 的 `url + url_token`、`decode_key`、`file_size`，回传给 wx-dlh（实测一次 8 条，参考实现只取 `media[0]`，选哪一条由 `wx-dlh capture --index/--all` 决定）。被动抓视频请求拿不到 `decode_key`。参考实现见 `electron/proxyServer.js` 里的 `injection_script`。
 
    实现上和参考实现有意不同的三点：脚本与回传都走**页面同源**的 `/__wx-dlh/*`（代理自己应答）；`decode_key` 用正则从响应**原文**里抠出来，绝不经过 `JSON.parse`（裸数字会静默变 float）；不靠 `err_msg` 筛选媒体响应，而是记录每一次 `invoke` 的 `err_msg`，靠响应里有没有 `decode_key` 判断 —— M0 之后已经知道 Linux 上是 `finderH5ExtTransfer` + `H5ExtTransfer:ok`（见 `evals/jsapi-response-linux-20260911.md`），但这条判据不改：它不依赖任何一个客户端的字符串。
 

@@ -32,14 +32,16 @@ M0 在 Linux 上的教训：`update-ca-trust` 成功、`certutil` 成功、证�
 
 有的客户端里视频号页面不是网页，而是微信自带的本地包（liteapp，macOS 微信 4.2.1 就是）。这时没有 HTML 经过代理，也没有 `WeixinJSBridge`，上表第 2、3 关的证据永远不会出现，**不能据此判失败**。
 
-**先认出是哪一种：** 打开视频号之后，`traffic-*.jsonl` 里没有 `channels.weixin.qq.com` 的 `text/html` 条目，却有 `res.wx.qq.com` 的 `…/decrypt-video-core/<版本号>/worker_release.js`，就是 liteapp。两样都有的按网页客户端判，用上表。
+装 CA 前先按主机名看第 1 关。`tls_failed_client` 能说明请求到了代理，但没有请求路径，这时还分不出客户端类型。装好 CA、重启微信后再打开视频号，四关和最后的播放结果都看这一次。
+
+第 2 关确认信任后，再根据 `traffic-*.jsonl` 里的响应判断客户端类型。只要有 `channels.weixin.qq.com` 的 `text/html` 响应，就按网页客户端判，用上表。没有这个响应，却有 `res.wx.qq.com` 的 `…/decrypt-video-core/<版本号>/worker_release.js`，就是 liteapp。
 
 代理会在这个解密脚本前面加上 `web/worker-hook.js`，四关改看它：
 
 | # | 关 | 怎么看 | 什么算过 |
 |---|---|--------|----------|
-| 1 | **路由** | `captures/traffic-*.jsonl` | 出现上面那条 `worker_release.js` |
-| 2 | **信任** | 同上 | 那条的 `status` 是 200、`injected` 是 `true`（= 拿到了明文并改写），且没有 `res.wx.qq.com` 的 `tls_failed_client` |
+| 1 | **路由** | `captures/traffic-*.jsonl` | 打开视频号后出现 `res.wx.qq.com` 或 `channels.weixin.qq.com` 的条目，`tls_failed_client` 也算 |
+| 2 | **信任** | 同上 | 这次打开视频号时，`res.wx.qq.com` 没有 `tls_failed_client`，且上述 `worker_release.js` 的 `status` 是 200、`injected` 是 `true` |
 | 3 | **注入** | `captures/captures-*.jsonl` | 有 `kind` 为 `probe` 的事件，`payload.worker` 是 `true`，`page_url` 是 `worker:blob:`（= 改写后的脚本真的跑了，也回传得回来）。纪律 4 说的是网页里的 `probe`，不管这一条 |
 | 4 | **抓取** | 同上 | 有 `api` 为 `decrypt-worker:CUT` 的 `capture` 事件，带链接和 `decode_key` |
 
@@ -47,15 +49,16 @@ M0 在 Linux 上的教训：`update-ca-trust` 成功、`certutil` 成功、证�
 
 - 微信会预加载，没点开的视频也会被抓到；记录里没有标题和作者，文件名是 `video-<摘要>.mp4`。要拿画面核对是哪一条，别默认第 0 条。
 - 每次打开视频号会起好几个 Worker，各发一条 `probe`，条数多不是问题。
+- 重启 `wx-dlh proxy` 或 `wx-dlh capture` 后，关掉视频号再打开。每个 Worker 只在启动时发一次 `probe`，同一个视频也只报一次。
 - 每条 `capture` 只有一个视频，所以 `wx-dlh capture --index` 大于 0 时抓不到它们；`wx-dlh download --from-capture --index` 数的是整份日志，不受影响。
 
 ### 收尾
 
-两种客户端都一样，四关都过之后端到端收尾：
+两种客户端都一样，四关都过之后，下载这次抓到的视频，确认文件能播放，视频是 H.264，音频是 AAC。
 
 ```bash
 wx-dlh download --from-capture --index 0     # 直连下载 + 解密
-ffprobe <file>                               # 认得出 h264/aac 就是真的过了
+ffprobe <file>                               # 核对视频和音频编码
 ```
 
 ### 四条判定纪律
@@ -153,7 +156,7 @@ sudo security add-trusted-cert -d -r trustRoot \
 ### 待回答的问题
 
 1. **系统代理对 WeChat 主进程生效吗？**（第 1 关）macOS 的 `networksetup` 设的是系统级 HTTP 代理，一般 CFNetwork 的应用都认，但 WeChat 自己的网络栈认不认要实测。
-2. **视频号 webview 走不走系统代理？** 这是 Linux 上翻车的那一条，macOS 上必须单独确认 —— 别因为「主进程进来了」就以为 webview 也进来了。看第 1 关里有没有 `channels.weixin.qq.com`，不是有没有流量。
+2. **视频号走不走系统代理？** 只看到主进程的流量还不够。第 1 关看有没有 `channels.weixin.qq.com` 的条目，liteapp 也可以看 `res.wx.qq.com`。这两个主机的 `tls_failed_client` 都算请求到了代理。
 3. **webview 查不查系统钥匙串？** 同 Windows 第 4 问。查 → `add-trusted-cert` 就够了；不查 → 要找 macOS 上给 webview 加 Chromium switch 的办法。
 4. **`err_msg` 与 `decode_key` 的形态。** 参考实现的注释说 macOS 是 `finderH5ExtTransfer:ok`。实测确认，脱敏样本进 `evals/`。
 5. **Apple Silicon / Intel 有没有差别**，以及 WeChat 版本号 —— 一并记下来，这类结论会随版本漂。

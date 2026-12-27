@@ -146,8 +146,8 @@ SDK 是第一选择，但它**装不进同一个 venv**：`anthropic>=1` 要 htt
 这几条是 M1 写下载与 capture 时定的：
 
 - **`.part` 里存的是已解密的字节**，不是密文。所以续传时 `HeadDecryptor` 要用文件里已有的长度作为 keystream 偏移；写成从 0 开始会得到一个大小正确、播起来是雪花的文件，而且不报错。
-- **`media[]` 的选择权交给操作者**：一次 capture 带整屏 feed（实测 8 条），只有人知道刚才播的是哪一个。默认跟参考实现一样取 `media[0]`，`--index` / `--all` 覆盖其余情况。
-- **去重按裸 `url`，不按 `download_url`**：`url_token` 每次 capture 都换一份，拿全地址去重等于不去重，同一个视频会随着滚动被反复下载。文件名里的摘要同理，用裸 `url` 算。
+- **`media[]` 的选择权交给操作者**：网页一次 capture 带整屏 feed（实测 8 条），只有人知道刚才播的是哪一个。默认跟参考实现一样取 `media[0]`，`--index` / `--all` 覆盖其余情况。
+- `wx-dlh capture` 按 `url` 的路径和查询串去重。同一个视频，网页和解密 Worker 报的主机名可能不同，`url_token` 也会变。文件名里的摘要仍用含主机名的裸 `url` 算。
 - **下载默认直连 CDN**。抓取代理负责获取 URL 和 `decode_key`。只有在进程环境里把 `WX_DLH_OUTBOUND_PROXY` 设为非空的 HTTP 代理地址，下载器才会使用出站代理。UA 用桌面版 Chrome 那串，和参考实现一致。
 - **`wx-dlh capture` 抓够就自己停**：`proxy.run()` 多了一个 `on_ready`，把一个线程安全的 stop 交给调用方；下载在单独的工作线程上跑，抓够 `--count` 个就从那里把代理关掉。
 
