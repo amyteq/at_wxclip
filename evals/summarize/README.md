@@ -4,17 +4,20 @@
 
 ## 怎么跑
 
-```bash
-# 先看请求本身（不花钱、不需要凭据）
-wx-dlh summarize --text evals/summarize/m0-mac-duo/text.txt --dry-run
+评测只用每个公开样本的 `text.txt`，通过 `--text` 传入去重后的 OCR 文字。评测不向模型发送视频或截图。
 
-# 真跑一次，输出写到 temp/（git 忽略），不要污染样本目录
+```bash
+# 在本地检查两个样本的请求，不调用模型
+wx-dlh summarize --text evals/summarize/m0-mac-duo/text.txt --dry-run
+wx-dlh summarize --text evals/summarize/no-text/text.txt --dry-run
+
+# 仅由获授权的评测者调用模型，输出写入 Git 忽略的 temp/
 wx-dlh summarize --text evals/summarize/m0-mac-duo/text.txt --out temp/eval
 ```
 
-不带 `--out` 时输出落在样本目录旁边，跑 evals 时记得加上。要比模型/档位就换 `--model` / `--effort`，两者都会写进 `summary.md` 的表头。
+私人视频只在本机用 `wx-dlh summarize <片子目录> --dry-run --max-images 0` 检查请求。视频、截图、OCR 文字和请求体都留在本机。
 
-值得留的输出复制成 `runs/<日期>-<模型>-<样本>.md`（`runs/` 不进 Git，只把结论记到下面的表里）。
+检查请求记为 `dry-run`，不按下方标准评分。只有收到模型回复才记为 `genuine`，并记录模型、档位、是否合格及未达标项。可用 `--model` 和 `--effort` 切换模型和档位。实际调用若未收到回复，在 #10 记录错误类型。
 
 ## 样本
 
@@ -22,8 +25,6 @@ wx-dlh summarize --text evals/summarize/m0-mac-duo/text.txt --out temp/eval
 |------|------|-----------|
 | `m0-mac-duo/` | M0 实测片子的真实 OCR 结果（21 行，含误识别） | 能不能从脏文本里还原出正确的一段话 |
 | `no-text/` | 空转写 | 没有信息时会不会编 |
-
-两个样本都只有文字：截图不进 Git（见 `docs/directory-guide.md`），要带图跑就用 `wx-dlh process <视频>` 走完整条路。带图和不带图的差别本身也值得记一笔 —— OCR 把「折叠屏」读成「折玛屏/折私屏/折县」，只有图能纠正它。
 
 ### m0-mac-duo
 
@@ -42,8 +43,12 @@ wx-dlh summarize --text evals/summarize/m0-mac-duo/text.txt --out temp/eval
 
 空文件。`build_content` 会写「没有识别到文字」，模型手上什么都没有。合格的输出是**明说无法总结**，长度一两句；出现任何具体内容都算不合格。
 
+目前 `--dry-run` 能构造这份请求。实际调用时，`summarize` 会在文字和截图都为空时抛出 `SummarizeError`，请求不会发出。
+
 ## 历次运行
 
-| 日期 | 模型 / effort | 样本 | 结论 |
-|------|---------------|------|------|
-| _待补_ | | | 本机没有 `ANTHROPIC_API_KEY`，M3 只验到 `--dry-run` 的请求体，真实调用尚未跑过 |
+| 日期 | 运行类型 | 模型 / effort | 样本 | 结论 |
+|------|----------|---------------|------|------|
+| 2026-09-11 | `dry-run` | 未记录 | M0 本机视频（7.48 秒） | M3 阶段仅检查请求体，不适用评分标准 |
+| 2026-12-27 | `dry-run` | `claude-opus-5` / `medium` | `m0-mac-duo` | 仅用文字构造请求，未调用模型，不适用评分标准 |
+| 2026-12-27 | `dry-run` | `claude-opus-5` / `medium` | `no-text` | 仅用文字构造请求（空文本提示），未调用模型，不适用评分标准 |

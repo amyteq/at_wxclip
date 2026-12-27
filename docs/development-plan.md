@@ -86,7 +86,7 @@
 
 ### M3 — 视频后处理
 
-- [x] 关键帧截屏（ffmpeg）—— `wx-dlh shots`，场景检测挑帧，太平的片子退回均匀取
+- [x] 关键帧截屏（ffmpeg）—— `wx-dlh shots` 默认先取片长内的第 0、1、2 秒，再选后续场景变化最大的画面，检测结果太少时在剩余时段均匀取帧
 - [x] 文字提取 —— **选了 OCR 这条路**（`wx-dlh extract`），理由见下面「文字提取选 OCR」
 - [x] 内容总结 —— `wx-dlh summarize`，prompt 在 `wx_dlh/summarize.py` 的 `SYSTEM_PROMPT`，固定样本与评判标准在 `evals/summarize/`
 - [x] `wx-dlh process <视频>` 一条命令走完三步，产物落在 `processed/<文件名>/`

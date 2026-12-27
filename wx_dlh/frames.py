@@ -1,19 +1,6 @@
-"""Keyframe screenshots: pick the moments worth a still, then write them out.
-
-Sampling every N seconds is the obvious thing and it is usually the wrong thing - a
-Channels clip holds one card on screen for seconds at a time, so a fixed interval gives
-you the same picture six times and misses the cut in between. So the default is ffmpeg's
-own scene-change score: one detection pass over the video reports every frame that
-differs enough from the one before it, and only those timestamps are turned into files.
-
-That pass costs one full decode, which is why the frames are *not* written by it. It
-prints timestamps; a second, seek-based pass grabs only the stills that survive the cull.
-Seeking with `-ss` before `-i` never decodes the rest of the file, so a 585 MB video costs
-one decode plus a handful of seeks rather than two decodes.
-
-Detection can legitimately come back near-empty - a static talking head, a single card
-held for a minute - so a clip that yields too few scenes falls back to evenly spaced
-stills instead of handing back one screenshot and calling it a set.
+"""Sample the opening at 0, 1 and 2 seconds, then seek to the strongest later cuts
+from one ffmpeg detection pass or space the remaining stills evenly if detections
+are scarce. An explicit interval skips detection and the opening sequence.
 """
 
 from __future__ import annotations
@@ -35,6 +22,7 @@ DEFAULT_SCENE_THRESHOLD = 0.2
 #: Nobody wants 200 stills out of a long clip, and nobody can work with one.
 DEFAULT_MAX_SHOTS = 12
 DEFAULT_MIN_SHOTS = 3
+OPENING_TIMES = (0.0, 1.0, 2.0)
 
 #: Seconds between stills when there is nothing to detect and we fall back to spacing.
 DEFAULT_EVERY = 5.0
@@ -66,7 +54,7 @@ class Shot:
     time: float
     path: Path
     #: The scene score that selected it; None for a frame taken because of where it sits
-    #: (the opening frame, or an evenly spaced sample) rather than what changed in it.
+    #: (an opening still or an evenly spaced sample) rather than what changed in it.
     score: float | None = None
 
     @property
@@ -109,8 +97,8 @@ class ShotSet:
 
     def summary(self) -> str:
         how = {
-            STRATEGY_SCENE: "scene changes",
-            STRATEGY_EVEN: "evenly spaced (too few scene changes to go on)",
+            STRATEGY_SCENE: "opening times and later scene changes",
+            STRATEGY_EVEN: "opening times and even spacing (too few detections)",
             STRATEGY_INTERVAL: "fixed interval",
         }.get(self.strategy, self.strategy)
         lines = [f"{len(self.shots)} screenshot(s) in {self.directory}, chosen by {how}"]
@@ -203,25 +191,31 @@ def interval_times(duration: float, every: float) -> list[float]:
     return [t for t in (i * every for i in range(count)) if t < duration]
 
 
-def cull(scenes: Sequence[tuple[float, float]], max_shots: int) -> list[tuple[float, float | None]]:
-    """Trim a scene list to `max_shots`, keeping the biggest changes and the opening frame.
+def _opening(duration: float, max_shots: int) -> list[float]:
+    return [t for t in OPENING_TIMES[: max(0, max_shots)] if t == 0 or t < duration]
 
-    The opening frame scores 0, so a plain "keep the highest scores" would throw away the
-    one still that is always worth having. It is set aside first - and its score becomes
-    None, because 0 would read as "nothing changed here" rather than "this is the start".
-    """
-    if max_shots <= 0:
-        return []
-    ordered = sorted(scenes, key=lambda pair: pair[0])
-    opening: list[tuple[float, float | None]] = []
-    rest = list(ordered)
-    if rest and rest[0][0] <= 0.0:
-        opening = [(rest[0][0], None)]
-        rest = rest[1:]
+
+def cull(
+    scenes: Sequence[tuple[float, float]], max_shots: int, *, duration: float = 0.0
+) -> list[tuple[float, float | None]]:
+    """Reserve the opening stills, then keep the strongest distinct cuts in time order."""
+    opening = _opening(duration, max_shots)
+    kept: list[tuple[float, float | None]] = [(t, None) for t in opening]
     room = max_shots - len(opening)
-    if len(rest) > room:
-        rest = sorted(sorted(rest, key=lambda pair: pair[1], reverse=True)[:room])
-    return opening + [(time, score) for time, score in rest]
+    if room <= 0:
+        return kept
+
+    # Both the ffmpeg seek and shots.json use milliseconds. Rank each seek only once.
+    cuts: dict[float, tuple[float, float]] = {}
+    for time, score in scenes:
+        seek = round(time, 3)
+        if seek <= opening[-1] or (duration > 0 and max(time, seek) >= duration):
+            continue
+        if seek not in cuts or score > cuts[seek][1]:
+            cuts[seek] = (time, score)
+    strongest = sorted(cuts.values(), key=lambda pair: pair[1], reverse=True)[:room]
+    kept.extend(sorted(strongest))
+    return kept
 
 
 def plan(
@@ -235,16 +229,27 @@ def plan(
     timeout: float | None = None,
 ) -> tuple[str, list[tuple[float, float | None]]]:
     """Which timestamps to grab, and which strategy produced them."""
+    duration = info.duration
     if every is not None:
-        return STRATEGY_INTERVAL, [(t, None) for t in interval_times(info.duration, every)]
+        return STRATEGY_INTERVAL, [(t, None) for t in interval_times(duration, every)]
 
     scenes = detect_scenes(info.path, threshold=threshold, run=run, timeout=timeout)
     if len(scenes) >= min_shots:
-        return STRATEGY_SCENE, cull(scenes, max_shots)
+        return STRATEGY_SCENE, cull(scenes, max_shots, duration=duration)
 
-    # One card held for a minute scores nothing anywhere; spacing is all that is left.
-    wanted = min(max(min_shots, math.ceil((info.duration or 0) / DEFAULT_EVERY)), max_shots)
-    return STRATEGY_EVEN, [(t, None) for t in even_times(info.duration, wanted)]
+    times = _opening(duration, max_shots)
+    wanted = min(max(min_shots, math.ceil(duration / DEFAULT_EVERY)), max_shots)
+    if times and duration > 0:
+        start = times[-1]
+        times.extend(start + t for t in even_times(duration - start, wanted - len(times)))
+
+    # A very short final slice can round onto the preceding seek or the end of the file.
+    seeks: dict[float, float] = {}
+    for time in times:
+        seek = round(time, 3)
+        if time == 0 or seek < duration:
+            seeks.setdefault(seek, time)
+    return STRATEGY_EVEN, [(t, None) for t in seeks.values()]
 
 
 def shot_name(index: int, time: float, suffix: str = ".jpg") -> str:
