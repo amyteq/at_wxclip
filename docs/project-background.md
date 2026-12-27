@@ -121,10 +121,16 @@
 
 ## Android 13 平板路线 spike（2026-10-12，登录前受阻）
 
-[#27](https://github.com/amyteq/at_wxclip/issues/27) 验证 Android 平板能否作为 [#26 gateway](https://github.com/amyteq/at_wxclip/issues/26) 的客户端。实测命令、镜像与 APK 校验值见 [#30 的 runbook](https://github.com/amyteq/at_wxclip/issues/30)，owner 亲自复查的步骤见 [Redroid 手动测试清单](redroid-manual-test.md)。owner 已在 [#26 的提议](https://github.com/amyteq/at_wxclip/issues/26#issuecomment-6117208871) 确认设备槽规则：手机、平板、电脑各一台，同类只能同时在线一台；本次尚未通过 Android 登录实测确认设备类别。
+[#27](https://github.com/amyteq/at_wxclip/issues/27) 验证 Android 平板能否作为 [#26 gateway](https://github.com/amyteq/at_wxclip/issues/26) 的客户端。实测命令、镜像与 APK 校验值见 [#30 的 runbook](https://github.com/amyteq/at_wxclip/issues/30)，owner 亲自复查的步骤见 [Redroid 手动测试清单](redroid-manual-test.md)。owner 已在 [#26 的提议](https://github.com/amyteq/at_wxclip/issues/26#issuecomment-6117208871) 确认设备槽规则：手机、平板、电脑各一台，同类只能同时在线一台。2026-10-12 的 Android 13 测试未能通过登录确认设备类别。
 
 - 步骤①：当前 `7.2.4-arch1-2` 的 Rust binder 能启动 redroid Android 13，ABI 包含 `arm64-v8a`。但官方 WeChat 8.0.79 在登录前崩溃，栈涉及 `libndk_translation.so` 与 `libowl.so`；关闭代理仍复现。默认、Lenovo（model 实际被截断）与 SM-X610 参数均未进入登录。官方 Android 13 Google APIs x86_64 AVD revision 17 能启动，但没有 ARM 翻译，APK 安装报 `INSTALL_FAILED_NO_MATCHING_ABIS`；官网 ARM32 兼容包 8.0.42 在独立 redroid data 上也因本地库 ABI 错误不能运行。owner 后续要求的 `budtmo/docker-android:emulator_13.0` / Pixel C 实测同样使用 r17 x86_64 guest，安装 8.0.79 明确报 ABI 不匹配；另观察到 6 GiB 上限下的 OOM 及镜像重启脚本错误，未进入登录。
 - 步骤②：尚未进入，不能据此断言 Android 视频号是否存在 H5 页面或 `WeixinJSBridge`。
 - 步骤③：尚未进入，没有获取 `decode_key`，也没有证明「只有 app hook 才能获取」，因此没有创建 hook 决策 issue。
 
-Android 系统信任库的独立 HTTPS 验证通过；这不等于 WeChat 已接受该 CA。D1：当前实测组合不可用；更广泛的 pad 路线未决。停止在步骤①登录前，后续需要一个能稳定运行原版 WeChat 的 Android 13 / ARM64 环境，再由 owner 扫码验证设备身份与电脑共存。不能把基础 Android 启动或默认 CA 验证通过等同于 gateway 路线可用，也没有由此验证容器化 Linux gateway。
+Android 系统信任库的独立 HTTPS 验证通过；这不等于 WeChat 已接受该 CA。D1：2026-10-12 实测的 Android 13 组合不可用；更广泛的 pad 路线未决。该轮测试停在步骤①登录前，当时需要一个能稳定运行原版 WeChat 的 Android 13 / ARM64 环境，再由 owner 扫码验证设备身份与电脑共存。不能把基础 Android 启动或默认 CA 验证通过等同于 gateway 路线可用，也没有由此验证容器化 Linux gateway。
+
+**[2026-12-27 复测](https://github.com/amyteq/at_wxclip/issues/27#issuecomment-8120471595)确认，原版微信在实体 Galaxy 平板上能稳定启动并播放视频号。** 这台平板运行 Android 14，安装的是 Google Play 版微信 8.0.80。机主此前已亲自登录，本轮打开微信时仍处于登录状态，未重新登录。机主授权智能体通过 USB 调试启动微信并控制播放。热启动后观察 32 秒，冷启动后观察 40 秒，均未退出、重启或卡在启动页。机主确认微信将设备识别为平板，平板、手机和原电脑同时在线，原电脑能正常打开会话。
+
+从「发现」页进入视频号后，暂停和继续播放均正常，没有黑屏、卡住或报错。画面随时间持续变化，据此判断播放进度正常，未单独读取进度条。扬声器输出依据系统读数判断，未录音。媒体音量非零，播放时扬声器通道的信号持续变化，暂停后系统显示播放已停止。
+
+此次播放结果仅适用于这台平板和上述版本，不能推及 Redroid、模拟器或其他版本，2026-10-12 的 Android 13 结论不变。本轮未验证能否抓取、视频号是否使用 H5 页面或 `WeixinJSBridge`，也未验证容器化 Linux gateway 是否可用。#26 的客户端不由这次结果决定：机主于 2026-12-27 在 [#26](https://github.com/amyteq/at_wxclip/issues/26) 选定容器化的 Linux 版微信。
