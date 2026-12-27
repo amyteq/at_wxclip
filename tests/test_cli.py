@@ -181,6 +181,20 @@ def test_ca_on_windows_lists_the_store_and_says_it_is_verified(tmp_path, capsys,
     assert platforms.ISSUE not in out
 
 
+def test_ca_on_wsl_lists_windows_stores_before_the_unverified_note(tmp_path, capsys, wsl):
+    pytest.importorskip("mitmproxy")
+    assert main(["ca", "--ca-dir", str(tmp_path / "ca")]) == 0
+    out = capsys.readouterr().out
+    assert "Windows host (from WSL) - NOT verified" in out.splitlines()[0]
+    listing, note, _ = out.partition(platforms.unsupported_note())
+    assert "Trust stores on this machine (windows)" in listing
+    stores = [" ".join(line.split()) for line in listing.splitlines()]
+    assert any(line.startswith(r"* --windows CurrentUser\Root") for line in stores)
+    assert any(line.startswith(r"--system LocalMachine\Root") for line in stores)
+    assert platforms.PLAYBOOK in note
+    assert platforms.ISSUE in note
+
+
 def test_ca_on_macos_distinguishes_verified_setup_from_default_store(tmp_path, capsys, host):
     pytest.importorskip("mitmproxy")
     host("darwin", "macos")

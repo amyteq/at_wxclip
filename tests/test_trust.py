@@ -272,7 +272,7 @@ def test_macos_install_distinguishes_the_verified_setup_from_the_default(make, s
     assert t.apply("install", t.stores(stores))
     out = output()
     assert "Native wx-dlh on macOS was verified end to end with WeChat 4.2.1" in out
-    assert "login and System keychains already trusted the same CA" in out
+    assert "Before the run, the test Mac's login and System keychains trusted the same CA." in out
     assert "Neither keychain was tested alone" in out
     assert "test did not cover installation" in out
     assert "default is the login keychain only" in out

@@ -243,7 +243,7 @@ sudo security add-trusted-cert -d -r trustRoot \
 | 2 信任：主进程 | 未核对 | 未核对 |
 | 2 信任：webview | ✅ 证书在 `LocalMachine\Root` | ✅ 登录钥匙串和系统钥匙串都已信任同一张证书，未单独测试任一处 |
 | 视频号页面：网页还是 liteapp | liteapp | liteapp，未收到 `channels.weixin.qq.com` 的 HTML 页面 |
-| 3 注入：`hook` 事件的 `has_invoke`，liteapp 看 `probe` 的 `worker` | ✅ 改写后的脚本回传 6 条 `probe`，`worker` 字段未核对 | 解密 Worker 回传 6 条 `probe`，`payload.worker` 和 `page_url` 原始值未核对 |
+| 3 注入：`hook` 事件的 `has_invoke`，liteapp 看 `probe` 的 `worker` | ✅ 改写后的脚本回传 6 条 `probe`，`worker` 字段未核对 | ✅ 解密 Worker 回传 6 条 `probe`，`payload.worker` 和 `page_url` 原始值未核对 |
 | 4 `decode_key` 到手 | ✅ 3 条 | ✅ 6 条 |
 | 端到端可播放文件 | ✅ H.264 和 AAC，机主确认有画面和声音 | ✅ 6 条均下载、解密成功，H.264 和 AAC，FFmpeg 完整解码无错误，机主确认时长、画面和声音正常 |
 | webview 内核与版本 | 未核对 | 未核对，UA 中有 `Chrome/144.0.0.0` |

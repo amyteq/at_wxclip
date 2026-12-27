@@ -692,7 +692,7 @@ AFTER_INSTALL: dict[str, tuple[str, ...]] = {
         "Quit WeChat completely (⌘Q, not just the window) and open it again - the",
         "trust settings are read when it starts.",
         "Native wx-dlh on macOS was verified end to end with WeChat 4.2.1 (issue #11).",
-        "The login and System keychains already trusted the same CA.",
+        "Before the run, the test Mac's login and System keychains trusted the same CA.",
         "Neither keychain was tested alone. The test did not cover installation of the CA.",
         "The default is the login keychain only.",
         "If the proxy still logs 'tls alert certificate unknown', note which process",
