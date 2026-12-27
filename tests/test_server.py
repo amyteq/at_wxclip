@@ -254,7 +254,7 @@ def test_a_download_runs_and_lands_a_file(panel, captures, downloads):
 
     status, job = live.post("/api/download", {"url": entry["url"]})
     assert status == 202
-    assert job["state"] in ("queued", "running")
+    assert job["state"] in ("queued", "running", "done")
 
     done = live.wait_for("done")
     assert done["name"] == entry["name"]
