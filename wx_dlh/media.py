@@ -15,14 +15,17 @@ as nothing there needs a network.
 from __future__ import annotations
 
 import json
+import math
 import shutil
 import subprocess
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from decimal import Decimal, DecimalException
 from pathlib import Path
 
 FFMPEG = "ffmpeg"
 FFPROBE = "ffprobe"
+_TAIL_PACKETS = 512
 
 #: How to get the binaries, by name. Printed verbatim when one is missing, so it has to
 #: name the package rather than just the command.
@@ -95,6 +98,9 @@ class MediaInfo:
     #: Subtitle stream indexes. Empty for every Channels download seen so far - the
     #: captions are burned into the picture, which is why extraction goes through OCR.
     subtitle_streams: tuple[int, ...] = ()
+    #: Last video presentation time relative to the input start, in seconds.
+    #: Audio can continue after this point. None means the tail could not be measured.
+    last_frame: float | None = None
 
     @property
     def has_video(self) -> bool:
@@ -117,6 +123,64 @@ class MediaInfo:
         if self.subtitle_streams:
             streams += f" + {len(self.subtitle_streams)} subtitle stream(s)"
         return f"{self.path}: {shape}, {self.duration:.2f}s, {streams}"
+
+
+def _frame_time(frame: dict) -> Decimal | None:
+    try:
+        time = Decimal(str(frame["best_effort_timestamp_time"]))
+    except (KeyError, TypeError, DecimalException):
+        return None
+    return time if time.is_finite() else None
+
+
+def _last_frame(
+    path: Path, video: dict, container: dict, run: Runner, timeout: float | None
+) -> float | None:
+    """Read a bounded video tail. A seek can land well before the requested start,
+    so hitting the packet limit gives no assurance that we reached the last frame.
+    """
+    try:
+        duration = Decimal(str(video.get("duration") or 0))
+        start = Decimal(str(video.get("start_time") or 0))
+        origin = Decimal(str(container.get("start_time") or 0))
+        if not all(map(math.isfinite, (duration, start, origin))) or duration <= 0:
+            return None
+        seek = start + max(0, duration - 2)
+        stdout = run_tool(
+            FFPROBE,
+            [
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-read_intervals",
+                f"{seek:f}%+#{_TAIL_PACKETS}",
+                "-show_frames",
+                "-count_packets",
+                "-show_entries",
+                "frame=best_effort_timestamp_time:stream=nb_read_packets",
+                "-print_format",
+                "json",
+                str(path),
+            ],
+            run=run,
+            timeout=5 if timeout is None else min(timeout, 5),
+        )
+        data = json.loads(stdout)
+        packets = int(str(data["streams"][0]["nb_read_packets"]))
+        if not 0 < packets < _TAIL_PACKETS:
+            return None
+        times = [_frame_time(frame) for frame in data["frames"]]
+        # An earlier frame without a timestamp is harmless. If the final one is
+        # missing, the greatest known time could cut off part of the picture.
+        if not times or times[-1] is None:
+            return None
+        # Input -ss is relative to the format start. Subtract in decimal so an exact
+        # endpoint (e.g. 2.3 - 1.3) stays available at millisecond precision.
+        last = float(max(t for t in times if t is not None) - origin)
+        return last if math.isfinite(last) and last >= 0 else None
+    except (MediaError, ValueError, TypeError, KeyError, IndexError, DecimalException):
+        return None
 
 
 def probe(path: Path, *, run: Runner = run_default, timeout: float | None = 60.0) -> MediaInfo:
@@ -175,6 +239,7 @@ def probe(path: Path, *, run: Runner = run_default, timeout: float | None = 60.0
         audio_codec=str(audio.get("codec_name") or ""),
         size=int(number(container.get("size"))) or path.stat().st_size,
         subtitle_streams=subtitles,
+        last_frame=_last_frame(path, video, container, run, timeout),
     )
     if not streams:
         raise MediaError(

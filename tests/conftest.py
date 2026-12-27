@@ -9,6 +9,7 @@ plumbing.
 
 from __future__ import annotations
 
+import json
 import subprocess
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -45,17 +46,28 @@ PROBE_OUTPUT = """\
 """
 
 
+def frame_output(*timestamps, packets=50):
+    return json.dumps(
+        {
+            "streams": [{"nb_read_packets": str(packets)}],
+            "frames": [{"best_effort_timestamp_time": str(t)} for t in timestamps],
+        }
+    )
+
+
+Response = str | subprocess.CompletedProcess[str]
+
+
 class FakeRunner:
     """Stands in for `subprocess.run`, recording argv and answering from a rule list.
 
     Rules are `(needle, handler)`: the first needle found anywhere in the joined argv
-    wins, and the handler is either a string (used as stdout) or a callable taking the
-    argv and returning stdout - which is how a fake ffmpeg "writes" a still.
+    wins. Give stdout or a completed process, or a callable that produces one from argv.
     """
 
     def __init__(
         self,
-        rules: Sequence[tuple[str, str | Callable[[list[str]], str]]] = (),
+        rules: Sequence[tuple[str, Response | Callable[[list[str]], Response]]] = (),
         *,
         default: str = "",
         returncode: int = 0,
@@ -66,15 +78,19 @@ class FakeRunner:
         self.returncode = returncode
         self.stderr = stderr
         self.calls: list[list[str]] = []
+        self.timeouts: list[float | None] = []
 
     def __call__(self, argv, timeout=None, **kwargs) -> subprocess.CompletedProcess[str]:
         argv = list(argv)
         self.calls.append(argv)
+        self.timeouts.append(timeout)
         joined = " ".join(argv)
         stdout = self.default
         for needle, handler in self.rules:
             if needle in joined:
                 stdout = handler(argv) if callable(handler) else handler
+                if isinstance(stdout, subprocess.CompletedProcess):
+                    return stdout
                 break
         return subprocess.CompletedProcess(argv, self.returncode, stdout, self.stderr)
 
@@ -88,6 +104,27 @@ def write_still(argv: list[str]) -> str:
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_bytes(b"\xff\xd8\xff\xe0jpeg-ish")
     return ""
+
+
+def static_video(ffmpeg, duration, video_duration, last_frame):
+    """A static picture with optional longer audio. Seeking beyond it fails the grab."""
+    streams = [{"codec_type": "video", "codec_name": "mpeg4", "duration": str(video_duration)}]
+    if duration > video_duration:
+        streams.append({"codec_type": "audio", "codec_name": "aac", "duration": str(duration)})
+    metadata = {"format": {"duration": str(duration)}, "streams": streams}
+
+    def grab(argv):
+        seek = float(argv[argv.index("-ss") + 1])
+        if seek > last_frame:
+            return subprocess.CompletedProcess(argv, 1, "", f"seek {seek} past {last_frame}")
+        return write_still(argv)
+
+    ffmpeg.rules = [
+        ("-show_streams", json.dumps(metadata)),
+        ("-show_frames", frame_output(last_frame)),
+        ("metadata=print", "frame:0 pts:0 pts_time:0\nlavfi.scene_score=0.0"),
+        ("-frames:v", grab),
+    ]
 
 
 @pytest.fixture
@@ -109,6 +146,7 @@ def ffmpeg(monkeypatch) -> FakeRunner:
     return FakeRunner(
         [
             ("-show_streams", PROBE_OUTPUT),
+            ("-show_frames", frame_output(7.433333)),
             ("metadata=print", SCENE_OUTPUT),
             ("-frames:v", write_still),
         ]

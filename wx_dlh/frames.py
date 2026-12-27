@@ -10,6 +10,7 @@ import math
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
+from decimal import Decimal
 from pathlib import Path
 
 from wx_dlh.media import FFMPEG, MediaError, MediaInfo, Runner, probe, run_default, run_tool
@@ -181,25 +182,52 @@ def even_times(duration: float, count: int) -> list[float]:
     return [duration * (i + 0.5) / count for i in range(count)]
 
 
-def interval_times(duration: float, every: float) -> list[float]:
-    """`0, every, 2*every, ...`, staying inside the file."""
+def interval_times(
+    duration: float, every: float, *, last_frame: float | None = None
+) -> list[float]:
+    """`0, every, 2*every, ...`, staying inside the file and available picture."""
     if every <= 0:
         raise ValueError(f"interval must be positive, got {every}")
     if duration <= 0:
         return [0.0]
     count = max(1, math.ceil(duration / every))
-    return [t for t in (i * every for i in range(count)) if t < duration]
+    if last_frame is None:
+        return [t for t in (i * every for i in range(count)) if t < duration]
+
+    # Multiplying floats can push a tick just past an exact endpoint (7 * 0.28 > 1.96).
+    step = Decimal(str(every))
+    times = []
+    for i in range(count):
+        time = float(i * step)
+        if not _in_bounds(time, duration, last_frame):
+            break
+        times.append(time)
+    return times
 
 
-def _opening(duration: float, max_shots: int) -> list[float]:
-    return [t for t in OPENING_TIMES[: max(0, max_shots)] if t == 0 or t < duration]
+def _in_bounds(time: float, duration: float, last_frame: float | None) -> bool:
+    """The file end is exclusive and the final frame is inclusive, even after rounding."""
+    latest = max(time, round(time, 3))
+    return (duration <= 0 or latest < duration) and (last_frame is None or latest <= last_frame)
+
+
+def _opening(duration: float, max_shots: int, last_frame: float | None) -> list[float]:
+    return [
+        t
+        for t in OPENING_TIMES[: max(0, max_shots)]
+        if (t == 0 or t < duration) and (last_frame is None or t <= last_frame)
+    ]
 
 
 def cull(
-    scenes: Sequence[tuple[float, float]], max_shots: int, *, duration: float = 0.0
+    scenes: Sequence[tuple[float, float]],
+    max_shots: int,
+    *,
+    duration: float = 0.0,
+    last_frame: float | None = None,
 ) -> list[tuple[float, float | None]]:
     """Reserve the opening stills, then keep the strongest distinct cuts in time order."""
-    opening = _opening(duration, max_shots)
+    opening = _opening(duration, max_shots, last_frame)
     kept: list[tuple[float, float | None]] = [(t, None) for t in opening]
     room = max_shots - len(opening)
     if room <= 0:
@@ -209,13 +237,25 @@ def cull(
     cuts: dict[float, tuple[float, float]] = {}
     for time, score in scenes:
         seek = round(time, 3)
-        if seek <= opening[-1] or (duration > 0 and max(time, seek) >= duration):
+        if seek <= opening[-1] or not _in_bounds(time, duration, last_frame):
             continue
         if seek not in cuts or score > cuts[seek][1]:
             cuts[seek] = (time, score)
     strongest = sorted(cuts.values(), key=lambda pair: pair[1], reverse=True)[:room]
     kept.extend(sorted(strongest))
     return kept
+
+
+def _even_plan(
+    duration: float, min_shots: int, max_shots: int, last_frame: float | None = None
+) -> list[float]:
+    times = _opening(duration, max_shots, last_frame)
+    end = duration if last_frame is None else min(duration, last_frame)
+    wanted = min(max(min_shots, math.ceil(end / DEFAULT_EVERY)), max_shots)
+    if times and end > times[-1]:
+        start = times[-1]
+        times.extend(start + t for t in even_times(end - start, wanted - len(times)))
+    return times
 
 
 def plan(
@@ -230,24 +270,26 @@ def plan(
 ) -> tuple[str, list[tuple[float, float | None]]]:
     """Which timestamps to grab, and which strategy produced them."""
     duration = info.duration
+    last_frame = info.last_frame
     if every is not None:
-        return STRATEGY_INTERVAL, [(t, None) for t in interval_times(duration, every)]
+        ticks = interval_times(duration, every, last_frame=last_frame)
+        return STRATEGY_INTERVAL, [(t, None) for t in ticks]
 
     scenes = detect_scenes(info.path, threshold=threshold, run=run, timeout=timeout)
     if len(scenes) >= min_shots:
-        return STRATEGY_SCENE, cull(scenes, max_shots, duration=duration)
+        return STRATEGY_SCENE, cull(scenes, max_shots, duration=duration, last_frame=last_frame)
 
-    times = _opening(duration, max_shots)
-    wanted = min(max(min_shots, math.ceil(duration / DEFAULT_EVERY)), max_shots)
-    if times and duration > 0:
-        start = times[-1]
-        times.extend(start + t for t in even_times(duration - start, wanted - len(times)))
+    # Preserve a safe plan, including its count near multiples of DEFAULT_EVERY.
+    # Only an overrun calls for a new budget and midpoints over the shorter picture.
+    times = _even_plan(duration, min_shots, max_shots)
+    if times and last_frame is not None and not _in_bounds(times[-1], duration, last_frame):
+        times = _even_plan(duration, min_shots, max_shots, last_frame)
 
     # A very short final slice can round onto the preceding seek or the end of the file.
     seeks: dict[float, float] = {}
     for time in times:
         seek = round(time, 3)
-        if time == 0 or seek < duration:
+        if _in_bounds(time, duration, last_frame):
             seeks.setdefault(seek, time)
     return STRATEGY_EVEN, [(t, None) for t in seeks.values()]
 
