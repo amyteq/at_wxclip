@@ -690,11 +690,11 @@ def cmd_proxy(args: argparse.Namespace) -> int:
     return proxy_module.run(settings, addon=addon, options=options)
 
 
-def _log_entries(capture_dir: Path) -> tuple[Path, list]:
+def _log_entries(capture_dir: Path) -> tuple[Path, list[pipeline.CaptureRow]]:
     log = pipeline.newest_capture_log(capture_dir)
     if log is None:
         raise FileNotFoundError(f"no captures-*.jsonl under {capture_dir} - run `wx-dlh proxy`")
-    return log, pipeline.media_from_log(pipeline.read_capture_log(log))
+    return log, list(pipeline.capture_rows(pipeline.read_capture_log(log)))
 
 
 def cmd_download(args: argparse.Namespace) -> int:
@@ -708,13 +708,17 @@ def cmd_download(args: argparse.Namespace) -> int:
             return _fail(str(exc))
         if args.list:
             print(f"{len(entries)} media entries with a decode_key in {log}")
-            for i, entry in enumerate(entries):
+            for i, row in enumerate(entries):
+                entry = row.media
                 size = human_size(entry.file_size) if entry.file_size else "size unknown"
-                print(f"  [{i}] {size:>12}  {entry.decode_key}  {entry.url[:70]}")
+                when = (
+                    f"captured {row.capture_time}" if row.capture_time else "capture time unknown"
+                )
+                print(f"  [{i}] {size:>12}  {entry.decode_key}  {entry.url[:70]}  {when}")
             return 0
         if not 0 <= args.index < len(entries):
             return _fail(f"--index {args.index} but {log} holds {len(entries)} entries")
-        media = entries[args.index]
+        media = entries[args.index].media
 
     url = args.url or (media.download_url if media else "")
     key = args.key or (media.decode_key if media else "")

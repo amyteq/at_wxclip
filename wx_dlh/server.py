@@ -186,7 +186,7 @@ class Dashboard:
 
     # -- what was captured ---------------------------------------------------------------
 
-    def media(self) -> list[Media]:
+    def _media_rows(self) -> list[pipeline.CaptureRow]:
         """Captured media, newest capture first, one entry per bare `url` including the host.
 
         Each capture gets a fresh `url_token` and older tokens can expire, so we read
@@ -198,18 +198,24 @@ class Dashboard:
 
         The decrypt worker knows no titles, so its entry takes them from the page's one.
         """
-        out: dict[str, Media] = {}
+        out: dict[str, pipeline.CaptureRow] = {}
         for log in pipeline.capture_logs(self.settings.capture_dir):
-            for record in reversed(pipeline.read_capture_log(log)):
-                for media in pipeline.media_from_log([record], only_valid=False):
-                    if not media.url:
-                        continue
-                    newest = out.setdefault(media.url, media)
-                    if not (newest.description or newest.nickname):
-                        out[media.url] = replace(
-                            newest, description=media.description, nickname=media.nickname
-                        )
+            records = reversed(pipeline.read_capture_log(log))
+            for row in pipeline.capture_rows(records, only_valid=False):
+                media = row.media
+                if not media.url:
+                    continue
+                newest = out.get(media.url)
+                if newest is None:
+                    out[media.url] = row
+                elif not (newest.media.description or newest.media.nickname):
+                    newest.media = replace(
+                        newest.media, description=media.description, nickname=media.nickname
+                    )
         return list(out.values())
+
+    def media(self) -> list[Media]:
+        return [row.media for row in self._media_rows()]
 
     def find(self, url: str) -> Media | None:
         """The captured entry for a bare `url`, which is all the panel is allowed to ask
@@ -300,7 +306,11 @@ class Dashboard:
             "capture_dir": str(self.settings.capture_dir),
             "download_dir": str(self.settings.download_dir),
             "logs": [str(p) for p in pipeline.capture_logs(self.settings.capture_dir)],
-            "media": [self.media_json(m) for m in self.media()],
+            "media": [
+                self.media_json(row.media)
+                | {"capture_time": row.capture_time, "liteapp": row.liteapp}
+                for row in self._media_rows()
+            ],
             "downloads": self.downloads(),
             "jobs": [job.as_json() for job in self.jobs()],
         }
