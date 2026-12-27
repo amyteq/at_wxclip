@@ -176,7 +176,7 @@ class WxDlhAddon:
         message = getattr(conn, "error", "") or "client rejected the TLS handshake"
         self._record("tls_failed_client", {"at": _now(), "host": host, "error": message})
         self.echo(
-            f"!! TLS handshake failed for {host}: {message} "
+            f"!! TLS refused by the client for {host}: {message} "
             "(Ignore only if the same host later recovers. If failures persist, check CA trust.)"
         )
 

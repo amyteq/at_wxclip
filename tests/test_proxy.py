@@ -237,7 +237,7 @@ def test_each_client_handshake_failure_is_logged_and_reported_by_host(addon, add
         record = json.loads(rows[-1])
         assert datetime.fromisoformat(record.pop("at")).tzinfo is not None
         assert record == {"kind": "tls_failed_client", "host": host, "error": expected_error}
-        assert f"for {host}: {expected_error}" in lines[-1]
+        assert lines[-1].startswith(f"!! TLS refused by the client for {host}: {expected_error}")
         assert "Ignore only if the same host later recovers" in lines[-1]
         assert "If failures persist, check CA trust" in lines[-1]
 
