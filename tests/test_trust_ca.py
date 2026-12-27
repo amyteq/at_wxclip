@@ -476,6 +476,13 @@ def test_windows_says_so_when_the_store_does_not_list_it_afterwards(run, status,
     assert "does not list it" in out
 
 
+def test_windows_install_fails_when_the_store_cannot_be_read_back(run):
+    code, out, _ = run(STUB_UNAME="MINGW64_NT-10.0", STUB_STORE="5", STUB_STORE_OUTPUT="0x5")
+    assert code == 1, out
+    assert "cannot read" in out
+    assert "installed in" not in out
+
+
 def test_windows_successful_lookup_means_present(run):
     code, out, _ = run("--list", STUB_UNAME="MINGW64_NT-10.0", STUB_STORE_OUTPUT="NTE_NOT_FOUND")
     assert code == 0, out

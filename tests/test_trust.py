@@ -426,6 +426,14 @@ def test_windows_says_so_when_the_store_does_not_list_it_afterwards(make, status
     assert "does not list it" in output()
 
 
+def test_windows_install_fails_when_the_store_cannot_be_read_back(make):
+    t, system, output = make("windows")
+    system.answer("-store Root", 5, "0x5")
+    assert not t.apply("install", ["windows"])
+    assert "cannot read" in output()
+    assert "installed in" not in output()
+
+
 def test_windows_successful_lookup_means_present(make):
     t, system, output = make("windows")
     system.answer("-store Root", 0, "NTE_NOT_FOUND")
