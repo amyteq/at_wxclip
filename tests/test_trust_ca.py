@@ -356,6 +356,22 @@ def test_the_script_stops_when_openssl_is_missing(run, tmp_path):
 # --- macOS ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("flags", [(), ("--keychain",), ("--system",), ("--all",)])
+def test_macos_install_distinguishes_the_verified_setup_from_the_default(run, flags):
+    code, out, _ = run(*flags, STUB_UNAME="Darwin")
+    assert code == 0, out
+    assert "Native wx-dlh on macOS was verified end to end with WeChat 4.2.1" in out
+    assert "login and System keychains already trusted the same CA" in out
+    assert "Neither keychain was tested alone" in out
+    assert "test did not cover installation" in out
+    assert "default is the login keychain only" in out
+    assert "not yet verified" not in out.lower()
+    assert "not verified" not in out.lower()
+    assert "⌘Q" in out
+    assert "tls alert certificate unknown" in out
+    assert "lsof -nP -iTCP:8899" in out
+
+
 def test_macos_default_trusts_in_the_login_keychain_without_sudo(run, cert):
     code, out, calls = run(STUB_UNAME="Darwin")
     assert code == 0, out

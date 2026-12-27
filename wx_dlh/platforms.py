@@ -7,15 +7,16 @@ and they are the whole of issue #11:
     routing   how WeChat's traffic reaches our proxy
     trust     how WeChat comes to accept our CA
 
-Linux (M0, 2026-09-11) and native Windows (#11, 2026-12-27) passed end-to-end tests with
-WeChat's in-app proxy. Linux also needed `scripts/run-wechat-proxied.sh` for routing and
+Linux (M0, 2026-09-11), native Windows and native macOS (#11, 2026-12-27) passed end-to-end
+tests with WeChat's in-app proxy. Linux also needed `scripts/run-wechat-proxied.sh` for routing and
 `wx-dlh ca --install` plus the webview's LD_PRELOAD SPKI switch for trust (`docs/M0-runbook.md`).
 On Windows the CA in `LocalMachine\\Root` sufficed. WSL and the default `CurrentUser\\Root`
-store remain untested. This module marks macOS unverified until someone sees a real client
-play a video through the proxy. `wx-dlh ca` once probed `flatpak` and
-`certutil` whichever platform it was on, so a macOS user got three unavailable Linux
-stores and Linux-only commands to run - wrong in a way that looks like a working answer.
-`wx_dlh.trust` now picks the stores by OS; what it cannot say is whether WeChat reads them.
+store remain untested. On macOS the login and System keychains already trusted the same CA.
+The test did not cover either keychain alone or the install command.
+
+`wx-dlh ca` once probed `flatpak` and `certutil` on every platform, so macOS users saw
+three unavailable Linux stores and Linux-only commands. `wx_dlh.trust` now picks the
+stores by OS. It cannot tell whether WeChat reads them.
 Which machine that OS belongs to is one question, not two, so `current()` asks
 `trust.detect_os()` rather than reading `sys.platform` a second way: under WSL both
 answer Windows, because WeChat runs on the host and it is the host's routing and the
@@ -112,13 +113,13 @@ SUPPORT: dict[str, HostSupport] = {
     MACOS: HostSupport(
         platform=MACOS,
         name="macOS",
-        verified=False,
-        routing="`networksetup -setsecurewebproxy` per active network service "
-        "(what the reference implementation does; never run for this project)",
-        trust="`wx-dlh ca --install` (or `scripts/trust-ca.sh`): the login keychain through "
-        "`security add-trusted-cert`, or the System keychain with `--system` (the reference "
-        "implementation's choice); read back with `security verify-cert`, never watched "
-        "against a real WeChat",
+        verified=True,
+        routing="manual in-app HTTP proxy set in the WeChat 4.2.1 login window, "
+        "with the macOS system proxy off and no PAC",
+        trust="The login and System keychains already trusted the same CA. "
+        "Neither keychain was tested alone. `wx-dlh ca --install` and `scripts/trust-ca.sh` "
+        "default to the login keychain (`--keychain`). `--system` selects the System keychain "
+        "and `--all` selects both.",
         doc=PLAYBOOK,
     ),
     WINDOWS: HostSupport(
@@ -188,6 +189,11 @@ def status_line(platform: str | None = None) -> str:
         status = "verified end to end"
         if name == WINDOWS:
             status += r" with LocalMachine\Root (--system), default CurrentUser\Root untested"
+        elif name == MACOS:
+            status += (
+                " with the same CA already trusted in both the login and System keychains"
+                " (neither tested alone, --install defaults to the login keychain)"
+            )
         return f"platform: {label} - {status}, steps in {known.doc}"
     return (
         f"platform: {label} - NOT verified; routing is unimplemented and CA trust "

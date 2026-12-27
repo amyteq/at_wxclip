@@ -98,21 +98,21 @@ ffprobe "downloads/示例 视频.mp4"
 
 ### 在 Windows 版微信中手动设置代理
 
-逐关验证时先运行下面两条命令。已装好 CA 并启动 `capture` 的用户直接从第 1 步开始。
+首次逐关验证时，先运行下面两条命令。日常抓取时，若 CA 已就绪，运行 `wx-dlh capture` 即可启动代理，按第 1 步登录后直接播放，代理停止后按第 4 步关闭微信内的代理。
 
 ```powershell
 python -m wx_dlh ca            # 生成 CA，打印路径与指纹
 python -m wx_dlh proxy         # 另开一个终端，让它一直跑
 ```
 
-1. 等代理启动后，在微信中打开「设置 → 通用设置 → 网络代理」（菜单名以客户端为准），选择 HTTP 代理，手动填写 `127.0.0.1:8899`（地址 `127.0.0.1`，端口 `8899`）。无需修改 Windows 系统代理。
-2. 右键单击系统托盘中的微信图标，选择「退出」，然后重新打开微信。若尚未安装 CA，先进入视频号检查第 1 关，再安装 CA 并按同样的方式重启微信。`wx-dlh ca --install` 默认装入 `CurrentUser\Root`，这个位置未测过。实测时证书在 `LocalMachine\Root`。要装到那里，请在管理员终端运行 `wx-dlh ca --install --system`。
+1. 等代理启动后，右键单击系统托盘中的微信图标，选择「退出」，然后重新打开微信。在登录窗口打开设置，选择 HTTP 代理，填写地址 `127.0.0.1` 和端口 `8899`，再登录。无需修改 Windows 系统代理。
+2. 若尚未安装 CA，先进入视频号检查第 1 关，再安装 CA。改动信任库后，按同样的方式退出并重新打开微信，在登录窗口确认代理设置后再登录。`wx-dlh ca --install` 默认装入 `CurrentUser\Root`，这个位置未测过。实测时证书在 `LocalMachine\Root`。要装到那里，请在管理员终端运行 `wx-dlh ca --install --system`。
 3. 进入视频号，按上面的清单检查第 1、2 关。播放一条视频，再检查第 3、4 关。
-4. 代理停止后，在微信里关闭网络代理。
+4. 代理停止后，从系统托盘退出微信，重新打开微信。在登录窗口打开设置，关闭代理，再登录。
 
 可以在 PowerShell、cmd 或 WSL 中安装证书。本机没装 wx-dlh 时，可在 Git Bash、MSYS2、Cygwin 或 WSL 中用 `scripts/trust-ca.sh`，参数相同。
 
-**在 WSL 里跑的也算 Windows。** 微信的网络设置和证书库都在 Windows 宿主机上。`wx-dlh proxy` 和 `capture` 会显示 `Windows host (from WSL)` 并提示未验证。四道关的证据仍看 WSL 里代理写出的 `captures/`。
+**Windows 原生安装已验证，WSL 未验证。** 在 WSL 里运行时，微信的网络设置和证书库都在 Windows 宿主机上。`wx-dlh proxy` 和 `capture` 会显示 `Windows host (from WSL)` 并提示未验证。四道关的证据仍看 WSL 里代理写出的 `captures/`。
 
 ### Windows 参考实现的历史做法
 
@@ -149,19 +149,23 @@ HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings
 
 ### 在 macOS 版微信中手动设置代理
 
-逐关验证时先运行下面两条命令。已装好 CA 并启动 `capture` 的用户直接从第 1 步开始。
+**macOS 原生安装已验证。** 微信 4.2.1 的代理入口只在登录窗口的设置齿轮里，登录后的「设置 → 通用」没有此项。无需修改 macOS 系统代理。
+
+首次逐关验证时，先运行下面两条命令。日常抓取时，若 CA 已就绪，运行 `wx-dlh capture` 即可启动代理，按第 1 步登录后直接播放，代理停止后按第 4 步关闭微信内的代理。
 
 ```bash
 python -m wx_dlh ca            # 生成 CA，打印路径与指纹
 python -m wx_dlh proxy         # 另开一个终端，让它一直跑
 ```
 
-1. 等代理启动后，在微信中打开「设置 → 通用设置 → 网络代理」（菜单名以客户端为准），选择 HTTP 代理，手动填写 `127.0.0.1:8899`（地址 `127.0.0.1`，端口 `8899`）。无需修改 macOS 系统代理。
-2. 按 ⌘Q 完全退出微信，然后重新打开。若尚未安装 CA，先进入视频号检查第 1 关，再运行 `wx-dlh ca --install`（默认装入登录钥匙串），按同样的方式重启微信。
+1. 等代理启动后，按 ⌘Q 完全退出微信，重新打开微信。在登录窗口点击设置齿轮，选择 HTTP 代理，填写地址 `127.0.0.1` 和端口 `8899`，再登录。
+2. 若尚未安装 CA，先进入视频号检查第 1 关，再运行 `wx-dlh ca --install`。改动信任库后，按 ⌘Q 完全退出微信，重新打开微信，在登录窗口确认代理设置后再登录。
 3. 进入视频号，按上面的清单检查第 1、2 关。播放一条视频，再检查第 3、4 关。
-4. 代理停止后，在微信里关闭网络代理。
+4. 代理停止后，按 ⌘Q 完全退出微信，重新打开微信。在登录窗口点击设置齿轮，关闭代理，再登录。
 
-本机没装 wx-dlh 时，可用 `scripts/trust-ca.sh`，参数相同。`--system` 选项对应系统钥匙串。
+`wx-dlh ca --install` 默认或指定 `--keychain` 时只选登录钥匙串，`--system` 只选系统钥匙串，`--all` 选两处。本机没装 wx-dlh 时，可用 `scripts/trust-ca.sh`，参数相同。
+
+[#11 复测](https://github.com/amyteq/at_wxclip/issues/11#issuecomment-8131564470)开始前，登录钥匙串和系统钥匙串都已信任同一张测试证书。此次未验证安装命令，也未单独测试任一钥匙串，无法据此判断是否必须同时信任两处。
 
 ### macOS 参考实现的历史做法
 
@@ -207,44 +211,46 @@ sudo security add-trusted-cert -d -r trustRoot \
 
 ### macOS 复测问题
 
-1. **只在微信内设置代理后，微信主进程的请求到达代理了吗？**
-2. **视频号的请求也到达代理了吗？** 按第 1 关检查视频号的流量。
-3. **webview 查不查系统钥匙串？** 同 Windows 第 4 问。查 → `add-trusted-cert` 就够了；不查 → 要找 macOS 上给 webview 加 Chromium switch 的办法。
-4. **`err_msg` 与 `decode_key` 的形态。** 参考实现的注释说 macOS 的 `err_msg` 是 `finderH5ExtTransfer:ok`。复测时确认，把脱敏样本放进 `evals/`。
-5. **Apple Silicon / Intel 有没有差别**，以及 WeChat 版本号 —— 一并记下来，这类结论会随版本漂。
+[机主在 `18eed27` 上的复测](project-background.md#macos-客户端)覆盖 macOS 26.4.1（Apple M5，arm64）和微信 4.2.1，未比较 Intel 机型。
+
+1. **微信主进程也走代理吗？** 主进程的路由和信任均未核对。
+2. **视频号的请求到达代理了吗？** 只在微信内设置 HTTP 代理就收到了 liteapp 的请求。`res.wx.qq.com` 没有握手中断，`worker_release.js` 有 7 次带钩子的 200 响应。另一个视频 CDN 主机中断过 1 次，随后同一主机恢复响应。
+3. **webview 查哪个钥匙串？** 未核对。两处都已信任同一张证书，单独使用任一处的效果仍未知。
+4. **回传了什么？** 解密 Worker 回传 6 条 `probe`，抓到 6 条 `decrypt-worker:CUT` 记录，均无标题。`err_msg` 为空，`decode_key` 是 8 至 10 位十进制字符串。
+5. **如何判断漏抓？** 机主播放了 3 条，抓到 6 条。另有 13 条视频各只有 1 或 2 次请求经过代理，没有抓取记录。微信会预加载，需逐条核对播放过的视频。
 
 ## 验完之后往代码里落什么
 
 顺序是**先改事实，再写代码**：
 
 1. **`docs/project-background.md`** —— 把结论写进对应平台那一节（已经开好位置，和 Linux 那节并列）。这是最重要的一步：协议与客户端行为的结论是这个项目最贵的资产，代码是它的附属品。
-2. **`wx_dlh/platforms.py`** —— 把该平台的 `HostSupport` 改成 `verified=True`，`routing` / `trust` 换成**实测到的**做法。目前只有 macOS 的 `routing` 仍写着参考实现的做法，`trust` 仍注明有待实测。
+2. **`wx_dlh/platforms.py`** —— 将已验证平台的 `HostSupport` 设为 `verified=True`，用 `routing` 和 `trust` 记录实测条件。Linux、Windows 和 macOS 的原生安装均已验证，WSL 仍单独提示未验证。
 3. **代理设置**沿用微信内的手动步骤，1.0.0 不提供自动配置。今后若支持自动设置，必须做到**可撤销**（用 `--unset` 清除所设的全部代理值）和**不静默**（每一步都打印实际执行的命令和结果）。
 4. **`docs/M0-runbook.md` 的同级文档** —— 该平台的操作步骤，按实际跑通的顺序写。
 5. **本文件** —— 把该平台从「待验」挪到「已验」，问题清单换成结论。
 
 ## 结论登记
 
-实测之后填这张表，并把详细结论写进 `docs/project-background.md`。
+下表记录原生安装的结果，详见 [Windows 实测](project-background.md#windows-客户端)和 [macOS 复测](project-background.md#macos-客户端)。macOS 的结果不涵盖 [#68 的旧链接自动恢复](https://github.com/amyteq/at_wxclip/issues/68)或 [#53 的容器代理](https://github.com/amyteq/at_wxclip/issues/53)。
 
 | | Windows | macOS |
 |---|---|---|
-| 验证日期 / 验证人 | 2026-12-27，机主操作微信 | |
-| WeChat 版本 | 4.1.15.12 | |
-| OS 版本（含架构） | Windows 11 Pro 10.0.26100，x64 | |
-| 1 路由：主进程 | 未核对 | |
-| 1 路由：webview | ✅ 只在微信里设代理 | |
-| 2 信任：主进程 | 未核对 | |
-| 2 信任：webview | ✅ 证书在 `LocalMachine\Root` | |
-| 视频号页面：网页还是 liteapp | liteapp | |
-| 3 注入：`hook` 事件的 `has_invoke`，liteapp 看 `probe` 的 `worker` | ✅ 改写后的脚本回传 6 条 `probe`，`worker` 字段未核对 | |
-| 4 `decode_key` 到手 | ✅ 3 条 | |
-| 端到端可播放文件 | ✅ H.264 和 AAC，机主确认有画面和声音 | |
-| webview 内核与版本 | 未核对 | |
-| webview 查不查系统信任库 | 未核对 | |
-| mmtls host 是哪一半 | 未核对 | |
-| api 名 / `err_msg` | api 名未核对，`err_msg` 为空 | |
-| `decode_key` 位数 / 带不带引号 | 9–10 位，字符串 | |
+| 验证日期 / 验证人 | 2026-12-27，机主操作微信 | 2026-12-27（UTC），机主操作微信，原生 `wx-dlh capture`（`18eed27`） |
+| WeChat 版本 | 4.1.15.12 | 4.2.1 |
+| OS 版本（含架构） | Windows 11 Pro 10.0.26100，x64 | macOS 26.4.1，Apple M5，arm64 |
+| 1 路由：主进程 | 未核对 | 未核对 |
+| 1 路由：webview | ✅ 只在微信里设代理 | ✅ 只在微信内手动设置 HTTP 代理，系统代理关闭，无 PAC |
+| 2 信任：主进程 | 未核对 | 未核对 |
+| 2 信任：webview | ✅ 证书在 `LocalMachine\Root` | ✅ 登录钥匙串和系统钥匙串都已信任同一张证书，未单独测试任一处 |
+| 视频号页面：网页还是 liteapp | liteapp | liteapp，未收到 `channels.weixin.qq.com` 的 HTML 页面 |
+| 3 注入：`hook` 事件的 `has_invoke`，liteapp 看 `probe` 的 `worker` | ✅ 改写后的脚本回传 6 条 `probe`，`worker` 字段未核对 | 解密 Worker 回传 6 条 `probe`，`payload.worker` 和 `page_url` 原始值未核对 |
+| 4 `decode_key` 到手 | ✅ 3 条 | ✅ 6 条 |
+| 端到端可播放文件 | ✅ H.264 和 AAC，机主确认有画面和声音 | ✅ 6 条均下载、解密成功，H.264 和 AAC，FFmpeg 完整解码无错误，机主确认时长、画面和声音正常 |
+| webview 内核与版本 | 未核对 | 未核对，UA 中有 `Chrome/144.0.0.0` |
+| webview 查不查系统信任库 | 未核对 | 未核对 |
+| mmtls host 是哪一半 | 未核对 | 未核对 |
+| api 名 / `err_msg` | api 名未核对，`err_msg` 为空 | `decrypt-worker:CUT`，`err_msg` 为空 |
+| `decode_key` 位数 / 带不带引号 | 9–10 位，字符串 | 8–10 位，十进制字符串 |
 
 ## 参考
 
