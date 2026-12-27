@@ -412,15 +412,33 @@ def test_wsl_installs_into_the_host_store_through_wslpath(make, cert):
     assert f"certutil.exe -user -addstore Root {win}" in system.calls
 
 
-#: What certutil says when the store was searched and holds no such certificate.
-NOT_FOUND = "CertUtil: -store command FAILED: 0x80092004 (-2146885628 CRYPT_E_NOT_FOUND)"
-
-
-def test_windows_says_so_when_the_store_does_not_list_it_afterwards(make):
+@pytest.mark.parametrize(
+    ("status", "diagnostic"),
+    [
+        (17, "0x80090011 (-2146893807 NTE_NOT_FOUND)"),
+        (4, "0x80092004 (-2146885628 CRYPT_E_NOT_FOUND)"),
+    ],
+)
+def test_windows_says_so_when_the_store_does_not_list_it_afterwards(make, status, diagnostic):
     t, system, output = make("windows")
-    system.answer("-store Root", returncode=4, stdout=NOT_FOUND)
+    system.answer("-store Root", status, diagnostic)
     assert not t.apply("install", ["windows"])
     assert "does not list it" in output()
+
+
+def test_windows_install_fails_when_the_store_cannot_be_read_back(make):
+    t, system, output = make("windows")
+    system.answer("-store Root", 5, "0x5")
+    assert not t.apply("install", ["windows"])
+    assert "cannot read" in output()
+    assert "installed in" not in output()
+
+
+def test_windows_successful_lookup_means_present(make):
+    t, system, output = make("windows")
+    system.answer("-store Root", 0, "NTE_NOT_FOUND")
+    assert t.apply("list", ["windows"])
+    assert r"[windows] in CurrentUser\Root" in output()
 
 
 def test_windows_remove_deletes_by_fingerprint(make, cert):
@@ -429,37 +447,48 @@ def test_windows_remove_deletes_by_fingerprint(make, cert):
     assert f"certutil.exe -user -delstore Root {cert[1]}" in system.calls
 
 
-def test_windows_does_not_read_a_store_it_could_not_search_as_an_empty_one(make):
-    """Access denied, a store that will not open: certutil fails without saying
-    CRYPT_E_NOT_FOUND, and that is not "our CA is not in there". Taking it for absence
-    would make `--list` call a trusted CA gone and `--remove` report an undo that undid
-    nothing, both with exit 0."""
-    t, system, output = make("windows")
-    system.answer("-store Root", returncode=5, stdout="CertUtil: -store command FAILED: 0x5")
-    assert not t.apply("list", ["windows"])
-    assert not t.apply("remove", ["windows"])
-    assert output().count("cannot read") == 2
-    assert "not in" not in output()
-    assert not [c for c in system.calls if "-delstore" in c]
-
-
 @pytest.mark.parametrize(
-    ("returncode", "stdout"),
+    ("action", "absent_message"),
+    [("--list", r"not in CurrentUser\Root"), ("--remove", "nothing to remove")],
+)
+@pytest.mark.parametrize(
+    ("status", "diagnostic", "absent"),
     [
-        (4, NOT_FOUND),  # WSL interop: a Linux parent sees the low byte of the HRESULT
-        (trust.CRYPT_E_NOT_FOUND, ""),  # Windows' own Python: the whole status survives
+        (2148073489, "", True),
+        (-2146893807, "", True),
+        (2148081668, "", True),
+        (-2146885628, "", True),
+        (17, "0x80090011", True),
+        (17, "NTE_NOT_FOUND", True),
+        (4, "0x80092004", True),
+        (4, "CRYPT_E_NOT_FOUND", True),
+        (5, "CertUtil: -store command FAILED: 0x5", False),
+        (17, "", False),
+        (4, "", False),
+        (1, "not found", False),
+        (1, "0x800900110 0x800920040", False),
+        (1, "OTHER_NTE_NOT_FOUND CRYPT_E_NOT_FOUND_EXTRA", False),
     ],
 )
-def test_windows_crypt_e_not_found_is_absence_not_a_failure(make, returncode, stdout):
-    """The other half: certutil ran and the store holds no such certificate. Both the
-    status and the printed code are taken, because neither reaches every caller."""
+def test_windows_failed_lookup(
+    make, cert, monkeypatch, action, absent_message, status, diagnostic, absent
+):
+    """Only a full HRESULT or an exact diagnostic establishes absence. A low byte alone
+    is ambiguous, and neither outcome permits deletion."""
     t, system, output = make("windows")
-    system.answer("-store Root", returncode=returncode, stdout=stdout)
-    assert t.apply("list", ["windows"])
-    assert t.apply("remove", ["windows"])
-    assert "[windows] not in CurrentUser\\Root" in output()
-    assert "nothing to remove" in output()
-    assert not [c for c in system.calls if "-delstore" in c]
+    system.answer("-store Root", status, diagnostic)
+    monkeypatch.setattr(Trust, "for_this_machine", lambda *args, **kwargs: t)
+    code = main(["ca", action, "--os", "windows", "--cert", str(cert[0])])
+    assert system.calls == [f"certutil.exe -user -store Root {cert[1]}"]
+    if absent:
+        assert code == 0, output()
+        assert absent_message in output()
+        assert "cannot read" not in output()
+    else:
+        assert code == 1, output()
+        assert "cannot read" in output()
+        assert "not in CurrentUser" not in output()
+        assert "nothing to remove" not in output()
 
 
 def test_windows_remove_that_did_not_delete_is_not_a_removal(make):
@@ -881,4 +910,10 @@ def test_the_script_uses_the_same_names_and_places():
     # And on which answer from a store means "it is not in there", rather than "the
     # store could not be read" - the two halves must not disagree about that either.
     assert trust.MACOS_NOT_FOUND_TEXT in text
-    assert f"{trust.CRYPT_E_NOT_FOUND:#010x}" in text
+    # Bash on Linux truncates exit codes. Check the full statuses in the actual lookup.
+    lookup = text.split("win_in_store() {", 1)[1].split("\n}", 1)[0]
+    lookup = re.sub(r"#.*", "", lookup)
+    for code in (trust.NTE_NOT_FOUND, trust.CRYPT_E_NOT_FOUND):
+        assert str(code) in lookup
+        assert str(code - (1 << 32)) in lookup
+        assert f"{code:#010x}" in lookup

@@ -1039,6 +1039,12 @@ def cmd_process(args: argparse.Namespace) -> int:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    # Redirected stdout can use a legacy code page. Keep its encoding, but don't let
+    # printing a title or restart hint interrupt the operation.
+    reconfigure = getattr(sys.stdout, "reconfigure", None)
+    if callable(reconfigure):
+        reconfigure(errors="replace")
+
     parser = build_parser()
     args = parser.parse_args(argv)
 

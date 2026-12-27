@@ -65,15 +65,12 @@ STUBS = {
     exit "$code" ;;
 esac
 exit 0""",
-    # STUB_STORE is what the search does: 0 the store holds it, 4 the store was searched
-    # and does not - certutil says CRYPT_E_NOT_FOUND, and 4 is the low byte of that
-    # HRESULT, which is all a Linux parent sees - anything else a store it could not
-    # search. STUB_DELSTORE is the deletion's own exit code.
+    # The query status and diagnostic are independent. Bash on Linux sees only the
+    # low byte of the HRESULT, which can also be an unrelated failure.
     "certutil.exe": """case " $* " in
   *" -store "*)
-    code="${STUB_STORE:-0}"
-    [ "$code" != 4 ] || echo "CertUtil: -store command FAILED: 0x80092004 CRYPT_E_NOT_FOUND"
-    exit "$code" ;;
+    printf '%s' "${STUB_STORE_OUTPUT:-}" >&2
+    exit "${STUB_STORE:-0}" ;;
   *" -delstore "*) exit "${STUB_DELSTORE:-0}" ;;
 esac""",
     "cygpath": 'echo "C:\\\\Users\\\\me$(echo "$2" | tr / \\\\\\\\)"',
@@ -464,10 +461,32 @@ def test_wsl_installs_into_the_host_store_through_wslpath(run, cert):
     assert f"certutil.exe -user -addstore Root {win}" in calls
 
 
-def test_windows_says_so_when_the_store_does_not_list_it_afterwards(run):
-    code, out, _ = run(STUB_UNAME="MINGW64_NT-10.0", STUB_STORE="4")
+@pytest.mark.parametrize(
+    ("status", "diagnostic"),
+    [
+        ("17", "0x80090011 (-2146893807 NTE_NOT_FOUND)"),
+        ("4", "0x80092004 (-2146885628 CRYPT_E_NOT_FOUND)"),
+    ],
+)
+def test_windows_says_so_when_the_store_does_not_list_it_afterwards(run, status, diagnostic):
+    code, out, _ = run(
+        STUB_UNAME="MINGW64_NT-10.0", STUB_STORE=status, STUB_STORE_OUTPUT=diagnostic
+    )
     assert code == 1
     assert "does not list it" in out
+
+
+def test_windows_install_fails_when_the_store_cannot_be_read_back(run):
+    code, out, _ = run(STUB_UNAME="MINGW64_NT-10.0", STUB_STORE="5", STUB_STORE_OUTPUT="0x5")
+    assert code == 1, out
+    assert "cannot read" in out
+    assert "installed in" not in out
+
+
+def test_windows_successful_lookup_means_present(run):
+    code, out, _ = run("--list", STUB_UNAME="MINGW64_NT-10.0", STUB_STORE_OUTPUT="NTE_NOT_FOUND")
+    assert code == 0, out
+    assert r"[windows] in CurrentUser\Root" in out
 
 
 def test_windows_remove_deletes_by_fingerprint(run, cert):
@@ -476,30 +495,41 @@ def test_windows_remove_deletes_by_fingerprint(run, cert):
     assert f"certutil.exe -user -delstore Root {cert[1]}" in calls
 
 
-def test_windows_a_store_that_could_not_be_searched_is_not_an_empty_one(run):
-    """Access denied, a store that will not open: certutil fails without saying
-    CRYPT_E_NOT_FOUND, and that is not "our CA is not in there". Reading it as absence
-    would make --list call a trusted CA gone and --remove report an undo that undid
-    nothing, both with exit 0."""
-    for action in ("--list", "--remove"):
-        code, out, calls = run(action, STUB_UNAME="MINGW64_NT-10.0", STUB_STORE="5")
-        assert code == 1
+@pytest.mark.parametrize(
+    ("action", "absent_message"),
+    [("--list", r"not in CurrentUser\Root"), ("--remove", "nothing to remove")],
+)
+@pytest.mark.parametrize(
+    ("status", "diagnostic", "absent"),
+    [
+        ("17", "0x80090011", True),
+        ("17", "NTE_NOT_FOUND", True),
+        ("4", "0x80092004", True),
+        ("4", "CRYPT_E_NOT_FOUND", True),
+        ("5", "CertUtil: -store command FAILED: 0x5", False),
+        ("17", "", False),
+        ("4", "", False),
+        ("1", "not found", False),
+        ("1", "0x800900110 0x800920040", False),
+        ("1", "OTHER_NTE_NOT_FOUND CRYPT_E_NOT_FOUND_EXTRA", False),
+    ],
+)
+def test_windows_failed_lookup(run, cert, action, absent_message, status, diagnostic, absent):
+    code, out, calls = run(
+        action, STUB_UNAME="MINGW64_NT-10.0", STUB_STORE=status, STUB_STORE_OUTPUT=diagnostic
+    )
+    assert [c for c in calls if c.startswith("certutil.exe ")] == [
+        f"certutil.exe -user -store Root {cert[1]}"
+    ]
+    if absent:
+        assert code == 0, out
+        assert absent_message in out
+        assert "cannot read" not in out
+    else:
+        assert code == 1, out
         assert "cannot read the Root store" in out
         assert "not in CurrentUser" not in out
         assert "nothing to remove" not in out
-        assert not [c for c in calls if "-delstore" in c]
-
-
-def test_windows_crypt_e_not_found_is_absence_not_a_failure(run):
-    """The other half of the same check: a search that ran and found nothing must still
-    read as "not installed", or every --list on a clean machine would be an error."""
-    code, out, calls = run("--list", STUB_UNAME="MINGW64_NT-10.0", STUB_STORE="4")
-    assert code == 0, out
-    assert "not in CurrentUser\\Root" in out
-    code, out, calls = run("--remove", STUB_UNAME="MINGW64_NT-10.0", STUB_STORE="4")
-    assert code == 0, out
-    assert "nothing to remove" in out
-    assert not [c for c in calls if "-delstore" in c]
 
 
 def test_windows_remove_that_did_not_delete_is_not_a_removal(run):

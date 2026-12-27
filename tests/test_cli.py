@@ -1,18 +1,22 @@
 """CLI surface: what is wired up, what is still a placeholder."""
 
+import io
 import json
 import os
 import subprocess
 import sys
+from functools import partial
 from pathlib import Path
 
 import pytest
 
-from tests.conftest import static_video
-from wx_dlh import __version__, platforms, trust
+from tests.conftest import FakeRunner, static_video
+from wx_dlh import __version__, pipeline, platforms, trust
 from wx_dlh.__main__ import PLANNED, _warn_unverified_platform, build_parser, main
+from wx_dlh.capture import CaptureLog, Event, Media
 from wx_dlh.downloader import DownloadResult
 from wx_dlh.keystream import HEAD_BYTES, keystream
+from wx_dlh.server import Dashboard
 
 
 def test_version_is_set():
@@ -238,6 +242,90 @@ def test_proxy_dry_run_reports_the_plan_without_listening(tmp_path, capsys):
 
 KEY = "1234567890"
 MP4_HEAD = b"\x00\x00\x00\x20ftypisom"
+
+
+def strict_stdout(monkeypatch, encoding: str) -> io.BytesIO:
+    data = io.BytesIO()
+    stream = io.TextIOWrapper(data, encoding=encoding, errors="strict", write_through=True)
+    monkeypatch.setattr(sys, "stdout", stream)
+    return data
+
+
+def test_cp1252_setup_accepts_stdout_without_reconfigure(monkeypatch):
+    stream = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", stream)
+    assert main([]) == 0
+    assert "wx-dlh" in stream.getvalue()
+
+
+@pytest.mark.parametrize(("encoding", "quit_text"), [("cp1252", "??"), ("utf-8", "退出")])
+def test_cp1252_windows_install_prints_restart_advice(tmp_path, monkeypatch, encoding, quit_text):
+    data = strict_stdout(monkeypatch, encoding)
+    runner = FakeRunner()
+
+    def windows(cert, **kwargs):
+        return trust.Trust(
+            "windows", cert, native_windows=True, which=lambda name: name, run=runner
+        )
+
+    monkeypatch.setattr(trust.Trust, "for_this_machine", windows)
+    assert main(["ca", "--install", "--system", "--ca-dir", str(tmp_path / "ca")]) == 0
+    assert [call[:3] for call in runner.calls] == [
+        ["certutil", "-addstore", "Root"],
+        ["certutil", "-store", "Root"],
+    ]
+    out = data.getvalue().decode(encoding)
+    assert r"installed in LocalMachine\Root (read back)" in out
+    assert f"Quit WeChat completely (tray -> {quit_text}) and open it again" in out
+
+
+@pytest.mark.parametrize("command", ["capture", "serve"])
+@pytest.mark.parametrize(("encoding", "display"), [("cp1252", "????"), ("utf-8", "中文标题")])
+def test_cp1252_download_keeps_chinese_filename(tmp_path, monkeypatch, command, encoding, display):
+    data = strict_stdout(monkeypatch, encoding)
+    clip = Media(url="https://example.invalid/clip", decode_key=KEY, description="中文标题")
+    event = Event(kind="capture", media=(clip,))
+    destinations = []
+
+    def download(url, dest, **kwargs):
+        destinations.append(dest)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        size = dest.write_bytes(MP4_HEAD)
+        return DownloadResult(dest, size, 0, size, MP4_HEAD, 0.1)
+
+    def capture(settings, *, addon, **kwargs):
+        addon.on_event(event)  # cmd_capture drains the runner when the listener returns
+
+    def serve(settings):
+        CaptureLog(settings.capture_dir).append_event(event)
+        dashboard = Dashboard(settings, download=download)
+        try:
+            job = dashboard.start_download(clip.url)
+        finally:
+            dashboard.close()
+        assert job.state == "done", destinations
+        return 0
+
+    monkeypatch.setattr(
+        pipeline, "CaptureRunner", partial(pipeline.CaptureRunner, download=download)
+    )
+    monkeypatch.setattr("wx_dlh.proxy.run", capture)
+    monkeypatch.setattr("wx_dlh.server.serve", serve)
+    downloads = tmp_path / "downloads"
+    if command == "capture":
+        argv = proxy_argv("capture", tmp_path)
+    else:
+        argv = ["serve", "--dir", str(downloads), "--capture-dir", str(tmp_path / "captures")]
+    code = main(argv)
+    out = data.getvalue().decode(encoding)
+    assert code == 0, (out, destinations)
+    if command == "capture":
+        assert "downloaded 1 file(s)" in out
+    (dest,) = destinations
+    assert dest.parent == downloads
+    assert dest.name.startswith("中文标题-")
+    assert dest.read_bytes() == MP4_HEAD
+    assert dest.name.replace("中文标题", display) in out
 
 
 def encrypted(plain: bytes) -> bytes:
