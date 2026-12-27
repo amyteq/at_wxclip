@@ -218,7 +218,7 @@ wx-dlh extract <目录> --tessdata-dir ~/.local/share/tessdata # 不用 root 的
 
 ## 开发流程 skill
 
-开发流程 skill 来自 [gitmunk](https://github.com/amyteq/gitmunk) 的 `dev-skills` 插件，在项目级启用：`.claude/settings.json` 登记了 `gitmunk` marketplace 并启用 `dev-skills@gitmunk`，信任本仓库目录后 Claude Code 会提示安装（[安装说明](https://github.com/amyteq/gitmunk/blob/main/docs/install.md)）。`/dev-review-pr` 跑有界的 PR review/fix 循环，不会合并 PR；`/dev-refine-issue` 把一条已有 issue 改写成可派发的工单，不碰代码。Codex 需按安装说明在用户级安装，写作 `$dev-skills:dev-review-pr`、`$dev-skills:dev-refine-issue`。参数见各 skill 的 `SKILL.md`。
+开发流程 skill 来自 [gitmunk](https://github.com/amyteq/gitmunk) 的 `dev-skills` 插件，由每个人在用户级安装，本仓库的 `.claude/settings.json` 不再启用它（[安装说明](https://github.com/amyteq/gitmunk/blob/main/docs/install.md)）。`/dev-review-pr` 跑有界的 PR review/fix 循环，不会合并 PR；`/dev-refine-issue` 把一条已有 issue 改写成可派发的工单，不碰代码。Codex 需按安装说明在用户级安装，写作 `$dev-skills:dev-review-pr`、`$dev-skills:dev-refine-issue`。参数见各 skill 的 `SKILL.md`。
 
 它们取代了仓库原先自带的 `at-review-pr` 与 `at-refine-issue`；旧副本原样留在 `.claude/archived/`，不再被加载（[amyteq/tt_tools#33](https://github.com/amyteq/tt_tools/issues/33)）。
 
