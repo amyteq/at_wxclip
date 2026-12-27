@@ -924,20 +924,27 @@ def test_preload_recovery_controls(tmp_path, monkeypatch, capsys, mode):
 
 @pytest.mark.parametrize("saved", [False, True])
 @pytest.mark.parametrize(
-    ("kind", "reason"),
+    ("kind", "proxied", "reason"),
     [
-        ("proxy", "outbound proxy"),
-        ("auth", "outbound proxy"),
-        ("refused", "outbound proxy"),
-        ("dns", "resolve"),
-        ("cert", "certificate"),
-        ("timeout", "timed out"),
-        ("reset", "interrupted"),
-        ("incomplete", "interrupted"),
-        ("eof", "interrupted"),
+        ("tunnel-407", True, "outbound proxy tunnel failed (HTTP 407)"),
+        ("tunnel-403", True, "outbound proxy tunnel failed (HTTP 403)"),
+        ("tunnel-502", True, "outbound proxy tunnel failed (HTTP 502)"),
+        ("tunnel-504", True, "outbound proxy tunnel failed (HTTP 504)"),
+        ("auth", True, "outbound proxy"),
+        ("refused", True, "outbound proxy refused"),
+        pytest.param("refused", False, "could not reach the media server", id="direct-refused"),
+        ("dns", True, "resolve the outbound proxy name. Check WX_DLH_OUTBOUND_PROXY"),
+        ("dns", False, "resolve the server name. Check DNS"),
+        ("cert", True, "certificate"),
+        ("timeout", True, "timed out"),
+        ("reset", True, "Network transfer interrupted"),
+        ("incomplete", True, "Network transfer interrupted"),
+        ("eof", True, "Network transfer interrupted"),
     ],
 )
-def test_preload_recovery_transport_advice(tmp_path, monkeypatch, capsys, saved, kind, reason):
+def test_preload_recovery_transport_advice(
+    tmp_path, monkeypatch, capsys, saved, kind, proxied, reason
+):
     media = Media(
         url="https://private.invalid/media?encfilekey=secret-query",
         url_token="&token=secret-token",
@@ -967,23 +974,27 @@ def test_preload_recovery_transport_advice(tmp_path, monkeypatch, capsys, saved,
             return chunk
 
     def serve(handler, http_class, request, **kwargs):
+        assert request.host == ("proxy.invalid:8080" if proxied else "private.invalid")
         if interrupted:
             return Interrupted(encrypted(plain))
         if kind == "auth":
             raise urllib.error.HTTPError(request.full_url, 407, raw, {}, None)
-        if kind == "refused":
-            assert request.host == "proxy.invalid:8080"
-            raise urllib.error.URLError(ConnectionRefusedError(raw))
+        if kind.startswith("tunnel-"):
+            status = kind.removeprefix("tunnel-")
+            raise urllib.error.URLError(OSError(f"Tunnel connection failed: {status} {raw}"))
         raise urllib.error.URLError(
             {
-                "proxy": OSError(f"Tunnel connection failed: 407 {raw}"),
+                "refused": ConnectionRefusedError(raw),
                 "dns": socket.gaierror(raw),
                 "cert": ssl.SSLCertVerificationError(raw),
                 "timeout": TimeoutError(raw),
             }[kind]
         )
 
-    monkeypatch.setenv("WX_DLH_OUTBOUND_PROXY", "http://proxy.invalid:8080")
+    if proxied:
+        monkeypatch.setenv("WX_DLH_OUTBOUND_PROXY", "http://proxy.invalid:8080")
+    else:
+        monkeypatch.delenv("WX_DLH_OUTBOUND_PROXY", raising=False)
     monkeypatch.setattr(urllib.request, "proxy_bypass", lambda host: False)
     monkeypatch.setattr(urllib.request.AbstractHTTPHandler, "do_open", serve)
     monkeypatch.setattr(pipeline, "_history_links", lambda *_: pytest.fail("unexpected lookup"))
@@ -994,8 +1005,14 @@ def test_preload_recovery_transport_advice(tmp_path, monkeypatch, capsys, saved,
     )
     assert main(["download", *source, "--out", str(dest)]) == 1
     out, err = capsys.readouterr()
-    assert reason in err.lower() and "Try playing" not in err
+    assert reason in err and "Try playing" not in err and "expired" not in err
+    if not proxied:
+        assert "proxy" not in err.lower()
+    if kind.startswith("tunnel-"):
+        assert "refused" not in err
+        assert ("could not reach the media server" in err) == (kind in ("tunnel-502", "tunnel-504"))
     for secret in (
+        "https://",
         "private.invalid",
         "secret-query",
         "secret-token",
@@ -1007,4 +1024,5 @@ def test_preload_recovery_transport_advice(tmp_path, monkeypatch, capsys, saved,
     assert not dest.exists() and part.exists() == interrupted
     if interrupted:
         assert part.read_bytes() == plain
-        assert "same command" in err and "resume" in err and ".part" in err
+        assert "The .part file was kept." in err
+        assert "same command" not in err and "--no-resume" not in err

@@ -216,9 +216,7 @@ def _opener(*, allow_redirects: bool) -> urllib.request.OpenerDirector:
 
 def _interrupted(reason: str, part: Path | None) -> DownloadError:
     if part and part.is_file():
-        reason += (
-            " Run the same command again to resume from .part if it matches (omit --no-resume)."
-        )
+        reason += " The .part file was kept."
     return DownloadError(reason)
 
 
@@ -226,10 +224,14 @@ def _transport_error(
     exc: Exception, part: Path | None, *, reading: bool = False, proxied: bool = False
 ) -> DownloadError:
     cause = getattr(exc, "reason", exc)
-    if str(cause).startswith("Tunnel connection failed:") or (
-        proxied and isinstance(cause, ConnectionRefusedError)
-    ):
+    if tunnel := re.match(r"Tunnel connection failed: ([0-9]{3})(?:\s|$)", str(cause)):
+        reason = f"The outbound proxy tunnel failed (HTTP {tunnel[1]})."
+        if tunnel[1] in ("502", "504"):
+            reason += " The proxy could not reach the media server."
+    elif proxied and isinstance(cause, ConnectionRefusedError):
         reason = _PROXY_REFUSED
+    elif proxied and isinstance(cause, socket.gaierror):
+        reason = "Could not resolve the outbound proxy name. Check WX_DLH_OUTBOUND_PROXY."
     elif isinstance(cause, socket.gaierror):
         reason = "Could not resolve the server name. Check DNS."
     elif isinstance(cause, ssl.SSLCertVerificationError):
@@ -237,7 +239,7 @@ def _transport_error(
     elif isinstance(cause, TimeoutError):
         reason = "The network request timed out."
     elif reading:
-        reason = "The connection was interrupted during transfer."
+        reason = "Network transfer interrupted."
     else:
         reason = "Download could not reach the media server."
     return _interrupted(reason, part)
@@ -416,7 +418,13 @@ def download(
                     f"delete {part} and download again"
                 )
         if status not in (200, 206):
-            raise _interrupted(_PROXY_REFUSED if status == 407 else f"HTTP {status}.", part)
+            reason = _PROXY_REFUSED if status == 407 else f"HTTP {status}."
+            if status in (403, 404, 410):
+                reason += (
+                    " The link may have expired. Try playing the clip again "
+                    "with capture running to get a new link."
+                )
+            raise _interrupted(reason, part)
         if start_at and status != 206:
             # The range header was ignored: the body starts at zero, so must we.
             start_at = 0
@@ -470,7 +478,7 @@ def download(
 
     if total is not None and downloaded != total:
         raise _interrupted(
-            f"Transfer interrupted. Download ended at {downloaded} of {total} bytes.", part
+            f"Network transfer interrupted. Download ended at {downloaded} of {total} bytes.", part
         )
 
     head = _promote(part, dest, require_mp4)

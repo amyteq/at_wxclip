@@ -727,7 +727,7 @@ def tail_response(body, start, **kwargs):
 
 
 @pytest.mark.parametrize("start", [50000, HEAD_BYTES + 1000])
-def test_preload_recovery_retries_interrupted_winner(tmp_path, monkeypatch, start):
+def test_preload_recovery_retries_interrupted_winner(tmp_path, monkeypatch, capsys, start):
     event = Event(kind="capture", media=(CURRENT,))
     CaptureLog(tmp_path).append_event(event)
     recorded_links(tmp_path, "bad1", "bad2", "winner")
@@ -755,6 +755,9 @@ def test_preload_recovery_retries_interrupted_winner(tmp_path, monkeypatch, star
     monkeypatch.setattr(urllib.request.OpenerDirector, "open", serve)
     args = ["download", "--from-capture", "--force", "--capture-dir", str(tmp_path)]
     assert main([*args, "--out", str(dest)]) == 1
+    error = capsys.readouterr().err
+    assert "Network transfer interrupted." in error and "The .part file was kept." in error
+    assert "resume" not in error and "same command" not in error
     assert dest.read_bytes() == PLAIN and part.read_bytes() == WINNER[:start]
     with closing(CaptureRunner(tmp_path, capture_dir=tmp_path, overwrite=True)) as runner:
         runner.on_event(event)
@@ -799,7 +802,7 @@ def test_preload_recovery_spliced_complete_part_never_counts_on_miss(tmp_path, m
     assert requests == [PROBE_RANGE] and dest.read_bytes() == PLAIN
 
 
-@pytest.mark.parametrize("stale", ["ciphertext", "spliced", "different"])
+@pytest.mark.parametrize("stale", ["ciphertext", "spliced", "different", "oversized"])
 def test_preload_recovery_current_restarts_incompatible_part(tmp_path, monkeypatch, stale):
     dest = tmp_path / "clip.mp4"
     part = tmp_path / "clip.mp4.part"
@@ -807,6 +810,7 @@ def test_preload_recovery_current_restarts_incompatible_part(tmp_path, monkeypat
         "ciphertext": GOOD[:60000],
         "spliced": WINNER[:50000] + b"!" * (len(WINNER) - 50000),
         "different": WINNER[:40000] + b"other bytes",
+        "oversized": WINNER + b"extra",
     }[stale]
     part.write_bytes(previous)
     requests = []
@@ -816,14 +820,14 @@ def test_preload_recovery_current_restarts_incompatible_part(tmp_path, monkeypat
         requests.append((request.full_url, span))
         if span == PROBE_RANGE:
             return range_response(GOOD)
-        if span and len(previous) == len(GOOD):
+        if span and len(previous) >= len(GOOD):
             raise urllib.error.HTTPError(request.full_url, 416, "past end", {}, io.BytesIO())
         return tail_response(GOOD, len(previous)) if span else TrackedResponse(GOOD)
 
     monkeypatch.setattr(urllib.request.OpenerDirector, "open", serve)
     monkeypatch.setattr(pipeline, "_history_links", lambda *_: pytest.fail("unexpected lookup"))
     result = pipeline.download_capture(CURRENT, dest, tmp_path)
-    assert result.resumed_from == 0 and dest.read_bytes() == WINNER
+    assert result.resumed_from == 0 and dest.read_bytes() == WINNER and not part.exists()
     if stale == "ciphertext":
         assert requests == [(CURRENT.download_url, None)]
         [saved] = tmp_path.glob(".failed-*/*")
@@ -907,7 +911,8 @@ def test_preload_recovery_failed_resume_head_keeps_part(tmp_path, monkeypatch, e
         expected.append(f"bytes={len(WINNER)}-")
     assert requests == expected
     assert dest.read_bytes() == PLAIN and part.read_bytes() == WINNER
-    assert "same command" in str(failure.value) and "resume" in str(failure.value)
+    assert str(failure.value).endswith("The .part file was kept.")
+    assert "same command" not in str(failure.value) and "--no-resume" not in str(failure.value)
 
 
 @pytest.mark.parametrize("defect", ["offset", "shortened", "missing"])
@@ -935,9 +940,59 @@ def test_preload_recovery_rejects_incomplete_resume_range(tmp_path, defect):
 
     with pytest.raises(DownloadError, match="range") as failure:
         download(CURRENT.download_url, dest, decode_key=KEY, require_mp4=True, urlopen=serve)
-    assert "resume" in str(failure.value)
+    reason = "Missing" if defect == "missing" else "Incomplete"
+    assert str(failure.value) == f"{reason} media range. The .part file was kept."
     assert requests == [PROBE_RANGE, f"bytes={start}-"]
     assert not dest.exists() and part.read_bytes() == PLAIN[:start]
+
+
+@pytest.mark.parametrize("caller", ["direct", "saved", "capture", "dashboard"])
+@pytest.mark.parametrize("status", [403, 404, 410, 503])
+@pytest.mark.parametrize("partial", [False, True])
+def test_preload_recovery_http_advice(tmp_path, monkeypatch, capsys, caller, status, partial):
+    event = Event(kind="capture", media=(CURRENT,))
+    CaptureLog(tmp_path).append_event(event)
+    dest = tmp_path / suggest_filename(CURRENT.url)
+    part = dest.with_suffix(".mp4.part")
+    if partial:
+        part.write_bytes(WINNER[:5000])
+
+    def fail(opener, request, timeout):
+        raw = f"exception-secret {request.full_url} {PRELOAD_KEY}"
+        raise urllib.error.HTTPError(request.full_url, status, raw, {}, None)
+
+    monkeypatch.setattr(urllib.request.OpenerDirector, "open", fail)
+    monkeypatch.setattr(pipeline, "_history_links", lambda *_: pytest.fail("unexpected lookup"))
+    reports = []
+    if caller == "capture":
+        with closing(CaptureRunner(tmp_path, capture_dir=tmp_path)) as runner:
+            runner.on_event(event)
+        reports.append(runner.summary())
+    elif caller == "dashboard":
+        with closing(Dashboard(Settings(capture_dir=tmp_path, download_dir=tmp_path))) as panel:
+            job = panel.start_download(CURRENT.url)
+        reports.append(job.error)
+    else:
+        source = (
+            [CURRENT.download_url, "--key", PRELOAD_KEY]
+            if caller == "direct"
+            else ["--from-capture", "--capture-dir", str(tmp_path)]
+        )
+        assert main(["download", *source, "--out", str(dest)]) == 1
+    out, err = capsys.readouterr()
+    reports.append(out + err)
+    for text in reports:
+        assert f"HTTP {status}." in text
+        assert ("may have expired" in text) == (status != 503)
+        assert ("Try playing the clip again with capture running" in text) == (status != 503)
+        assert ("new link" in text) == (status != 503)
+        assert ("The .part file was kept." in text) == partial
+        assert "same command" not in text and "--no-resume" not in text
+        for secret in ("https://", CDN, "clip-id", "token=", PRELOAD_KEY, "exception-secret"):
+            assert secret not in text
+    assert not dest.exists() and part.exists() == partial
+    if partial:
+        assert part.read_bytes() == WINNER[:5000]
 
 
 @pytest.mark.parametrize("caller", ["capture", "saved", "dashboard"])
