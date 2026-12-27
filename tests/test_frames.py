@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from tests.conftest import SCENE_OUTPUT
+from tests.conftest import SCENE_OUTPUT, static_video
 from wx_dlh.frames import (
     STRATEGY_EVEN,
     STRATEGY_INTERVAL,
@@ -21,7 +21,8 @@ from wx_dlh.frames import (
     take_shots,
     write_manifest,
 )
-from wx_dlh.media import MediaError, MediaInfo
+from wx_dlh.media import MediaError, MediaInfo, probe
+from wx_dlh.summarize import describe_clip
 
 
 def info(duration=7.476, **kw):
@@ -145,14 +146,60 @@ def test_shot_times_in_manifest(
         assert not ffmpeg.calls_matching("metadata=print")
 
 
-def sample_manifest(video, tmp_path, ffmpeg, duration, scenes, **options):
-    output = "".join(
+def scene_output(scenes):
+    return "".join(
         f"frame:{i} pts:{i} pts_time:{time}\nlavfi.scene_score={score}\n"
         for i, (time, score) in enumerate(scenes)
     )
-    ffmpeg.rules.insert(0, ("metadata=print", output))
+
+
+def sample_manifest(video, tmp_path, ffmpeg, duration, scenes, **options):
+    ffmpeg.rules.insert(0, ("metadata=print", scene_output(scenes)))
     shots = take_shots(video, tmp_path, info=info(duration, path=video), run=ffmpeg, **options)
     return json.loads(write_manifest(shots).read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize(
+    ("duration", "last", "changes", "expected"),
+    [
+        (5, 3.5, [(3, 0.5), (3.5, 0.4), (4, 0.9)], [0, 1, 2, 3, 3.5]),
+        (7.5, 7.46, [(3.1, 0.5), (6.3, 0.4)], [0, 1, 2, 3.1, 6.3]),
+        (5, 3.5007, [(3, 0.5), (3.5007, 0.9)], [0, 1, 2, 3]),
+    ],
+    ids=["inclusive", "unchanged", "rounds-past"],
+)
+def test_scene_limit_before_ranking(video, ffmpeg, duration, last, changes, expected):
+    static_video(ffmpeg, duration, duration, last)
+    ffmpeg.rules.insert(0, ("metadata=print", scene_output([(0, 0), *changes])))
+    strategy, times = plan(probe(video, run=ffmpeg), max_shots=5, run=ffmpeg)
+    assert strategy == "scene"
+    assert [t for t, _ in times] == expected
+
+
+@pytest.mark.parametrize(
+    ("duration", "last", "expected"),
+    [
+        (12, 11.96, [0, 1, 2]),
+        (15.04, 15, [0, 1, 2, 8.52]),
+        (30, 29.96, [0, 1, 2, 6.667, 16, 25.333]),
+    ],
+)
+def test_safe_even_plan_keeps_its_budget_and_midpoints(video, ffmpeg, duration, last, expected):
+    static_video(ffmpeg, duration, duration, last)
+    strategy, times = plan(probe(video, run=ffmpeg), run=ffmpeg)
+    assert strategy == "even"
+    assert [round(t, 3) for t, _ in times] == expected
+
+
+def test_preprobed_video_keeps_file_duration_without_reprobing(video, tmp_path, ffmpeg):
+    static_video(ffmpeg, 20, 10, 9.96)
+    metadata = probe(video, run=ffmpeg)
+    shots = take_shots(video, tmp_path, info=metadata, run=ffmpeg)
+    assert len(ffmpeg.calls_matching("ffprobe")) == 2
+    assert [s.time for s in shots.shots] == [0, 1, 2]
+    assert metadata.duration == shots.manifest()["duration"] == 20
+    assert "20.00s" in metadata.summary()
+    assert "20.0 秒" in describe_clip(metadata)
 
 
 def test_opening_leaves_room_for_the_nine_strongest_later_changes(video, tmp_path, ffmpeg):
@@ -181,6 +228,13 @@ def test_interval_ignores_max_shots(video, tmp_path, ffmpeg):
 def test_interval_keeps_times_that_round_to_the_same_seek_or_the_end(ffmpeg):
     _, times = plan(info(0.001), every=0.0004, run=ffmpeg)
     assert [t for t, _ in times] == [0, 0.0004, 0.0008]
+
+
+def test_known_picture_limit_respects_both_file_end_and_unrounded_ticks(ffmpeg):
+    _, times = plan(info(1, last_frame=1), every=0.9999, run=ffmpeg)
+    assert times == [(0, None)]
+    _, times = plan(info(1, last_frame=0.967), every=0.9671, run=ffmpeg)
+    assert times == [(0, None)]
 
 
 def test_midpoints_do_not_repeat_an_opening_seek_or_round_to_the_end(video, tmp_path, ffmpeg):

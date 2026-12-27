@@ -1,11 +1,13 @@
 """CLI surface: what is wired up, what is still a placeholder."""
 
 import json
+import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
+from tests.conftest import static_video
 from wx_dlh import __version__, platforms, trust
 from wx_dlh.__main__ import PLANNED, _warn_unverified_platform, build_parser, main
 from wx_dlh.keystream import HEAD_BYTES, keystream
@@ -397,6 +399,98 @@ def test_serve_reports_a_port_it_cannot_have(capsys):
 def test_m3_commands_are_wired_up(command):
     assert command not in PLANNED
     assert build_parser().parse_args([command, "x"]).command == command
+
+
+@pytest.mark.parametrize(
+    ("duration", "picture", "last", "every", "expected"),
+    [
+        # 30 and 60 silent frames at 30000/1001 fps, then 25 fps with longer audio.
+        pytest.param(1.001, 1.001, 0.967633, None, [0, 0.242, 0.726], id="silent30"),
+        pytest.param(2.002, 2.002, 1.968633, None, [0, 1, 1.484], id="silent60"),
+        pytest.param(1.05, 1, 0.960, None, [0, 0.24, 0.72], id="audio1"),
+        pytest.param(2.05, 2, 1.960, None, [0, 1, 1.48], id="audio2"),
+        pytest.param(20, 10, 9.960, None, [0, 1, 2], id="static10"),
+        pytest.param(10.05, 10, 9.960, 5, [0, 5], id="interval10"),
+        pytest.param(1.001, 1.001, 0.967633, 0.967, [0, 0.967], id="below"),
+        pytest.param(1.001, 1.001, 0.967633, 0.968, [0], id="above"),
+        pytest.param(1.001, 1.001, 0.967633, 0.967633, [0], id="rounds-past"),
+        pytest.param(1.04, 1.04, 1, 1, [0, 1], id="exact"),
+        pytest.param(
+            2.05, 2, 1.96, 0.28, [0, 0.28, 0.56, 0.84, 1.12, 1.4, 1.68, 1.96], id="exact-tick"
+        ),
+        pytest.param(120, 120, 119.960, 5, list(range(0, 120, 5)), id="uncapped"),
+        pytest.param(1.05, 0.04, 0, None, [0], id="single-frame"),
+    ],
+)
+def test_shots_stays_on_picture(
+    video, tmp_path, ffmpeg, monkeypatch, duration, picture, last, every, expected
+):
+    static_video(ffmpeg, duration, picture, last)
+    monkeypatch.setattr("subprocess.run", ffmpeg)
+    root = tmp_path / "out"
+    options = [] if every is None else ["--every", str(every)]
+    assert main(["shots", str(video), "--out", str(root), *options]) == 0
+
+    directory = root / video.stem
+    saved = json.loads((directory / "shots.json").read_text(encoding="utf-8"))
+    assert saved["duration"] == duration
+    assert saved["strategy"] == ("even" if every is None else "interval")
+    grabs = ffmpeg.calls_matching("-frames:v")
+    seeks = [float(call[call.index("-ss") + 1]) for call in grabs]
+    assert seeks == [s["time"] for s in saved["shots"]] == expected
+    assert seeks == sorted(set(seeks)) and max(seeks) <= last
+    assert sorted(directory.glob("*.jpg")) == [directory / s["file"] for s in saved["shots"]]
+    if every is not None:
+        assert not ffmpeg.calls_matching("metadata=print")
+
+    primary, tail = ffmpeg.calls_matching("ffprobe")
+    assert "-show_streams" in primary
+    assert tail[tail.index("-select_streams") + 1] == "v:0"
+    assert "-show_frames" in tail and "-count_packets" in tail
+    assert tail[tail.index("-show_entries") + 1] == (
+        "frame=best_effort_timestamp_time:stream=nb_read_packets"
+    )
+    start, cap = tail[tail.index("-read_intervals") + 1].split("%+#")
+    assert float(start) == pytest.approx(max(0, picture - 2))
+    assert cap == "512"
+    assert ffmpeg.timeouts[ffmpeg.calls.index(tail)] == 5
+
+
+@pytest.mark.parametrize(
+    ("command", "response", "diagnostic"),
+    [
+        ("-show_streams", "corrupt", "could not parse ffprobe"),
+        (
+            "metadata=print",
+            subprocess.CompletedProcess([], 1, "", "detection failed"),
+            "detection failed",
+        ),
+        ("-frames:v", subprocess.CompletedProcess([], 1, "", "grab failed"), "grab failed"),
+        ("-frames:v", "", "wrote no still"),
+    ],
+    ids=["probe", "detection", "grab", "no-file"],
+)
+def test_shots_reports_required_failures(
+    video, tmp_path, ffmpeg, monkeypatch, capsys, command, response, diagnostic
+):
+    ffmpeg.rules.insert(0, (command, response))
+    monkeypatch.setattr("subprocess.run", ffmpeg)
+    root = tmp_path / "out"
+    assert main(["shots", str(video), "--out", str(root)]) != 0
+    assert diagnostic in capsys.readouterr().err
+    assert not (root / video.stem / "shots.json").exists()
+
+
+def test_shots_reports_a_failed_grab_after_tail_fallback(
+    video, tmp_path, ffmpeg, monkeypatch, capsys
+):
+    static_video(ffmpeg, 20, 10, 9.96)
+    ffmpeg.rules.insert(0, ("-show_frames", ""))
+    monkeypatch.setattr("subprocess.run", ffmpeg)
+    root = tmp_path / "out"
+    assert main(["shots", str(video), "--out", str(root)]) != 0
+    assert "seek 11.0 past 9.96" in capsys.readouterr().err
+    assert not (root / video.stem / "shots.json").exists()
 
 
 def test_extract_check_reports_the_ocr_setup(monkeypatch, capsys):

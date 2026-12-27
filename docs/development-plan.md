@@ -86,11 +86,11 @@
 
 ### M3 — 视频后处理
 
-- [x] 关键帧截屏（ffmpeg）—— `wx-dlh shots` 默认先取片长内的第 0、1、2 秒，再选后续场景变化最大的画面，检测结果太少时在剩余时段均匀取帧
+- [x] 关键帧截屏（ffmpeg）—— `wx-dlh shots` 默认先取第 0、1、2 秒仍有画面的时刻，再选后续场景变化最大的画面。检测结果太少时，按剩余名额均匀取帧。ffprobe 从视频流结束前 2 秒起读（最早从流起点开始），最多读 512 个包、等 5 秒。截图时间和取整到毫秒后的定位时间都不能晚于末帧。原方案越界时才按有效画面时长重算均匀取帧的张数和位置，`--every` 只剔除越界时刻。视频流时长未知、探测出错或达到读取上限时仍按文件时长选帧，截屏失败会报错
 - [x] 文字提取 —— **选了 OCR 这条路**（`wx-dlh extract`），理由见下面「文字提取选 OCR」
 - [x] 内容总结 —— `wx-dlh summarize`，prompt 在 `wx_dlh/summarize.py` 的 `SYSTEM_PROMPT`，固定样本与评判标准在 `evals/summarize/`
 - [x] `wx-dlh process <视频>` 一条命令走完三步，产物落在 `processed/<文件名>/`
-- [x] pytest 覆盖：ffprobe 解析、场景输出解析与挑帧策略、OCR 行清洗与跨帧去重、请求体形状与每条错误路径、三步的复用与续跑（都用假 runner，CI 不需要 ffmpeg 或 tesseract）
+- [x] pytest 用假 runner 覆盖 ffprobe 解析、场景检测与挑帧、OCR 行清洗与跨帧去重、请求体与错误处理、三步的复用与续跑。截屏回归测试核对短片和音频较长时的 `-ss` 参数、图片文件和 `shots.json`，也检查末帧探测失败时的回退和截屏报错。必测用例无需安装 ffmpeg、ffprobe 或 tesseract，用合成视频实测截屏时才需要 ffmpeg 和 ffprobe
 
 **退出标准 —— 部分达成**（2026-09-11）：对 M0 那条 7.48 秒的样本，`shots` 出 5 张截屏 + `shots.json`，OCR 读回可读的中文（21 行，跨帧重复已合并），`summarize --dry-run` 打出完整请求体。**真实模型调用没跑过** —— 本机没有 `ANTHROPIC_API_KEY` 也没有 `ANTHROPIC_AUTH_TOKEN`，调用路径只被假 transport 和 `--dry-run` 覆盖。拿到凭据后按 `evals/summarize/README.md` 跑一遍，把结论填进那张表，这条才算真收口。
 
