@@ -7,4 +7,12 @@
 - `run-wechat-proxied.sh` —— 带 `http_proxy` 环境变量启动 WeChat Flatpak，让**webview** 也走代理（应用内那个设置只管主进程，见 `docs/M0-runbook.md`）；同时装上下面那个 shim，并把我们 CA 的 SPKI 传给它。`--persist` 写成 flatpak override，托盘/桌面图标启动也生效
 - `build-appex-preload.sh` + `appex-flags-preload.c` —— LD_PRELOAD shim，在 exec 的那一刻给 webview（`WeChatAppEx`）追加 `--ignore-certificate-errors-spki-list=<我们的 CA>`。**webview 的根证书编译在它自己的二进制里，装 CA 对它无效**，这是唯一的入口；只放行我们这一个公钥，不是整体关掉证书校验（见 `docs/project-background.md`）
 
+## 单机网关试验
+
+只供 [`compose.gateway.yaml`](../compose.gateway.yaml) 使用。准备、机主操作、验证顺序和停止方法见[单机网关试验](../docs/docker.md#单机网关试验)。不要在宿主机直接运行以下容器入口。
+
+- `Dockerfile.wechat` 和 `.dockerignore` 只从本目录取构建文件、原有的 `appex-flags-preload.c` 和客户端入口。本地构建时校验官方 amd64 包的 SHA-256，再安装。含微信的镜像不得推送。
+- `gateway-ca.py` 在代理容器里做健康检查。它从私有卷读取并校验单张 CA 公共证书，发布到另一个卷。该脚本只在运行时挂载，两个镜像都不收它。
+- `wechat-entrypoint.sh` 在客户端容器里检查专用显示窗口和代理，校验只读证书，导入容器用户的 NSS 库并回查，再带代理和原有 shim 启动微信。检查失败直接退出。
+
 需要被 Python 代码复用的逻辑放进 `wx_dlh/`，不要留在脚本里。
