@@ -372,6 +372,19 @@ def test_macos_an_item_that_is_not_there_is_absence_not_a_failure(make, returnco
 # --- Windows / WSL -------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("stores", [(), ("windows",), ("system",), ("all",)])
+@pytest.mark.parametrize("wsl", [False, True])
+def test_windows_install_warns_only_when_running_from_wsl(make, monkeypatch, stores, wsl):
+    monkeypatch.setattr(trust, "is_wsl", lambda: wsl)
+    t, _, output = make("windows", native_windows=not wsl)
+    assert t.apply("install", t.stores(stores))
+    assert r"LocalMachine\Root (--system)" in output()
+    if wsl:
+        assert "Running from WSL is not verified" in output()
+    else:
+        assert "not verified" not in output().lower()
+
+
 def test_windows_default_is_the_current_user_root_store(make, cert):
     t, system, output = make("windows")
     win = "C:\\Users\\me" + str(cert[0]).replace("/", "\\")

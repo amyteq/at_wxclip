@@ -29,8 +29,8 @@ WeChat runs on the host, so the distro's own stores are never consulted.
     windows   CurrentUser\\Root (a confirmation dialog)
     system    LocalMachine\\Root (an administrator shell)
 
-Only Linux has been carried end to end (`docs/M0-runbook.md`); nobody has yet watched
-WeChat accept the CA on macOS or Windows (#11). So every install is read back from the
+Linux (`docs/M0-runbook.md`) and native Windows (LocalMachine\\Root, #11) passed end to end.
+macOS still awaits a retest. Every install is read back from the
 store it wrote to - on Linux every command succeeded long before WeChat accepted anything -
 and stores are searched by fingerprint, never by name: every mitmproxy CA is called
 "mitmproxy", another tool's copy may sit in the same store, and a nickname outlives the
@@ -303,6 +303,8 @@ class Trust:
             self.say("")
             for line in AFTER_INSTALL[self.os]:
                 self.say(line)
+            if self.os == "windows" and is_wsl():
+                self.say("Running from WSL is not verified (issue #11).")
             self.say("Undo with: wx-dlh ca --remove")
         return ok
 
@@ -693,8 +695,8 @@ AFTER_INSTALL: dict[str, tuple[str, ...]] = {
         "note which process connects (lsof -nP -iTCP:8899) and report it there.",
     ),
     "windows": (
-        "Quit WeChat completely (tray -> 退出) and open it again. Not yet verified with",
-        "a real WeChat on Windows (issue #11).",
+        "Quit WeChat completely (tray -> 退出) and open it again. Tested with a real WeChat",
+        "only with the certificate in LocalMachine\\Root (--system), see issue #11.",
     ),
 }
 

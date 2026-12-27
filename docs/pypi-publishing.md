@@ -46,7 +46,7 @@ owner 在 [#24 的 review](https://github.com/amyteq/at_wxclip/pull/24#discussio
 | `[tool.hatch.build.targets.sdist] include = […]` | sdist 只装白名单里的文件。**不要删**：hatch 默认把 git 没忽略的文件全打进去，而这个工作目录里有过一个未跟踪的 `~/.claude-*` 目录（Claude Code 的本机配置），默认构建会把它一起打包、一起上传 |
 | `dependencies = ["mitmproxy>=11,<13"]` | 唯一的运行时依赖，装 wx-dlh 就带上它 |
 | `license`、`license-files`、`authors` | MIT 许可证（`LICENSE` 进 wheel 和 sdist）和作者，见上面第 2、3 条 |
-| `readme`、`keywords`、`classifiers`、`[project.urls]` | PyPI 页面上的内容。`classifiers` 只写实测过的：Linux、Python 3.11 / 3.12；macOS / Windows 验证过（#11）再加。开 donation 时在 `[project.urls]` 加 `Funding` |
+| `readme`、`keywords`、`classifiers`、`[project.urls]` | PyPI 页面上的内容。`classifiers` 只列实测过的 Linux、原生 Windows 和 Python 3.11 / 3.12。macOS 验证通过（#11）后再加。开 donation 时在 `[project.urls]` 加 `Funding` |
 
 **pip 装上的只有 `wx_dlh` 包本身，`scripts/` 不在 wheel 里。** 信任 CA 是 `wx-dlh ca --install`，包里就有；`trust-ca.sh` 是它的 shell 版，留给没装 wx-dlh 的机器（例如 Docker 的宿主机；那台机器要有 openssl，子命令不用）。pip 用户还要从仓库拿的只剩 Linux 上带代理启动 WeChat 那一套（`run-wechat-proxied.sh` 和它编译的 preload shim），README 里写明了。
 

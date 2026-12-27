@@ -50,9 +50,9 @@
 
 - **Python**：MITM 代理（注入 + 抓取 `decode_key`）、keystream、直连下载、XOR 解密、以及提供管理与下载面板的 web server。运行时**只有一个第三方依赖** `mitmproxy`（代理与 CA），其余都是标准库：下载走 `urllib`，面板走 `http.server`
 - **JavaScript**：注入到视频号页面里的 hook 脚本 `web/inject.js`，和加在微信解密脚本前面的 `web/worker-hook.js`
-- [1.0.0 的目标平台](https://github.com/amyteq/at_wxclip/issues/11#issuecomment-8113179232)包括 Linux、Windows 和 macOS。目前 **Linux 原生安装已验证**，Windows 和 macOS 均未验证。
+- [1.0.0 的目标平台](https://github.com/amyteq/at_wxclip/issues/11#issuecomment-8113179232)包括 Linux、Windows 和 macOS。目前 **Linux 和 Windows 的原生安装已验证**，macOS 未验证。
 
-每个平台都要确认微信是否使用代理、是否信任本地 CA。在 WSL 里运行 `wx-dlh` 时，微信在 Windows 宿主机上，`wx-dlh ca` 默认使用 Windows 的证书库。`wx-dlh proxy` 和 `wx-dlh capture` 也会提示 Windows 未验证。各平台的验证进度见 [#11](https://github.com/amyteq/at_wxclip/issues/11)。
+每个平台都要确认微信是否使用代理、是否信任本地 CA。在 WSL 里运行 `wx-dlh` 时，微信在 Windows 宿主机上，`wx-dlh ca` 默认使用 Windows 的证书库。这种用法还没有验证，`wx-dlh proxy` 和 `wx-dlh capture` 会提示。各平台的验证进度见 [#11](https://github.com/amyteq/at_wxclip/issues/11)。
 
 **keystream 不再需要 Node。** 参考实现把它交给 `decrypt.js`（5.2 MB 的 Emscripten 产物，wasm 以 base64 内嵌，导出 `getDecryptionArray(seedString)`）；M1 把它认出来是标准 ISAAC64，用 `decode_key` 作种子填进结果数组第 0 槽，每个 64 位字按**大端**吐出 131072 字节。`wx_dlh/keystream.py` 就是这个算法的 Python 实现，和 `decrypt.js` 的输出**逐字节一致**——`evals/README.md` 的黄金样本表由 `decrypt.js` 生成，`tests/test_keystream.py` 每次都比对，`tools/keystream-golden.mjs` 可以重新生成这张表并顺手校验移植版。
 
@@ -101,7 +101,7 @@ python -m wx_dlh --help
 |------|------------------|-----------|------|
 | Linux | Flatpak 沙箱 NSS + `~/.pki/nssdb` | 发行版的信任锚目录：Arch、Fedora/RHEL（`update-ca-trust`）、Debian/Ubuntu、openSUSE（`update-ca-certificates`） | 已实测（M0） |
 | macOS | 登录钥匙串，仅当前用户信任（会弹密码框） | 系统钥匙串，admin 域信任（sudo；参考实现用的就是它） | **未验证**（#11） |
-| Windows | `CurrentUser\Root`（certutil，会弹确认框） | `LocalMachine\Root`（要「以管理员身份」开的 shell） | **未验证**（#11） |
+| Windows | `CurrentUser\Root`（certutil，会弹确认框） | `LocalMachine\Root`（要「以管理员身份」开的 shell） | 证书在 `LocalMachine\Root` 时已实测，默认位置和 WSL 未验证（#11） |
 
 Windows 上用 Windows 自己的 Python 跑就行，不需要 Git Bash（shell 版才要 Git Bash / MSYS2 / Cygwin）；**在 WSL 里跑也是装进 Windows 宿主的证书库**，因为 WeChat 跑在宿主上，WSL 发行版自己的信任库它根本不看（`--os linux` 可以改回去）。查找证书按指纹，不按名字（所有 mitmproxy CA 都叫 `mitmproxy`）；指纹由 Python 自己算，不需要 openssl（shell 版要）。
 
@@ -112,7 +112,10 @@ Windows 上用 Windows 自己的 Python 跑就行，不需要 Git Bash（shell �
 .venv/bin/python -m wx_dlh capture --count 3 --max-size 200m --wait 120
 ```
 
-在 Windows 和 macOS 上原生安装时，等代理启动后，在**微信的网络设置**中手动填写 HTTP 代理 `127.0.0.1:8899`。Windows 从系统托盘退出微信，macOS 按 ⌘Q 完全退出微信。重新打开微信，在视频号播放一条视频。代理停止后，在微信里关闭网络代理。无需更改系统代理，1.0.0 不提供自动配置。
+在 Windows 和 macOS 上原生安装时，等代理启动后，在微信的「设置 → 通用设置 → 网络代理」（菜单名以客户端为准）中手动填写 HTTP 代理 `127.0.0.1:8899`。Windows 从系统托盘退出微信，macOS 按 ⌘Q 完全退出微信。重新打开微信，在视频号播放一条视频。代理停止后，在微信里关闭网络代理。无需更改系统代理，1.0.0 不提供自动配置。
+
+- **首次设置时不要加 `--wait`。** 它从代理启动时开始计时，设置代理、重启微信和播放都算在内，120 秒可能不够。
+- **下载后核对画面。** 微信可能会预加载，抓到的第一条不一定是你点开的视频。不对就加大 `--count` 再抓一次。
 
 拆开来用也行：
 

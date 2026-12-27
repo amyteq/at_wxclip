@@ -7,16 +7,12 @@ and they are the whole of issue #11:
     routing   how WeChat's traffic reaches our proxy
     trust     how WeChat comes to accept our CA
 
-Only Linux has been carried end to end (M0, 2026-09-11), and there each half has code
-behind it: trust is `wx-dlh ca --install` plus the LD_PRELOAD spki switch the webview
-needs, routing is the in-app proxy setting plus `scripts/run-wechat-proxied.sh` -
-`docs/M0-runbook.md`. The code is not what made it verified, though; a person watching a
-real client play a video through the proxy is. On Windows and macOS the two halves stand
-differently. Trust has `wx-dlh ca --install` (#28, with `scripts/trust-ca.sh`
-from #23 for a host without wx-dlh), which installs into the keychain or the certificate
-store and reads the store back. Routing has only the reference implementation's path,
-which no one has run. Neither has been watched working against a real WeChat, and this
-module exists so that is stated out loud. `wx-dlh ca` once probed `flatpak` and
+Linux (M0, 2026-09-11) and native Windows (#11, 2026-12-27) passed end-to-end tests with
+WeChat's in-app proxy. Linux also needed `scripts/run-wechat-proxied.sh` for routing and
+`wx-dlh ca --install` plus the webview's LD_PRELOAD SPKI switch for trust (`docs/M0-runbook.md`).
+On Windows the CA in `LocalMachine\\Root` sufficed. WSL and the default `CurrentUser\\Root`
+store remain untested. This module marks macOS unverified until someone sees a real client
+play a video through the proxy. `wx-dlh ca` once probed `flatpak` and
 `certutil` whichever platform it was on, so a macOS user got three unavailable Linux
 stores and Linux-only commands to run - wrong in a way that looks like a working answer.
 `wx_dlh.trust` now picks the stores by OS; what it cannot say is whether WeChat reads them.
@@ -128,14 +124,10 @@ SUPPORT: dict[str, HostSupport] = {
     WINDOWS: HostSupport(
         platform=WINDOWS,
         name="Windows",
-        verified=False,
-        routing=r"WinINET registry values under "
-        r"`HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings` "
-        "(what the reference implementation does; never run for this project)",
-        trust=r"`wx-dlh ca --install` natively or from WSL, or `scripts/trust-ca.sh` from Git "
-        r"Bash, MSYS2, Cygwin or WSL: `CurrentUser\Root` through certutil.exe, or "
-        r"`LocalMachine\Root` with `--system`; read back from the store, never watched "
-        "against a real WeChat",
+        verified=True,  # natively; `is_verified` keeps WSL apart
+        routing="in-app proxy settings only; the Windows system proxy stays off",
+        trust="`wx-dlh ca --install --system` (or `scripts/trust-ca.sh --system`) into "
+        r"`LocalMachine\Root`. The default `CurrentUser\Root` is untested.",
         doc=PLAYBOOK,
     ),
 }
@@ -151,9 +143,9 @@ def support(platform: str | None = None) -> HostSupport | None:
 
 
 def is_verified(platform: str | None = None) -> bool:
-    """Has a real WeChat client on this platform been driven through the proxy."""
+    """Was this setup verified end to end? Native Windows and WSL count separately."""
     known = support(platform)
-    return known is not None and known.verified
+    return known is not None and known.verified and not _asked_from_wsl(platform, known.platform)
 
 
 def _asked_from_wsl(raw: str | None, platform: str) -> bool:
@@ -192,8 +184,11 @@ def status_line(platform: str | None = None) -> str:
     # From inside WSL a bare "Windows" reads as a misdetection, so say which machine is
     # meant: the host, because that is where WeChat and its certificate store are.
     label = known.name + (" host (from WSL)" if _asked_from_wsl(platform, name) else "")
-    if known.verified:
-        return f"platform: {label} - verified end to end, steps in {known.doc}"
+    if is_verified(platform):
+        status = "verified end to end"
+        if name == WINDOWS:
+            status += r" with LocalMachine\Root (--system), default CurrentUser\Root untested"
+        return f"platform: {label} - {status}, steps in {known.doc}"
     return (
         f"platform: {label} - NOT verified; routing is unimplemented and CA trust "
         f"({TRUST_COMMAND}) is untested against a real WeChat (issue #11)"
@@ -215,11 +210,12 @@ def unsupported_note(platform: str | None = None) -> str:
     # flattened it to "unknown" - so address it rather than label it; the closing line
     # below quotes the raw name, which is all anyone here knows it by.
     label = f"on {known.name}" if known else "on this platform"
+    wsl = " from WSL" if known and _asked_from_wsl(platform, known.platform) else ""
     # Off the considered platforms `wx-dlh ca --install` and trust-ca.sh both refuse to
     # run, so neither is named there.
     state = "is not verified" if known else "is not implemented"
     lines = [
-        f"Pointing WeChat at this proxy {state} {label}.",
+        f"Pointing WeChat at this proxy {state} {label}{wsl}.",
         "",
         "  what it would take, routing: " + (known.routing if known else "unknown"),
         "  what it would take, trust:   " + (known.trust if known else "unknown"),
@@ -228,7 +224,7 @@ def unsupported_note(platform: str | None = None) -> str:
     if known:
         lines += [
             "Routing has no code here yet; trust has a command. Neither has been watched "
-            "working against a real WeChat:",
+            f"working against a real WeChat{wsl}:",
             f"  {TRUST_COMMAND}   installs the CA and reads the store back "
             f"({TRUST_SCRIPT} without wx-dlh)",
         ]

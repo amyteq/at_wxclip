@@ -39,10 +39,8 @@
 # parsed before anything is installed, and where the fingerprint every store is searched
 # by comes from. Rather than install a file it never read, the script stops without it.
 #
-# Only Linux has been carried end to end (docs/M0-runbook.md). The macOS and Windows
-# branches run the commands the reference implementation documents and then check the
-# store they wrote to, but nobody has yet watched WeChat accept the CA on either - see
-# issue #11. Every install is read back from the real store afterwards: on Linux each
+# Linux (docs/M0-runbook.md) and native Windows (LocalMachine\Root, #11) passed end to end.
+# macOS still awaits a retest. Every install is read back from the store: on Linux each
 # command succeeded long before WeChat accepted anything.
 #
 # Restart WeChat after a change - the store is read at startup.
@@ -692,8 +690,11 @@ if [ "$ACTION" = "add" ]; then
       echo "note which process connects (lsof -nP -iTCP:8899) and report it there."
       ;;
     windows)
-      echo "Quit WeChat completely (tray -> 退出) and open it again. Not yet verified with"
-      echo "a real WeChat on Windows (issue #11)."
+      echo "Quit WeChat completely (tray -> 退出) and open it again. Tested with a real WeChat"
+      echo "only with the certificate in LocalMachine\\Root (--system), see issue #11."
+      if [ "$KERNEL" = Linux ] && is_wsl; then
+        echo "Running from WSL is not verified (issue #11)."
+      fi
       ;;
   esac
   echo "Undo with: scripts/trust-ca.sh --remove"

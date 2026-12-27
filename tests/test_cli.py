@@ -47,7 +47,7 @@ def test_unknown_command_is_rejected():
 
 
 def test_an_unverified_platform_is_announced_before_the_proxy_listens(monkeypatch, capsys):
-    """On Windows or macOS the proxy starts fine and captures nothing, which looks exactly
+    """On such a platform the proxy starts fine and captures nothing, which looks exactly
     like "the video has not been played yet". Say which one it is, on stderr, up front."""
     monkeypatch.setattr(platforms, "is_verified", lambda *a, **k: False)
     monkeypatch.setattr(platforms, "current", lambda *a, **k: platforms.MACOS)
@@ -146,23 +146,35 @@ def host(monkeypatch):
             return os_name
 
         monkeypatch.setattr(trust, "detect_os", detect_os)
+        monkeypatch.setattr(trust, "is_wsl", lambda: False)
 
     return pretend
 
 
-@pytest.mark.parametrize(("raw", "os_name"), [("darwin", "macos"), ("win32", "windows")])
-def test_ca_on_macos_and_windows_lists_the_stores_and_says_they_are_unverified(
-    tmp_path, capsys, host, raw, os_name
-):
-    """Since #28 `wx-dlh ca` lists the real keychain or certificate store there, which reads
+def test_ca_on_windows_lists_the_store_and_says_it_is_verified(tmp_path, capsys, host):
+    pytest.importorskip("mitmproxy")
+    host("win32", "windows")
+    assert main(["ca", "--ca-dir", str(tmp_path / "ca")]) == 0
+    out = capsys.readouterr().out
+    assert "Trust stores on this machine (windows)" in out
+    status = out.splitlines()[0]
+    assert "platform: Windows - verified end to end" in status
+    assert r"with LocalMachine\Root (--system)" in status
+    assert r"default CurrentUser\Root untested" in status
+    assert "WSL" not in status
+    assert platforms.ISSUE not in out
+
+
+def test_ca_on_macos_lists_the_stores_and_says_they_are_unverified(tmp_path, capsys, host):
+    """Since #28 `wx-dlh ca` lists the real keychain there, which reads
     like the whole answer. No real WeChat has accepted the CA through either yet, so the
     output says that in the same breath, next to the checks that would show it."""
     pytest.importorskip("mitmproxy")
-    host(raw, os_name)
+    host("darwin", "macos")
     assert main(["ca", "--ca-dir", str(tmp_path / "ca")]) == 0
     out = capsys.readouterr().out
     assert "mitmproxy-ca-cert.pem" in out
-    assert f"Trust stores on this machine ({os_name})" in out
+    assert "Trust stores on this machine (macos)" in out
     assert "wx-dlh ca --install" in out
     assert "NOT verified" in out
     assert "never watched against a real WeChat" in out

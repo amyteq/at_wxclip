@@ -85,14 +85,14 @@
 
 ## Windows 客户端
 
-**Windows 是 1.0.0 的目标平台，目前还不能标为已验证。** 2026-12-27 的实测抓到了视频，下载和播放也都成功，但 TLS 信任一项按现有判据不算通过，判据由 [#57](https://github.com/amyteq/at_wxclip/issues/57) 修改。原生安装请参阅 [Windows 代理设置与验证步骤](cross-platform-verification.md#windows)。
+**Windows 是 1.0.0 的目标平台，原生安装已验证。** 2026-12-27 的实测抓到了视频，下载和播放也都成功。TLS 信任一项按 [#57](https://github.com/amyteq/at_wxclip/issues/57) 修改后的判据也通过。在 WSL 里运行 `wx-dlh` 还没有验证。原生安装请参阅 [Windows 代理设置与验证步骤](cross-platform-verification.md#windows)。
 
-- **报告：** [#11 的 Windows 实测](https://github.com/amyteq/at_wxclip/issues/11#issuecomment-8122830172)只覆盖一台 Windows 11（x64）电脑和一个微信版本（4.1.15.12）。所测版本 `f6aa298` 的代理、注入脚本和下载代码与合并后的 `cc7a722` 相同。代理只在微信内设置，系统代理保持关闭。
+- **报告：** [#11 的 Windows 实测](https://github.com/amyteq/at_wxclip/issues/11#issuecomment-8122830172)只覆盖一台 Windows 11（x64）电脑和一个微信版本（4.1.15.12）。所测版本 `f6aa298` 的代理、注入脚本、下载器和解密代码与合并后的 `cc7a722` 相同，`capture` 的排队逻辑之后有小改动。代理只在微信内设置，系统代理保持关闭。证书装在 `LocalMachine\Root`，默认的 `CurrentUser\Root` 没有测过。
 - **客户端类型：** 视频号使用微信自带的本地包（liteapp），与 macOS 微信 4.2.1 相同。
 - **通过的检查：** 路由、注入、抓取（3 条）、下载与解密，视频是 H.264，音频是 AAC。
 - **TLS 信任：** 解密脚本 7 次都成功加载并改写。`res.wx.qq.com` 另有 2 次握手由微信中断，约 1 秒后恢复正常。
 - **本地播放：** 机主确认下载的视频有画面、有声音。
-- **已知问题：** 抓到的 3 条视频都没有标题，见 [#56](https://github.com/amyteq/at_wxclip/issues/56)。另有 4 条视频经过代理但没有抓到，原因不明，见 [#55](https://github.com/amyteq/at_wxclip/issues/55)。
+- **已知问题：** 抓到的 3 条视频都没有标题，见 [#56](https://github.com/amyteq/at_wxclip/issues/56)。另有 4 条视频经过代理但没有抓到，每条都只有 2 次请求，取的都是视频开头，符合预加载的特征。[#55 复测](https://github.com/amyteq/at_wxclip/issues/55#issuecomment-8129667437)时打开或播放的 3 条视频都有抓取记录。上次没抓到的 4 条中，1 条在这次点开后就抓到了，另外 3 条没有逐条复测。2026-12-27（UTC）复测时有 1 条视频的链接和密钥对不上，下载后无法播放，见 [#68](https://github.com/amyteq/at_wxclip/issues/68)。
 
 ### Windows 参考实现的历史做法
 
@@ -113,7 +113,7 @@
 
 [#11 的早期记录](https://github.com/amyteq/at_wxclip/issues/11#issuecomment-8121573693)区分了两次运行，均不计入合并后的复测。
 
-- **`ccc2141` 抓取失败。** 2026-12-27，在 macOS 26.4.1（arm64）和微信 4.2.1 上，请求到达了代理，TLS 验证通过。视频号使用微信自带的本地包（liteapp），没有页面 HTML 经过代理，导致页面注入失败。该次未测试播放。
+- **`ccc2141` 抓取失败。** 2026-12-27，在 macOS 26.4.1（arm64）和微信 4.2.1 上，请求到达了代理，TLS 验证通过，登录钥匙串和系统钥匙串里都装了证书。视频号使用微信自带的本地包（liteapp），没有页面 HTML 经过代理，导致页面注入失败。该次未测试播放。
 - **原型单独测试成功。** 机主确认回放时有声音。
 
 ### macOS 参考实现的历史做法

@@ -243,15 +243,15 @@ sys.exit(sys.stdin.buffer.read() != ca.load_cert(ca.cert_path(Path("/data/ca")))
 只有 AC12 全部通过，协调人才邀请机主继续。**扫码确认会占用微信的「电脑」名额，预计让本人原来电脑上的微信下线。** 不能接受就停在扫码前。
 
 1. 机主独自在本机窗口查看二维码，用自己的手机扫码并确认登录。登录和播放会在本机产生敏感记录。
-2. 打开视频号前立即按[核对 HTTPS 通信](#核对-https-通信)记下流量和事件的基线并开始观察连接。机主只播放一条自己原本能看的视频，确认画面正常，不点下载。再查一次，只算基线之后的增量。
-3. 按下文核对本次 `channels.weixin.qq.com` 的 HTTPS 通信。还须新增至少一条 `kind=capture` 事件，在原始 `payload.media` 的**同一项**里同时有非空 `url` 和 1–20 位十进制数字组成的字符串 `decode_key`。不要使用顶层已转成字符串的 `media`。原始数值、仅有 URL、探针或只有播放画面都不通过。
+2. 打开视频号前立即按[核对 HTTPS 通信](#核对-https-通信)记下流量和事件的基线并开始观察连接。机主只播放一条自己原本能看的视频，确认画面正常，不点下载。播放后再按下文计数。
+3. 按下文核对本次播放的 HTTPS 通信。视频号网页看 `channels.weixin.qq.com`。微信用自带的本地包（liteapp）时，看 `res.wx.qq.com` 上已改写的解密脚本。两种都算通过。还须新增至少一条 `kind=capture` 事件，在原始 `payload.media` 的**同一项**里同时有非空 `url` 和 1–20 位十进制数字组成的字符串 `decode_key`。不要使用顶层已转成字符串的 `media`。原始数值、仅有 URL、探针或只有播放画面都不通过。
 4. 停止播放。机主可在容器微信里退出登录，这会结束该登录会话。原电脑可能需要本人重新登录。
 
 ### 核对 HTTPS 通信
 
 1. 两次检查都先用本节末尾的计数命令记下基线，再运行下面的连接查询。查询实时显示连接，约 5 分钟后自动结束。可在另一个本机终端用 `docker exec` 核对客户端连接和代理的流量记录。看到所需响应或播放结束后，可按 `Ctrl-C` 提前停止显示，容器内的查询仍会运行到循环结束。显示结束后重新计数。不要保存或转发连接表。
-2. 先按 `DEFAULT_IGNORE_HOSTS` 排除原样转发的主机。只从基线后新增的 `traffic-*.jsonl` 记录里选一条未排除的 `kind=flow`、状态为 2xx 的响应，在本机核对其 `at` 和 `host`。播放时只看视频号主机。
-3. 在 `proxy` 容器用 `getent ahostsv4 主机名` 核对该主机的全部地址。响应同期必须有两条已建立的连接，一条从客户端到代理的 `8899`，另一条从代理到该主机的 `443`。同期代理不能连该主机任一地址的 `80`。在客户端用 `/proc/net/tcp` 的端口和套接字编号对照微信进程的 `/proc/进程号/fd`，确认来源。本轮 `tls_failed_client` 必须为零。
+2. 先按 `DEFAULT_IGNORE_HOSTS` 排除原样转发的主机。只从基线后新增的 `traffic-*.jsonl` 记录里选一条未排除的 `kind=flow`、状态为 2xx 的响应，在本机核对其 `at` 和 `host`。播放时只看 `channels.weixin.qq.com`，或 `res.wx.qq.com` 上 `injected` 为 `true` 的解密脚本响应。
+3. 在 `proxy` 容器用 `getent ahostsv4 主机名` 核对该主机的全部地址。响应同期必须有两条已建立的连接，一条从客户端到代理的 `8899`，另一条从代理到该主机的 `443`。同期代理不能连该主机任一地址的 `80`。在客户端用 `/proc/net/tcp` 的端口和套接字编号对照微信进程的 `/proc/进程号/fd`，确认来源。`tls_failed_client` 不必为零。同一主机最后一次中断后又有 2xx 响应，就算恢复，继续试验。计数结束时 `tls_unrecovered` 必须为零，否则停。
 4. 流量记录没有协议和来源。共享地址、其他请求、采样遗漏等导致无法唯一对应时就停。探针、普通 HTTP、无关的 443 连接、模拟事件和旧记录均不算。
 
 下面显示代理侧的 UTC 时间、本地端点、对端和 TCP 状态。`01` 表示已建立。也保留目的端口为 80 的其他状态，避免漏看刚关闭的连接。
@@ -277,7 +277,7 @@ for _ in range(1500):
 PY
 ```
 
-计数命令只读共享记录。比较同一轮前后的增量，计数本身不能证明 HTTPS 成功。
+计数命令读取共享卷里的全部记录。`tls_unrecovered` 只看结束值，必须为零。基线前就中断的主机到结束时仍未恢复，也要停止试验。其余各项看本轮增量。流量记录不含协议，同一主机随后返回普通 HTTP 2xx 也会被计为恢复，不能据此判定 HTTPS 成功。
 
 ```bash
 docker compose -f compose.gateway.yaml exec -T dashboard python - <<'PY'
@@ -285,10 +285,11 @@ import json
 import re
 from pathlib import Path
 from wx_dlh.capture import is_valid_decode_key
+from wx_dlh.inject import is_decrypt_worker
 from wx_dlh.proxy import DEFAULT_IGNORE_HOSTS
 
 def rows(name):
-    for path in Path("/data/captures").glob(name + "-*.jsonl"):
+    for path in sorted(Path("/data/captures").glob(name + "-*.jsonl")):
         with path.open() as log:
             for line in log:
                 yield json.loads(line)
@@ -299,18 +300,24 @@ def paired(item):
             and is_valid_decode_key(item.get("decode_key"))
             and item.get("decode_key_json_type") != "number")
 
-success = channels = refused = 0
+success = channels = worker = refused = 0
+broken = set()
 for row in rows("traffic"):
-    refused += row["kind"] == "tls_failed_client"
+    host = str(row["host"]).lower().rstrip(".")
+    if row["kind"] == "tls_failed_client":
+        refused += 1
+        broken.add(host)
     if row["kind"] == "flow" and 200 <= row["status"] < 300:
-        host = row["host"].lower().rstrip(".")
+        broken.discard(host)
         if any(re.search(pattern, host + ":") for pattern in DEFAULT_IGNORE_HOSTS):
             continue
         success += 1
         channels += host == "channels.weixin.qq.com"
+        worker += row["injected"] and is_decrypt_worker(host, row["path"])
 events = sum(row["kind"] == "capture" and any(map(paired, row["payload"]["media"]))
              for row in rows("captures"))
-print(dict(success=success, channels=channels, tls_failed_client=refused, paired_events=events))
+print(dict(success=success, channels=channels, worker=worker, tls_failed_client=refused,
+           tls_unrecovered=len(broken), paired_events=events))
 PY
 ```
 

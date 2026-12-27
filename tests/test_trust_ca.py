@@ -437,6 +437,19 @@ def test_macos_an_item_that_is_not_there_is_absence_not_a_failure(run):
 # --- Windows / WSL -------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("flags", [(), ("--windows",), ("--system",), ("--all",)])
+@pytest.mark.parametrize("wsl", [False, True])
+def test_windows_install_warns_only_when_running_from_wsl(run, flags, wsl):
+    uname = "Linux" if wsl else "MINGW64_NT-10.0"
+    code, out, _ = run(*flags, STUB_UNAME=uname, WSL_DISTRO_NAME="Ubuntu" if wsl else "")
+    assert code == 0, out
+    assert r"LocalMachine\Root (--system)" in out
+    if wsl:
+        assert "Running from WSL is not verified" in out
+    else:
+        assert "not verified" not in out.lower()
+
+
 def test_windows_default_is_the_current_user_root_store(run, cert):
     code, out, calls = run(STUB_UNAME="MINGW64_NT-10.0")
     assert code == 0, out
