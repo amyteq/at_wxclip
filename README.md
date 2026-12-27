@@ -107,6 +107,8 @@ Windows 上用 Windows 自己的 Python 跑就行，不需要 Git Bash（shell �
 
 装好 CA 后，运行 `wx-dlh capture` 即可启动代理，无需另开 `wx-dlh proxy`。默认下载并解密第一个文件后，`capture` 会自动停止代理，文件保存在 `downloads/`。
 
+`capture` 只把成功下载的文件计入 `--count`。微信预加载视频时，抓到的链接和密钥可能分别来自两次播放。如果试过旧链接后仍然下载失败，代理会继续等待新的抓取事件。可以在抓取期间试着重播这条视频，但微信不一定会再次上报。只要本次运行有过下载失败，即使后来成功，退出码仍为 1。
+
 ```bash
 .venv/bin/python -m wx_dlh capture           # 起代理 → 注入 → 抓 key → 下载 → 解密
 .venv/bin/python -m wx_dlh capture --count 3 --max-size 200m --wait 120
@@ -127,6 +129,10 @@ wx-dlh decrypt <file> --key <decode_key>     # 只对已下载的密文重跑解
 `download --list` 每行末尾的 `captured 2026-01-02 03:04:05 UTC` 表示代理收到抓取事件的时间。同一事件里的视频共用这个时间。时间缺失或无效时显示 `capture time unknown`。微信可能会预加载视频，单凭抓取时间无法判断你点开了哪一条。
 
 `--list` 和 `--from-capture` 每次都读取最近写入的一份日志，按记录顺序从 0 给可下载的条目编号，重复出现的视频也各占一个编号。只要这份日志没变，就可以用 `--index` 选择列表中对应的条目。日志更新或切换后，请重新运行 `--list` 核对编号。
+
+`download --from-capture`、`capture` 和面板下载都先用抓到的链接。只有用该条记录的密钥解密后未识别出 MP4 文件头，程序才会在同一抓取目录的 `traffic-*.jsonl` 里查找同一视频的旧链接，按从新到旧的顺序最多试 3 个不同的链接。每次只读取开头最多 128 KiB。找到匹配的链接后，程序会从头完整下载并再次检查。找不到就报错，可以在代理运行时尝试重播并重新抓取。直接指定网址、改用其他密钥或加 `--no-decrypt` 都不会查找旧链接。
+
+从抓取记录下载并解密时，只有下载完成且文件头通过检查，程序才会替换目标文件。即使用了 `--force`，失败时原文件也会保留。文件头不匹配时，已经写入磁盘的部分会单独保存在目标文件旁新建的 `.failed-*` 子目录里，不会用于续传，也不会列为可播放文件。普通下载中断仍可从 `.part` 续传。
 
 **媒体下载默认直连 CDN。** 手动下载（`download`）、自动下载（`capture`）和面板下载（`serve`）共用这条规则。WeChat 使用的抓取代理负责获取 URL 和 `decode_key`，下载器不会自动使用它。进程环境里的 `WX_DLH_OUTBOUND_PROXY` 未设置或为空时，下载器忽略系统代理和 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`（含小写形式）。
 

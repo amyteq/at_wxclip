@@ -1,16 +1,19 @@
 """Choosing what to download out of a capture, and doing it off the proxy's event loop."""
 
 import json
+import os
 import threading
 from contextlib import closing
 from pathlib import Path
 
 import pytest
 
+from wx_dlh import pipeline
 from wx_dlh.capture import Media, parse_event
-from wx_dlh.downloader import DownloadResult
+from wx_dlh.downloader import DownloadError, DownloadResult, HeaderMismatch
 from wx_dlh.pipeline import (
     CaptureRunner,
+    capture_failure,
     capture_rows,
     media_from_log,
     newest_capture_log,
@@ -278,7 +281,8 @@ def test_a_failed_download_is_recorded_and_does_not_stop_the_proxy(tmp_path):
     runner, _ = run_once(tmp_path, capture_event(), fail=True)
     assert runner.results == []
     assert len(runner.failures) == 1
-    assert "the CDN said no" in runner.summary()
+    assert "not downloaded" in runner.summary()
+    assert "the CDN said no" not in runner.summary()
 
 
 def test_a_file_already_on_disk_is_not_fetched_again(tmp_path):
@@ -315,7 +319,6 @@ def test_newest_capture_log_wins(tmp_path):
     newer = tmp_path / "captures-20260911-120000.jsonl"
     older.write_text("{}\n", encoding="utf-8")
     newer.write_text("{}\n", encoding="utf-8")
-    import os
 
     os.utime(older, (1, 1))
     assert newest_capture_log(tmp_path) == newer
@@ -381,3 +384,201 @@ def test_capture_time_requires_a_valid_timestamp_with_a_zone(received_at, expect
 def test_the_download_url_is_url_plus_token(tmp_path, count):
     _, recorder = run_once(tmp_path, capture_event(count=count))
     assert recorder.calls[0]["url"] == "https://finder.video.qq.com/251/clip0?token=0"
+
+
+CLIP = "/251/20302/stodownload?encfilekey=clip%2B1&hy=SH"
+HOST = "finder.video.qq.com"
+SELECTED = Media(url=f"https://{HOST}{CLIP}", url_token="&token=current", decode_key=KEY)
+
+
+def flow(token, **overrides):
+    return {
+        "kind": "flow",
+        "method": "GET",
+        "host": HOST,
+        "path": f"{CLIP}&token={token}",
+        "status": 206,
+        "at": "2026-01-02T10:00:00Z",
+        **overrides,
+    }
+
+
+def test_preload_recovery_history_orders_distinct_signed_links(tmp_path, monkeypatch):
+    earlier = tmp_path / "traffic-1.jsonl"
+    later = tmp_path / "traffic-2.jsonl"
+    blocked = tmp_path / "traffic-3.jsonl"
+    first = flow("first", at="2026-01-02T19:00:00+08:00")
+    third = flow("third", status=200)
+    earlier.write_bytes(
+        json.dumps(first).encode()
+        + b'\n{"text":"\xff"}\n[1,2]\n{broken\n'
+        + json.dumps(third).encode()
+        + b"\n"
+    )
+    signed = CLIP + "&token=second%3D%3D&sig=A%2Bb&v=1&v=2"
+    rows = [
+        flow("first", at="2026-01-02T01:00:00Z"),
+        flow("unused", host="findera4.video.qq.com", path=signed),
+        flow("tied"),
+        flow("current"),
+        flow("missing-time"),
+    ]
+    del rows[-1]["at"]
+    partial = json.dumps(flow("appending", at="2026-01-02T12:00:00Z"))
+    later.write_text("".join(json.dumps(row) + "\n" for row in rows) + partial[:-1])
+    os.utime(later, (100, 100))
+    blocked.write_text(json.dumps(flow("unreadable")) + "\n")
+    original_open = Path.open
+
+    def restricted_open(path, *args, **kwargs):
+        if path == blocked:
+            raise PermissionError
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", restricted_open)
+    with pytest.raises(PermissionError):
+        read_capture_log(blocked)
+    assert read_capture_log(earlier) == [first, third]
+    prefix = SELECTED.url + "&token="
+    expected = [
+        prefix + "first",
+        prefix + "tied",
+        f"https://findera4.video.qq.com{signed}",
+        prefix + "third",
+        prefix + "missing-time",
+    ]
+    assert pipeline._history_links(SELECTED, tmp_path) == expected
+    with later.open("a") as log:
+        log.write("}\n")
+    os.utime(later, (100, 100))
+    assert pipeline._history_links(SELECTED, tmp_path) == [prefix + "appending", *expected]
+
+
+def test_preload_recovery_counts_one_signed_link_once_per_playback(tmp_path):
+    """The player tags every connection, which must not use up the three attempts."""
+    rows = [flow("x", path=f"{CLIP}&token=older", at="2026-01-01T00:00:00+00:00")]
+    for second in range(4):
+        at = f"2026-01-01T05:00:0{second}+00:00"
+        rows.append(flow("x", path=f"{CLIP}&token=current&_pUid_={second}", at=at))
+        rows.append(flow("x", path=f"{CLIP}&token=newer&_pUid_={second}", at=at))
+    (tmp_path / "traffic-a.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+    assert pipeline._history_links(SELECTED, tmp_path) == [
+        f"https://{HOST}{CLIP}&token=newer&_pUid_=3",
+        f"https://{HOST}{CLIP}&token=older",
+    ]
+
+
+def test_preload_recovery_ignores_unrelated_and_malformed_traffic(tmp_path):
+    rows = [
+        flow("wrong", kind="capture"),
+        flow("wrong", method="POST"),
+        flow("wrong", status=403),
+        flow("wrong", path=None),
+        flow("wrong", host=[]),
+        flow("wrong", at="yesterday"),
+        flow("wrong", content_type="text/html; charset=utf-8"),
+    ]
+    rows.extend(
+        flow("wrong", host=host)
+        for host in (
+            "unrelated.video.qq.com",
+            HOST + ".example",
+            HOST + ":invalid",
+            "user@" + HOST,
+            HOST + "@elsewhere.invalid",
+            HOST + "\n",
+            HOST + "/other",
+            "[bad",
+            HOST + ":80",
+            "finder" + "a" * 64 + ".video.qq.com",
+        )
+    )
+    rows.extend(
+        flow("wrong", path=path)
+        for path in (
+            CLIP.replace("clip", "Clip"),
+            CLIP.replace("clip", "other"),
+            CLIP.replace("clip%2B1", ""),
+            CLIP.replace("encfilekey", "other"),
+            CLIP + "&encfilekey=",
+            CLIP + "&encfilekey=clip%2B1",
+            "https://elsewhere.invalid" + CLIP,
+            "//elsewhere.invalid" + CLIP,
+            "/\\elsewhere.invalid" + CLIP,
+            CLIP + "#fragment",
+            CLIP + "&token=%ZZ",
+            CLIP + "\r\n",
+            CLIP[1:],
+        )
+    )
+    (tmp_path / "traffic-a.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+    (tmp_path / "captures-a.jsonl").write_text(json.dumps(flow("other-log")) + "\n")
+    assert pipeline._history_links(SELECTED, tmp_path) == []
+
+
+@pytest.mark.parametrize(
+    "query", ["", "encfilekey=", "encfilekey=%20", "encfilekey=a&encfilekey=b"]
+)
+def test_preload_recovery_no_single_identity_skips_lookup(tmp_path, monkeypatch, query):
+    media = Media(url=f"https://{HOST}/x?{query}", decode_key=KEY)
+    monkeypatch.setattr(Path, "glob", lambda *_: pytest.fail("must not scan traffic"))
+    assert pipeline._history_links(media, tmp_path) == []
+
+
+@pytest.mark.parametrize("stop_after", [0, 1])
+def test_preload_recovery_failure_releases_only_the_failed_clip(tmp_path, stop_after):
+    started, release, failed, success = (threading.Event() for _ in range(4))
+    attempts, stopped, messages = [], [], []
+    recorder = Recorder()
+    media = media_payload(0) | {"url": SELECTED.url, "url_token": "&token=secret-token"}
+
+    def download(url, dest, **kwargs):
+        attempts.append(url)
+        if len(attempts) == 1:
+            started.set()
+            assert release.wait(5)
+            error = HeaderMismatch if stop_after else OSError
+            raise error(f"failed {url} {KEY}")
+        return recorder(url, dest, **kwargs)
+
+    def observe(line):
+        messages.append(line)
+        if line.startswith("!!"):
+            failed.set()
+        if line.startswith("<-"):
+            success.set()
+
+    runner = CaptureRunner(
+        tmp_path,
+        capture_dir=tmp_path / "logs",
+        stop_after=stop_after,
+        echo=observe,
+        download=download,
+        on_finished=lambda: stopped.append(True),
+        overwrite=True,
+    )
+    with closing(runner):
+        runner.on_event(worker_event(media))
+        assert started.wait(5)
+        runner.on_event(worker_event(media | {"url_token": "&token=duplicate"}))
+        release.set()
+        assert failed.wait(5)
+        assert not runner.results and len(runner.failures) == 1
+        assert not stopped and not runner.wait(0)
+        runner.on_event(worker_event(media | {"url_token": "&token=fresh"}))
+        assert success.wait(5)
+        runner.on_event(worker_event(media))
+
+    assert attempts == [media["url"] + token for token in ("&token=secret-token", "&token=fresh")]
+    assert len(runner.results) == 1 and len(runner.failures) == 1
+    assert stopped == ([True] if stop_after else [])
+    assert runner.wait(0) is bool(stop_after)
+    for output in (runner.summary(), "\n".join(messages)):
+        assert "not downloaded" in output and "Try playing" in output
+        assert all(secret not in output for secret in ("https://", "clip%2B1", "secret-token", KEY))
+
+
+def test_capture_failure_keeps_the_advice_for_an_oversized_partial():
+    exc = DownloadError("the server rejected a resume from 9 bytes; delete a.part and retry")
+    assert "delete a.part" in capture_failure(exc)
+    assert "secret" not in capture_failure(ValueError("https://cdn.invalid/?token=secret"))

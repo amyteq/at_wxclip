@@ -15,12 +15,14 @@ default is therefore the same as the reference implementation's, `media[0]`, wit
 from __future__ import annotations
 
 import json
+import re
 import threading
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 from wx_dlh import downloader
 from wx_dlh.capture import Event, Media
@@ -29,6 +31,66 @@ from wx_dlh.downloader import DownloadResult, Progress, human_size
 
 def echo_line(line: str) -> None:
     print(line, flush=True)
+
+
+def capture_failure(exc: Exception) -> str:
+    """Transport exceptions can contain the full signed URL or key."""
+    if isinstance(exc, downloader.HeaderMismatch):
+        reason = "The link and key may belong to different playbacks."
+    elif isinstance(exc, downloader.DownloadError):
+        reason = f"{exc}."  # Written without the link or the key, and may say what to delete.
+    else:
+        reason = "Check the connection and output directory."
+    return (
+        f"This clip was not downloaded. {reason} Try playing the clip again with capture running."
+    )
+
+
+def download_capture(
+    media: Media,
+    dest: Path,
+    capture_dir: Path,
+    *,
+    decode_key: str | None = None,
+    resume: bool = True,
+    overwrite: bool = False,
+    user_agent: str = downloader.DEFAULT_USER_AGENT,
+    timeout: float = downloader.DEFAULT_TIMEOUT,
+    on_progress: Callable[[Progress], None] | None = None,
+    download: Callable[..., DownloadResult] | None = None,
+) -> DownloadResult:
+    """Only a failed MP4 check with the recorded key warrants a history search."""
+    transfer = download or downloader.download
+    key = decode_key if decode_key is not None else media.decode_key
+
+    def fetch(url: str, *, probed_size: int | None = None) -> DownloadResult:
+        result = transfer(
+            url,
+            dest,
+            decode_key=key,
+            expected_size=media.file_size,
+            resume=resume and probed_size is None,
+            overwrite=overwrite,
+            require_mp4=True,
+            probed_size=probed_size,
+            user_agent=user_agent,
+            timeout=timeout,
+            on_progress=on_progress,
+        )
+        if not result.looks_like_mp4:
+            raise downloader.HeaderMismatch("MP4 header check failed")
+        return result
+
+    try:
+        return fetch(media.download_url)
+    except downloader.HeaderMismatch:
+        if key != media.decode_key:
+            raise
+        for link in _history_links(media, capture_dir)[:3]:
+            size = downloader.probe_mp4(link, key, user_agent=user_agent, timeout=timeout)
+            if size is not None:
+                return fetch(link, probed_size=size)
+        raise
 
 
 class CaptureRunner:
@@ -42,17 +104,25 @@ class CaptureRunner:
         self,
         dest_dir: Path,
         *,
+        capture_dir: Path = Path("captures"),
         index: int = 0,
         all_media: bool = False,
         max_size: int | None = None,
         stop_after: int = 1,
         overwrite: bool = False,
+        resume: bool = True,
+        user_agent: str = downloader.DEFAULT_USER_AGENT,
+        timeout: float = downloader.DEFAULT_TIMEOUT,
         echo: Callable[[str], None] = echo_line,
         on_progress: Callable[[Media, Progress], None] | None = None,
         download: Callable[..., DownloadResult] = downloader.download,
         on_finished: Callable[[], None] | None = None,
     ) -> None:
         self.dest_dir = Path(dest_dir)
+        self.capture_dir = Path(capture_dir)
+        self.resume = resume
+        self.user_agent = user_agent
+        self.timeout = timeout
         self.index = index
         self.all_media = all_media
         self.max_size = max_size
@@ -96,7 +166,7 @@ class CaptureRunner:
         chosen = []
         for media in wanted:
             if not media.decode_key_ok:
-                self.echo(f"!! skipping {media.url[:80]}: decode_key {media.decode_key!r} is bad")
+                self.echo("!! skipping clip with invalid decode_key")
                 continue
             if self.max_size is not None:
                 if media.file_size is None:
@@ -140,11 +210,14 @@ class CaptureRunner:
         size = f" ({human_size(media.file_size)})" if media.file_size else ""
         self.echo(f"-> downloading{size} to {dest}")
         try:
-            result = self.download(
-                media.download_url,
+            result = download_capture(
+                media,
                 dest,
-                decode_key=media.decode_key,
-                expected_size=media.file_size,
+                self.capture_dir,
+                download=self.download,
+                resume=self.resume,
+                user_agent=self.user_agent,
+                timeout=self.timeout,
                 overwrite=self.overwrite,
                 on_progress=(
                     (lambda progress, m=media: self.on_progress(m, progress))
@@ -153,14 +226,14 @@ class CaptureRunner:
                 ),
             )
         except Exception as exc:  # a failed clip must not take the proxy down with it
-            self.failures.append((media, exc))
-            self.echo(f"!! download failed: {exc}")
+            with self._lock:
+                self._seen.discard(media.clip)
+                self.failures.append((media, exc))
+            self.echo(f"!! download failed: {capture_failure(exc)}")
             return
         self.results.append(result)
         self.echo(f"<- {result.summary()}")
-        if not result.looks_like_mp4:
-            self.echo("!! the decrypted head is not an mp4 box - the decode_key looks wrong")
-        if self.stop_after and len(self.results) >= self.stop_after:
+        if self.stop_after and len(self.results) == self.stop_after:
             self.finished.set()
             if self.on_finished is not None:
                 self.on_finished()
@@ -179,7 +252,7 @@ class CaptureRunner:
         lines += [f"  {result.path}" for result in self.results]
         if self.failures:
             lines.append(f"{len(self.failures)} failed:")
-            lines += [f"  {media.url[:80]}: {exc}" for media, exc in self.failures]
+            lines += [f"  {capture_failure(exc)}" for _, exc in self.failures]
         return "\n".join(lines)
 
 
@@ -203,20 +276,104 @@ def newest_capture_log(capture_dir: Path, name: str = "captures") -> Path | None
     return logs[0] if logs else None
 
 
-def read_capture_log(path: Path) -> list[dict]:
-    """Skip damaged UTF-8 or JSON lines and let the caller handle file errors."""
-    records = []
-    with Path(path).open("rb") as stream:
+def _jsonl_records(path: Path) -> Iterator[dict]:
+    """A damaged physical line must not hide the next record or an earlier one."""
+    with path.open("rb") as stream:
         for line in stream:
-            if not line.strip():
-                continue
             try:
                 record = json.loads(line.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError):
+            except (ValueError, RecursionError):
                 continue
             if isinstance(record, dict):
-                records.append(record)
-    return records
+                yield record
+
+
+def read_capture_log(path: Path) -> list[dict]:
+    """Skip damaged rows, but surface errors opening the selected log."""
+    return list(_jsonl_records(Path(path)))
+
+
+_FINDER_HOST = re.compile(r"finder[a-z0-9]{0,57}\.video\.qq\.com")
+_HOST_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+_BAD_TARGET = re.compile(r"[^\x21-\x7e]|[\\#]|%(?![0-9a-fA-F]{2})")
+# WeChat's player adds this to each connection. The signed link stays the same.
+_PLAYER_TAG = re.compile(r"&_pUid_=[^&]*")
+
+
+def _clip_id(query: str) -> str | None:
+    try:
+        values = parse_qs(query, keep_blank_values=True, errors="strict").get("encfilekey", [])
+    except UnicodeError:
+        return None
+    return values[0] if len(values) == 1 and values[0].strip() else None
+
+
+def _recorded_link(row: dict, selected_host: str, clip_id: str) -> str | None:
+    """Accept only successful proxy GETs. Never re-encode a signed request target."""
+    if (
+        row.get("kind") != "flow"
+        or row.get("method") != "GET"
+        or row.get("status") not in (200, 206)
+    ):
+        return None
+    content_type = row.get("content_type", "")
+    if not isinstance(content_type, str):
+        return None
+    mime = content_type.partition(";")[0].strip().lower()
+    if (
+        mime
+        and not mime.startswith("video/")
+        and mime not in ("application/octet-stream", "binary/octet-stream", "application/mp4")
+    ):
+        return None
+    host, path = row.get("host"), row.get("path")
+    if not isinstance(host, str) or not host.isascii() or not isinstance(path, str):
+        return None
+    host = host.lower()
+    if host != selected_host and not (
+        _FINDER_HOST.fullmatch(selected_host) and _FINDER_HOST.fullmatch(host)
+    ):
+        return None
+    if not path.startswith("/") or path.startswith("//") or _BAD_TARGET.search(path):
+        return None
+    if _clip_id(path.partition("?")[2]) != clip_id:
+        return None
+    return f"https://{host}{path}"
+
+
+def _history_links(media: Media, capture_dir: Path) -> list[str]:
+    """Keep the most recent sighting of each distinct signed link for this clip."""
+    try:
+        selected = urlsplit(media.download_url)
+    except ValueError:
+        return []
+    clip_id = _clip_id(selected.query)
+    host = selected.netloc.lower()
+    if not clip_id or not all(_HOST_LABEL.fullmatch(label) for label in host.split(".")):
+        return []
+    current = _PLAYER_TAG.sub("", selected._replace(netloc=host).geturl())
+    latest: dict[str, tuple[datetime, str, int, str]] = {}
+    for log in capture_dir.glob("traffic-*.jsonl"):
+        try:
+            if log.is_symlink() or not log.is_file():
+                continue
+            modified = datetime.fromtimestamp(log.stat().st_mtime, UTC)
+            for line, row in enumerate(_jsonl_records(log)):
+                link = _recorded_link(row, host, clip_id)
+                if not link:
+                    continue
+                signed = _PLAYER_TAG.sub("", link)
+                if signed == current:
+                    continue
+                at = _timestamp(row["at"]) if "at" in row else modified
+                if at is None:
+                    continue
+                rank = at, log.name, line, link
+                if signed not in latest or rank > latest[signed]:
+                    latest[signed] = rank
+        except OSError:
+            continue  # Optional history can disappear or be unreadable.
+    return [link for *_, link in sorted(latest.values(), reverse=True)]
 
 
 def media_from_log(records: Sequence[dict], *, only_valid: bool = True) -> list[Media]:
@@ -246,15 +403,14 @@ class CaptureRow:
     liteapp: bool
 
 
-def _capture_time(received_at: object) -> str | None:
-    """Display the proxy's receipt time without assuming the reader's local time zone."""
+def _timestamp(received_at: object) -> datetime | None:
     if not isinstance(received_at, str):
         return None
     try:
         timestamp = datetime.fromisoformat(received_at)
         if timestamp.tzinfo is None:
             return None
-        return timestamp.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+        return timestamp.astimezone(UTC)
     except (ValueError, OverflowError):
         return None
 
@@ -265,7 +421,8 @@ def capture_rows(records: Iterable[dict], *, only_valid: bool = True) -> Iterato
         entries = media_from_log([record], only_valid=only_valid)
         if not entries:
             continue
-        capture_time = _capture_time(record.get("received_at"))
+        timestamp = _timestamp(record.get("received_at"))
+        capture_time = timestamp.strftime("%Y-%m-%d %H:%M:%S UTC") if timestamp else None
         liteapp = record.get("api") == "decrypt-worker:CUT"
         for media in entries:
             yield CaptureRow(media, capture_time, liteapp)

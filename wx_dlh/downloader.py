@@ -19,6 +19,7 @@ import hashlib
 import http.client
 import os
 import re
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -52,6 +53,10 @@ _RUNS_OF_SPACE = re.compile(r"\s+")
 
 class DownloadError(RuntimeError):
     """The download could not be completed. A `.part` file may be left to resume from."""
+
+
+class HeaderMismatch(DownloadError):
+    """A capture-backed transfer failed its MP4 check before publication."""
 
 
 def slugify(text: str, *, limit: int = 60) -> str:
@@ -184,11 +189,122 @@ class DownloadResult:
 
 
 def _content_length(headers: Any) -> int | None:
-    raw = headers.get("content-length")
+    raw = headers.get("Content-Length", headers.get("content-length"))
     try:
         return int(raw) if raw is not None else None
     except (TypeError, ValueError):
         return None
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _opener(*, allow_redirects: bool) -> urllib.request.OpenerDirector:
+    proxy = os.environ.get("WX_DLH_OUTBOUND_PROXY")
+    proxies = {"http": proxy, "https": proxy} if proxy else {}
+    handlers = [urllib.request.ProxyHandler(proxies)]
+    if not allow_redirects:
+        handlers.append(_NoRedirect())
+    return urllib.request.build_opener(*handlers)
+
+
+def _read_up_to(response: Any, limit: int, chunk_size: int = CHUNK_SIZE) -> bytes:
+    data = bytearray()
+    while len(data) < limit:
+        chunk = response.read(min(chunk_size, limit - len(data)))
+        if not chunk:
+            break
+        data.extend(chunk)
+    return bytes(data)
+
+
+def _content_range(headers: Any) -> tuple[int, int, int] | None:
+    raw = headers.get("Content-Range", headers.get("content-range", ""))
+    match = re.fullmatch(r"bytes ([0-9]+)-([0-9]+)/([0-9]+)", raw, re.IGNORECASE)
+    if not match:
+        return None
+    return tuple(map(int, match.groups()))
+
+
+def _transfer_size(
+    headers: Any, start_at: int, *, check_range: bool, probed_size: int | None
+) -> int | None:
+    length = _content_length(headers)
+    if check_range:
+        span = _content_range(headers)
+        if span:
+            first, last, size = span
+            if first != start_at or last + 1 != size or length not in (None, size - first):
+                raise DownloadError("incomplete media range")
+            length = size - first
+        elif not start_at:
+            raise DownloadError("missing media range")
+    total = start_at + length if length is not None else None
+    if probed_size is None:
+        return total
+    if total is not None and total != probed_size:
+        raise DownloadError("media size changed after the header check")
+    return probed_size
+
+
+def probe_mp4(
+    url: str,
+    decode_key: str,
+    *,
+    user_agent: str = DEFAULT_USER_AGENT,
+    timeout: float = DEFAULT_TIMEOUT,
+) -> int | None:
+    """Return the object's reported size only for a complete, matching head."""
+    request = urllib.request.Request(
+        url, headers={"User-Agent": user_agent, "Range": f"bytes=0-{HEAD_BYTES - 1}"}
+    )
+    try:
+        with _opener(allow_redirects=False).open(request, timeout=timeout) as response:
+            if response.status != 206:
+                return None
+            span = _content_range(response.headers)
+            if not span:
+                return None
+            first, last, size = span
+            count = min(HEAD_BYTES, size)
+            if first != 0 or last + 1 != count:
+                return None
+            length = _content_length(response.headers)
+            if length is not None and length != count:
+                return None
+            body = _read_up_to(response, count)
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        return None
+    except (OSError, ValueError, http.client.HTTPException):
+        return None
+    if len(body) == count and looks_like_mp4(HeadDecryptor(decode_key).update(body)):
+        return size
+    return None
+
+
+def _isolate(part: Path) -> None:
+    """Keep rejected bytes out of both the resume path and the flat dashboard listing."""
+    if part.is_file():
+        directory = Path(tempfile.mkdtemp(prefix=".failed-", dir=part.parent))
+        part.rename(directory / part.name)
+
+
+def _check_head(head: bytes, part: Path) -> None:
+    if not looks_like_mp4(head):
+        _isolate(part)  # If this fails, do not try a replacement.
+        raise HeaderMismatch("MP4 header check failed")
+
+
+def _promote(part: Path, dest: Path, require_mp4: bool) -> bytes:
+    with part.open("rb") as stream:
+        head = stream.read(HEAD_SAMPLE)
+    if require_mp4:
+        _check_head(head, part)
+    part.replace(dest)
+    return head
 
 
 def download(
@@ -199,6 +315,8 @@ def download(
     expected_size: int | None = None,
     resume: bool = True,
     overwrite: bool = False,
+    require_mp4: bool = False,
+    probed_size: int | None = None,
     user_agent: str = DEFAULT_USER_AGENT,
     timeout: float = DEFAULT_TIMEOUT,
     chunk_size: int = CHUNK_SIZE,
@@ -209,8 +327,8 @@ def download(
 ) -> DownloadResult:
     """Fetch `url` into `dest`, decrypting the head with `decode_key` on the way.
 
-    Returns once the file is complete and renamed into place. Anything short of that
-    raises `DownloadError` and leaves the `.part` file for the next attempt.
+    Capture downloads validate the staged head before publication. A probed link
+    must deliver the size from its range response without redirecting.
     """
     dest = Path(dest)
     if dest.exists() and not overwrite:
@@ -219,7 +337,7 @@ def download(
     dest.parent.mkdir(parents=True, exist_ok=True)
 
     start_at = part.stat().st_size if resume and part.is_file() else 0
-    if not resume:
+    if not resume and not require_mp4:
         part.unlink(missing_ok=True)
 
     request = urllib.request.Request(url, headers={"User-Agent": user_agent})
@@ -228,8 +346,7 @@ def download(
 
     proxy = os.environ.get("WX_DLH_OUTBOUND_PROXY") if urlopen is None else None
     if urlopen is None:
-        proxies = {"http": proxy, "https": proxy} if proxy else {}
-        urlopen = urllib.request.build_opener(urllib.request.ProxyHandler(proxies)).open
+        urlopen = _opener(allow_redirects=probed_size is None).open
 
     started = time.monotonic()
     try:
@@ -245,47 +362,72 @@ def download(
                 raise DownloadError("invalid WX_DLH_OUTBOUND_PROXY address") from exc
         raise
     except urllib.error.HTTPError as exc:
+        exc.close()
         # 416 means the range is past the end - the file is already whole, or the .part
         # is longer than the resource and has to go.
         if exc.code == 416 and start_at:
             if expected_size is not None and start_at == expected_size:
-                part.replace(dest)
-                with dest.open("rb") as fh:
-                    head = fh.read(HEAD_SAMPLE)
+                head = _promote(part, dest, require_mp4)
                 elapsed = time.monotonic() - started
                 return DownloadResult(dest, start_at, start_at, 0, head, elapsed, expected_size)
             raise DownloadError(
                 f"the server rejected a resume from {start_at} bytes; "
                 f"delete {part} and download again"
             ) from exc
-        raise DownloadError(f"HTTP {exc.code} {exc.reason} for {url}") from exc
-    except OSError as exc:
-        raise DownloadError(f"could not reach {url}: {exc}") from exc
+        raise DownloadError(f"HTTP {exc.code}") from None
+    except OSError:
+        raise DownloadError("could not reach the media server") from None
 
     with response:
         status = getattr(response, "status", None) or response.getcode()
+        if status not in (200, 206):
+            raise DownloadError(f"HTTP {status}")
         if start_at and status != 206:
             # The range header was ignored: the body starts at zero, so must we.
             start_at = 0
-            part.unlink(missing_ok=True)
-        length = _content_length(response.headers)
-        total = start_at + length if length is not None else None
+            if not require_mp4:
+                part.unlink(missing_ok=True)
+        total = _transfer_size(
+            response.headers,
+            start_at,
+            check_range=require_mp4 and status == 206,
+            probed_size=probed_size,
+        )
+        if require_mp4 and total is None and expected_size:
+            # Without a server length the recorded size is our only truncation check.
+            total = expected_size
 
         decryptor = (
             HeadDecryptor(decode_key, offset=start_at, head_bytes=head_bytes)
             if decode_key
             else None
         )
-        head = b""
         downloaded = start_at
         last_report = 0.0
 
+        # Check the staged prefix before writing any new bytes. A short interrupted
+        # response may not contain a whole sample yet, so keep it resumable.
+        prefix = b""
+        if require_mp4 and decryptor is not None:
+            previous = b""
+            if start_at:
+                with part.open("rb") as stream:
+                    previous = stream.read(HEAD_SAMPLE)
+            prefix = decryptor.update(
+                _read_up_to(response, HEAD_SAMPLE - len(previous), chunk_size)
+            )
+            downloaded += len(prefix)
+            sample = previous + prefix
+            if len(sample) == HEAD_SAMPLE or total is None or downloaded == total:
+                _check_head(sample, part)
+            if not start_at:
+                _isolate(part)  # A previous partial was ignored by the caller or server.
+
         with part.open("ab" if start_at else "wb") as fh:
+            fh.write(prefix)
             while chunk := response.read(chunk_size):
                 if decryptor is not None:
                     chunk = decryptor.update(chunk)
-                if not head and downloaded == 0:
-                    head = chunk[:HEAD_SAMPLE]
                 fh.write(chunk)
                 downloaded += len(chunk)
                 now = time.monotonic()
@@ -302,9 +444,6 @@ def download(
             f"download ended at {downloaded} of {total} bytes; {part} can be resumed"
         )
 
-    part.replace(dest)
-    if not head:  # a pure resume never saw byte zero
-        with dest.open("rb") as fh:
-            head = fh.read(HEAD_SAMPLE)
+    head = _promote(part, dest, require_mp4)
     decrypted = min(downloaded, head_bytes) if decryptor is not None else 0
     return DownloadResult(dest, downloaded, start_at, decrypted, head, elapsed, expected_size)

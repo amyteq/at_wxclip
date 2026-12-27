@@ -8,16 +8,19 @@ that are awkward to provoke for real.
 
 import http.client
 import http.server
+import io
 import os
 import socketserver
 import threading
 import urllib.error
 import urllib.request
 from contextlib import closing, contextmanager
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from wx_dlh import downloader, pipeline
 from wx_dlh.__main__ import main
 from wx_dlh.capture import CaptureLog, Event, Media
 from wx_dlh.config import Settings
@@ -542,3 +545,447 @@ def test_the_digest_name_is_stable_for_a_clip_but_not_shared_between_clips():
     one = "https://finder.video.qq.com/251/a"
     assert suggest_filename(one) == suggest_filename(one)
     assert suggest_filename(one) != suggest_filename("https://finder.video.qq.com/251/b")
+
+
+class TrackedResponse(FakeResponse):
+    """Record actual body consumption, including short reads and early closes."""
+
+    def __init__(self, *args, chunk_size=12001, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.chunk_size = chunk_size
+        self.reads = []
+        self.closed = False
+
+    def read(self, size=-1):
+        data = super().read(min(size, self.chunk_size) if size >= 0 else len(self._body))
+        self.reads.append((size, len(data)))
+        return data
+
+    def close(self):
+        self.closed = True
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+@pytest.mark.parametrize("start", [0, 3, 5000, len(PLAIN)])
+def test_preload_recovery_rejects_before_promotion_and_retries_from_zero(
+    tmp_path, start, monkeypatch
+):
+    dest = tmp_path / "clip.mp4"
+    part = tmp_path / "clip.mp4.part"
+    bad = b"!" * len(PLAIN)
+    requests = []
+    promoted = []
+    replace = Path.replace
+
+    def observe(path, target):
+        if target == dest:
+            promoted.append(path.read_bytes())
+        return replace(path, target)
+
+    monkeypatch.setattr(Path, "replace", observe)
+
+    def invalid(request, timeout):
+        requests.append(request.get_header("Range"))
+        if start == len(PLAIN):
+            raise urllib.error.HTTPError(request.full_url, 416, "past end", {}, io.BytesIO())
+        return TrackedResponse(ciphertext(bad)[start:], 206 if start else 200, chunk_size=5)
+
+    options = dict(decode_key=KEY, expected_size=len(PLAIN), require_mp4=True)
+    url = "https://cdn.invalid/clip"
+    for attempt in (1, 2):
+        if start:
+            part.write_bytes(bad[:start])
+        with pytest.raises(DownloadError):
+            download(url, dest, urlopen=invalid, **options)
+        assert not promoted and not dest.exists() and not part.exists()
+        if start:
+            saved = list(tmp_path.glob("*/*"))
+            assert len({path.parent for path in saved}) == attempt
+            assert all(path.read_bytes().startswith(bad[:start]) for path in saved)
+
+    def valid(request, timeout):
+        requests.append(request.get_header("Range"))
+        return TrackedResponse(CIPHER, chunk_size=3)
+
+    result = download(url, dest, urlopen=valid, **options)
+    assert requests == [f"bytes={start}-" if start else None] * 2 + [None]
+    assert result.looks_like_mp4 and result.resumed_from == 0
+    assert promoted == [PLAIN] and dest.read_bytes() == PLAIN
+
+
+@pytest.mark.parametrize("start", [3, 5000, HEAD_BYTES + 1, len(PLAIN)])
+def test_preload_recovery_preserves_interrupted_valid_part(tmp_path, start):
+    dest = tmp_path / "clip.mp4"
+    part = tmp_path / "clip.mp4.part"
+    url = "https://cdn.invalid/x"
+    options = dict(decode_key=KEY, expected_size=len(CIPHER), require_mp4=True)
+
+    def interrupted(request, timeout):
+        return TrackedResponse(CIPHER[:start], headers={"content-length": str(len(CIPHER) + 1)})
+
+    with pytest.raises(DownloadError, match="ended at"):
+        download(url, dest, urlopen=interrupted, **options)
+    assert not dest.exists() and part.read_bytes() == PLAIN[:start]
+
+    def resume(request, timeout):
+        assert request.get_header("Range") == f"bytes={start}-"
+        if start == len(PLAIN):
+            raise urllib.error.HTTPError(url, 416, "past end", {}, None)
+        return TrackedResponse(CIPHER[start:], 206, chunk_size=7)
+
+    result = download(url, dest, urlopen=resume, **options)
+    assert result.resumed_from == start and result.looks_like_mp4
+    assert dest.read_bytes() == PLAIN and not part.exists()
+
+
+def test_preload_recovery_isolation_failure_stops_safely(tmp_path, monkeypatch):
+    dest = tmp_path / "clip.mp4"
+    part = tmp_path / "clip.mp4.part"
+    dest.write_bytes(PLAIN)
+    part.write_bytes(b"!" * 20)
+
+    def refuse(*args, **kwargs):
+        raise PermissionError
+
+    monkeypatch.setattr("tempfile.mkdtemp", refuse)
+    with pytest.raises((OSError, DownloadError)) as error:
+        download(
+            "https://cdn.invalid/x",
+            dest,
+            decode_key=KEY,
+            require_mp4=True,
+            overwrite=True,
+            urlopen=lambda *a, **kw: TrackedResponse(CIPHER[20:], status=206),
+        )
+    assert not isinstance(error.value, downloader.HeaderMismatch)
+    assert part.read_bytes().startswith(b"!" * 20) and dest.read_bytes() == PLAIN
+
+
+PRELOAD_KEY = "13835058055282163713"
+CLIP_PATH = "/251/stodownload?encfilekey=clip-id&token="
+CDN = "finder.video.qq.com"
+ALTERNATE = "findera4.video.qq.com"
+PROBE_RANGE = "bytes=0-131071"
+CURRENT = Media(
+    url=f"https://{CDN}/251/stodownload?encfilekey=clip-id",
+    url_token="&token=current",
+    decode_key=PRELOAD_KEY,
+    file_size=len(PLAIN),
+)
+WINNER = PLAIN[:HEAD_BYTES] + b"W" * 2500
+GOOD = ciphertext(WINNER, PRELOAD_KEY)
+BAD = ciphertext(b"-" * len(PLAIN), PRELOAD_KEY)
+
+
+def recorded_links(directory, *tokens):
+    log = CaptureLog(directory, "traffic")
+    for token in reversed(tokens):
+        log.append(
+            {
+                "kind": "flow",
+                "method": "GET",
+                "host": ALTERNATE,
+                "path": CLIP_PATH + token,
+                "status": 206,
+                "at": "2026-01-01T10:00:00Z",
+            }
+        )
+
+
+def range_response(body):
+    end = min(len(body), HEAD_BYTES)
+    return TrackedResponse(
+        body[:end],
+        206,
+        {"Content-Range": f"bytes 0-{end - 1}/{len(body)}", "Content-Length": str(end)},
+    )
+
+
+@pytest.mark.parametrize("caller", ["capture", "saved", "dashboard"])
+@pytest.mark.parametrize("recover", [False, True])
+def test_preload_recovery_callers(tmp_path, proxy_env, monkeypatch, capsys, caller, recover):
+    proxy_env("conflict", "explicit")
+    captures = tmp_path / "history"
+    directory = tmp_path / "dl"
+    event = Event(kind="capture", media=(CURRENT,))
+    CaptureLog(captures).append_event(event)
+    recorded_links(captures, "bad", "winner", "later")
+    original = ciphertext(PLAIN, PRELOAD_KEY)
+    replies = [TrackedResponse(BAD if recover else original)]
+    if recover:
+        replies += [range_response(BAD), range_response(GOOD), TrackedResponse(GOOD)]
+    else:
+
+        def no_scan(*args):
+            pytest.fail("working link must not read traffic")
+
+        monkeypatch.setattr(pipeline, "_history_links", no_scan, raising=False)
+    requests = []
+
+    def respond(handler, http_class, req, **kwargs):
+        requests.append(
+            (
+                req.full_url,
+                req.get_header("Range"),
+                req.host,
+                req.get_header("User-agent"),
+                req.timeout,
+            )
+        )
+        return replies[len(requests) - 1]
+
+    monkeypatch.setattr(urllib.request.AbstractHTTPHandler, "do_open", respond)
+    dest = directory / suggest_filename(CURRENT.url)
+    options = ["--capture-dir", str(captures), "--user-agent", "test agent", "--timeout", "7"]
+    if caller == "capture":
+        stops = []
+
+        def run(settings, addon, on_ready, **kwargs):
+            on_ready(lambda: stops.append(True))
+            addon.on_event(event)
+
+        monkeypatch.setattr("wx_dlh.__main__._ensure_ca", lambda *_: tmp_path / "stub")
+        monkeypatch.setattr("wx_dlh.proxy.run", run)
+        assert main(["capture", "--dir", str(directory), *options]) == 0
+        assert stops == [True]
+        assert "downloaded 1 file(s)" in capsys.readouterr().out
+    elif caller == "saved":
+        dest = directory / "chosen.mp4"
+        assert main(["download", "--from-capture", "--out", str(dest), *options]) == 0
+        assert capsys.readouterr().out.count(str(dest)) == 1
+    else:
+        with closing(Dashboard(Settings(capture_dir=captures, download_dir=directory))) as panel:
+            job = panel.start_download(CURRENT.url)
+        assert job.state == JOB_DONE and job.path == str(dest) and job.looks_like_mp4
+        assert job.downloaded == job.total == len(PLAIN)
+        assert len(panel.jobs()) == 1
+
+    expected = [(CURRENT.download_url, None)]
+    if recover:
+        prefix = f"https://{ALTERNATE}{CLIP_PATH}"
+        expected += [
+            (prefix + "bad", PROBE_RANGE),
+            (prefix + "winner", PROBE_RANGE),
+            (prefix + "winner", None),
+        ]
+    ua, timeout = (
+        (downloader.DEFAULT_USER_AGENT, 30) if caller == "dashboard" else ("test agent", 7)
+    )
+    assert requests == [(*pair, "outbound.invalid:8080", ua, timeout) for pair in expected]
+    assert all(reply.closed for reply in replies)
+    assert dest.read_bytes() == (WINNER if recover else PLAIN)
+    assert list(directory.iterdir()) == [dest]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "ignored",
+        "offset",
+        "too-short",
+        "truncated",
+        "redirect",
+        "expired",
+        "timeout",
+        "bad",
+        "small",
+        "full",
+    ],
+)
+def test_preload_recovery_probe_bounds(tmp_path, monkeypatch, proxy_env, case):
+    proxy_env("conflict", "unset")
+    requests = []
+    probe = range_response(GOOD)
+    if case == "ignored":
+        probe = TrackedResponse(GOOD)
+    elif case == "offset":
+        probe.headers["Content-Range"] = f"bytes 1-131072/{len(GOOD)}"
+    elif case == "too-short":
+        probe = TrackedResponse(GOOD[:32], 206, {"content-range": "bytes 0-31/999"})
+    elif case == "truncated":
+        probe._body = probe._body[:-1]
+    elif case == "redirect":
+        probe = TrackedResponse(GOOD, 302, {"location": "https://elsewhere.invalid/redirect"})
+    elif case == "expired":
+        probe = TrackedResponse(GOOD, 403)
+    elif case == "bad":
+        probe = range_response(BAD)
+    elif case == "small":
+        probe = range_response(GOOD[:39])
+        probe.chunk_size = 3
+
+    def respond(handler, http_class, req, **kwargs):
+        requests.append((req.full_url, req.get_header("Range"), req.host))
+        if case == "timeout":
+            raise TimeoutError(req.full_url)
+        return probe
+
+    monkeypatch.setattr(urllib.request.AbstractHTTPHandler, "do_open", respond)
+    expected = {"small": 39, "full": len(GOOD)}.get(case)
+    assert downloader.probe_mp4(CURRENT.download_url, PRELOAD_KEY) == expected
+    assert requests == [(CURRENT.download_url, PROBE_RANGE, CDN)]
+    if case != "timeout":
+        assert probe.closed
+    n = sum(size for _, size in probe.reads)
+    assert all(0 < size <= HEAD_BYTES for size, _ in probe.reads)
+    assert n <= HEAD_BYTES
+    if case in ("ignored", "redirect", "offset", "expired", "too-short"):
+        assert probe.reads == []
+    elif case in ("full", "bad", "small"):
+        assert n == (39 if case == "small" else HEAD_BYTES)
+        assert len(probe.reads) > 1
+
+
+@pytest.mark.parametrize(
+    "failure",
+    ["original", "fourth", "changed", "interrupted", "short", "redirect", "promotion", "none"],
+)
+def test_preload_recovery_overwrite_and_limits(tmp_path, monkeypatch, proxy_env, failure):
+    proxy_env("conflict", "unset")
+    dest = tmp_path / "existing.mp4"
+    dest.write_bytes(PLAIN)
+    captures = tmp_path / "captures"
+    CaptureLog(captures).append_event(Event(kind="capture", media=(CURRENT,)))
+    recorded_links(captures, "1", "2", "3", "4")
+    requests = []
+    replies = []
+    observed = []
+
+    def respond(handler, http_class, req, **kwargs):
+        requests.append((req.full_url, req.get_header("Range")))
+        observed.append(dest.read_bytes())
+        if req.full_url == CURRENT.download_url:
+            if failure == "original":
+                raise OSError(CURRENT.download_url)
+            reply = TrackedResponse(BAD)
+        elif req.get_header("Range"):
+            reply = range_response(
+                BAD if failure == "fourth" and not req.full_url.endswith("4") else GOOD
+            )
+        elif failure == "redirect":
+            reply = TrackedResponse(GOOD, 302, {"location": "https://elsewhere.invalid/x"})
+        elif failure == "interrupted":
+            reply = TrackedResponse(GOOD[:4096], headers={"content-length": str(len(GOOD))})
+        elif failure == "short":
+            reply = TrackedResponse(GOOD[:4096], headers={})
+        else:
+            reply = TrackedResponse(BAD if failure == "changed" else GOOD)
+        replies.append(reply)
+        return reply
+
+    monkeypatch.setattr(urllib.request.AbstractHTTPHandler, "do_open", respond)
+    if failure == "promotion":
+
+        def reject(path, target):
+            observed.append(dest.read_bytes())
+            raise PermissionError(CURRENT.download_url)
+
+        monkeypatch.setattr(Path, "replace", reject)
+
+    args = ["download", "--from-capture", "--capture-dir", str(captures), "--out", str(dest)]
+    assert main(args) == 1 and not requests
+    assert main([*args, "--force"]) == (0 if failure == "none" else 1)
+    expected = [(CURRENT.download_url, None)]
+    prefix = f"https://{ALTERNATE}{CLIP_PATH}"
+    if failure == "fourth":
+        expected += [(prefix + token, PROBE_RANGE) for token in ("1", "2", "3")]
+        assert sum(n for reply in replies[1:] for _, n in reply.reads) == 384 * 1024
+    elif failure != "original":
+        expected += [(prefix + "1", PROBE_RANGE), (prefix + "1", None)]
+    assert requests == expected
+    assert all(reply.closed for reply in replies)
+    assert all(data == PLAIN for data in observed)
+    assert dest.read_bytes() == (WINNER if failure == "none" else PLAIN)
+    if failure == "interrupted":
+        assert dest.with_suffix(".mp4.part").read_bytes() == WINNER[:4096]
+
+
+@pytest.mark.parametrize("caller", ["capture", "saved", "retry"])
+@pytest.mark.parametrize("history", [False, True])
+def test_preload_recovery_miss_is_private_and_not_counted(
+    tmp_path, monkeypatch, proxy_env, capsys, caller, history
+):
+    proxy_env("conflict", "unset")
+    captures = tmp_path / "logs"
+    dest = tmp_path / "dl"
+    event = Event(kind="capture", media=(CURRENT,))
+    CaptureLog(captures).append_event(event)
+    if history:
+        recorded_links(captures, "expired-secret", "bad-secret")
+    requests = []
+
+    def respond(handler, http_class, req, **kwargs):
+        requests.append(req.full_url)
+        if req.full_url.endswith("retried"):
+            return TrackedResponse(GOOD)
+        if "expired-secret" in req.full_url:
+            raise TimeoutError(f"{req.full_url} {PRELOAD_KEY}")
+        return range_response(BAD) if req.get_header("Range") else TrackedResponse(BAD)
+
+    monkeypatch.setattr(urllib.request.AbstractHTTPHandler, "do_open", respond)
+    args = ["--dir", str(dest), "--capture-dir", str(captures)]
+    if caller != "saved":
+        stops = []
+        failed = threading.Event()
+
+        def run(settings, addon, on_ready, **kwargs):
+            on_ready(lambda: stops.append(True))
+            addon.on_event(event)
+            if caller == "retry":
+                assert failed.wait(timeout=5) and not stops
+                retried = Media(url=CURRENT.url, url_token="&token=retried", decode_key=PRELOAD_KEY)
+                addon.on_event(Event(kind="capture", media=(retried,)))
+
+        def report(exc):
+            failed.set()
+            return failure_message(exc)
+
+        failure_message = pipeline.capture_failure
+        monkeypatch.setattr(pipeline, "capture_failure", report)
+        monkeypatch.setattr("wx_dlh.__main__._ensure_ca", lambda *_: tmp_path / "stub")
+        monkeypatch.setattr("wx_dlh.proxy.run", run)
+        assert main(["capture", "--count", "1", *args]) == 1
+        assert stops == ([True] if caller == "retry" else [])
+    else:
+        assert main(["download", "--from-capture", *args]) == 1
+    out, err = capsys.readouterr()
+    if caller == "capture":
+        assert "downloaded 0 file(s)" in out and "1 failed" in out
+    elif caller == "retry":
+        assert "downloaded 1 file(s)" in out and "1 failed" in out
+    message = out + err
+    assert "not downloaded" in message and "may" in message and "Try playing" in message
+    for secret in (
+        CDN,
+        ALTERNATE,
+        "clip-id",
+        "token=",
+        "expired-secret",
+        "bad-secret",
+        PRELOAD_KEY,
+    ):
+        assert secret not in message
+    assert len(requests) == (3 if history else 1) + (caller == "retry")
+    if caller == "retry":
+        assert (dest / suggest_filename(CURRENT.url)).read_bytes() == WINNER
+    else:
+        assert not list(dest.iterdir())
+
+
+def test_preload_recovery_missing_length_cannot_publish_short_capture(tmp_path, monkeypatch):
+    dest = tmp_path / "clip.mp4"
+    dest.write_bytes(PLAIN)
+    requests = []
+
+    def short(opener, request, timeout):
+        requests.append(request.full_url)
+        return TrackedResponse(GOOD[:4096], headers={})
+
+    monkeypatch.setattr(urllib.request.OpenerDirector, "open", short)
+    with pytest.raises(DownloadError):
+        pipeline.download_capture(CURRENT, dest, tmp_path, overwrite=True)
+    assert requests == [CURRENT.download_url]
+    assert dest.read_bytes() == PLAIN
+    assert dest.with_suffix(".mp4.part").read_bytes() == WINNER[:4096]

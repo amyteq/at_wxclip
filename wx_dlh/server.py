@@ -241,7 +241,10 @@ class Dashboard:
         for path in sorted(directory.iterdir(), key=lambda p: p.name):
             if not path.is_file():
                 continue
-            stat = path.stat()
+            try:
+                stat = path.stat()
+            except FileNotFoundError:
+                continue  # The worker may have promoted or isolated a partial during a poll.
             out.append(
                 {
                     "name": path.name,
@@ -309,7 +312,7 @@ class Dashboard:
             raise LookupError("that clip is not in the capture logs")
         if not media.decode_key_ok:
             raise ValueError(
-                f"decode_key {media.decode_key!r} is not a plain digit string - "
+                "decode_key is not a plain digit string - "
                 "something parsed it as a number and the keystream would be wrong"
             )
 
@@ -351,19 +354,19 @@ class Dashboard:
             job.resumed_from = progress.resumed_from
 
         try:
-            result = self._download(
-                media.download_url,
+            result = pipeline.download_capture(
+                media,
                 dest,
-                decode_key=media.decode_key,
-                expected_size=media.file_size,
+                self.settings.capture_dir,
+                download=self._download,
                 overwrite=overwrite,
                 on_progress=on_progress,
             )
         except Exception as exc:  # one failed clip must not take the panel down
-            job.error = str(exc)
+            job.error = pipeline.capture_failure(exc)
             job.finished_at = _now()
             job.state = JOB_FAILED
-            self.echo(f"!! download failed: {exc}")
+            self.echo(f"!! download failed: {job.error}")
             return
 
         job.path = str(result.path)
@@ -374,8 +377,6 @@ class Dashboard:
         job.finished_at = _now()
         job.state = JOB_DONE
         self.echo(f"<- {result.summary()}")
-        if not result.looks_like_mp4:
-            self.echo("!! the decrypted head is not an mp4 box - the decode_key looks wrong")
 
     def close(self) -> None:
         """Let a download in flight finish; the file on disk is worth the wait."""

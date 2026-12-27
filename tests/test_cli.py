@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+import urllib.request
 from functools import partial
 from pathlib import Path
 
@@ -855,3 +856,61 @@ def test_summarize_writes_where_out_says(tmp_path, monkeypatch):
     assert main(["summarize", "--text", str(transcript), "--out", str(out)]) == 0
     assert (out / "summary.md").is_file()
     assert not (tmp_path / "summary.md").exists()
+
+
+@pytest.mark.parametrize(
+    "mode", ["direct", "bad", "raw", "saved-raw", "override", "working-override", "transport"]
+)
+def test_preload_recovery_controls(tmp_path, monkeypatch, capsys, mode):
+    media = {
+        "url": "https://cdn.invalid/a?encfilekey=private-query",
+        "url_token": "&token=private-token",
+        "decode_key": "13835058055282163713",
+    }
+    url = media["url"] + media["url_token"]
+    (tmp_path / "captures-1.jsonl").write_text(json.dumps({"media": [media]}) + "\n")
+    original = MP4_HEAD if mode != "bad" else b"missing signature"
+    body = encrypted(original)
+    dest = tmp_path / "clip.mp4"
+    requests = []
+    lookups = []
+    glob = Path.glob
+
+    def track(path, pattern):
+        if pattern.startswith("traffic-"):
+            lookups.append(path)
+        return glob(path, pattern)
+
+    def serve(opener, request, timeout):
+        requests.append((request.full_url, request.get_header("Range")))
+        if mode == "transport":
+            raise TimeoutError(f"{url} {media['decode_key']}")
+        response = io.BytesIO(body)
+        response.headers = {"content-length": str(len(body))}
+        response.status = 200
+        return response
+
+    monkeypatch.setattr(Path, "glob", track)
+    monkeypatch.setattr(urllib.request.OpenerDirector, "open", serve)
+    args = ["download", "--out", str(dest), "--capture-dir", str(tmp_path)]
+    args += [url] if mode in ("direct", "bad", "raw") else ["--from-capture"]
+    if mode in ("raw", "saved-raw"):
+        args += ["--no-decrypt"]
+    elif mode != "transport":
+        args += ["--key", "42" if mode == "override" else KEY]
+
+    assert main(args) == (1 if mode in ("bad", "override", "transport") else 0)
+    assert requests == [(url, None)] and not lookups
+    if mode in ("override", "transport"):
+        assert not dest.exists()
+    else:
+        assert dest.read_bytes() == (body if mode in ("raw", "saved-raw") else original)
+    out, err = capsys.readouterr()
+    if mode == "bad":
+        assert "MP4" in err and "supplied" in err and "key" in err
+    if mode in ("override", "transport"):
+        assert "not downloaded" in err and "Try playing" in err
+    assert all(
+        secret not in out + err
+        for secret in ("private-query", "private-token", media["decode_key"])
+    )
