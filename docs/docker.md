@@ -47,7 +47,7 @@ scripts/trust-ca.sh                 # 默认就读 ~/.config/wx-dlh/ca/mitmproxy
 - Windows：在 Git Bash 或 WSL 里跑，装进 `CurrentUser\Root`（会弹确认框）。不想装 Git Bash 的话，PowerShell 里 `certutil -user -addstore Root "$env:USERPROFILE\.config\wx-dlh\ca\mitmproxy-ca-cert.pem"` 是同一件事。注意 `~` 是各自环境的家目录：在 PowerShell 里起的 `docker compose`，CA 在 `C:\Users\<你>\.config\wx-dlh\ca`，这时在 WSL 里跑脚本要加 `--cert /mnt/c/Users/<你>/.config/wx-dlh/ca/mitmproxy-ca-cert.pem`；在同一个环境里跑就不用。
 - Linux：装进 Flatpak 沙箱的 NSS 库。但 webview 根本不看信任库（见 `docs/M0-runbook.md`），所以还要 `scripts/run-wechat-proxied.sh --persist`：它把这张 CA 的公钥指纹交给 webview，并让 webview 也走代理。代理在容器里也一样，脚本只看 `127.0.0.1:8899` 有没有人在听。
 
-各系统的状态见 README 的表格：macOS / Windows 的信任路径还**没有在真实 WeChat 上验证过**（#11）。
+macOS 和 Windows 的[原生安装验证](https://github.com/amyteq/at_wxclip/issues/11)与[容器代理测试](#验证过什么)分开记录。
 
 ### 2. 让 WeChat 走代理
 
@@ -143,6 +143,6 @@ docker compose run --rm cli --help
 
 没有验证的：
 
-- **真实 WeChat 客户端经过容器代理播放**（三个系统都没有）。容器里的代理和原生代理是同一份代码，差别只在网络一层，但这一步要在真机上跑过才算数。
-- macOS / Windows 上的 Docker Desktop。
+- Linux 上尚未用宿主机的真实微信客户端通过容器代理播放视频。上面的测试用的是 curl 和模拟回传。
+- 宿主机上的微信连接 Docker 容器内的 `wx-dlh` 代理，这种用法在 macOS 和 Windows 上均未测试，不在 1.0.0 的支持范围内。两个平台的 Docker Desktop 也都未测试，进度见 [#53](https://github.com/amyteq/at_wxclip/issues/53)。
 - arm64（Apple Silicon、ARM Linux）：本机没有 QEMU 没法构建，但所有依赖都确认有 `manylinux aarch64` 的 cp312 wheel，构建不需要编译器。

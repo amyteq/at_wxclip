@@ -50,9 +50,9 @@
 
 - **Python**：MITM 代理（注入 + 抓取 `decode_key`）、keystream、直连下载、XOR 解密、以及提供管理与下载面板的 web server。运行时**只有一个第三方依赖** `mitmproxy`（代理与 CA），其余都是标准库：下载走 `urllib`，面板走 `http.server`
 - **JavaScript**：注入到视频号页面里的 hook 脚本 `web/inject.js`，和加在微信解密脚本前面的 `web/worker-hook.js`
-- **假设 WeChat 运行在同一台 Linux 机器上** —— 注意参考实现只支持 Win/Mac（代理设置走 Windows 注册表或 macOS `networksetup`，没有 Linux 分支），Linux 侧是自己打通的，见 `docs/project-background.md`
+- [1.0.0 的目标平台](https://github.com/amyteq/at_wxclip/issues/11#issuecomment-8113179232)包括 Linux、Windows 和 macOS。目前 **Linux 原生安装已验证**，Windows 和 macOS 均未验证。
 
-只有**路由**（怎么让 WeChat 的流量到代理）和**信任**（怎么让它接受这张 CA）是平台相关的，其余部分换机器不用动。这两件事目前只在 Linux 上实测过；Windows / macOS 上 `wx-dlh` 会明说没验证过 —— 信任交给 `wx-dlh ca --install`（本机没装 wx-dlh 就用 `scripts/trust-ca.sh`，见下面那张表），路由还没有代码 —— 而不是照着 Linux 猜一遍（`wx_dlh/platforms.py`）。**在 WSL 里报的也是 Windows**：`sys.platform` 是 linux，但 WeChat 跑在宿主机上，要路由、要装证书的都是那台机器，所以平台边界和信任库取的是同一个答案（和 `wx-dlh ca` 装进宿主证书库一致），`wx-dlh proxy` / `capture` 在 WSL 里一样会提示没验证过。要去那两个平台上打通的人，清单在 `docs/cross-platform-verification.md`，跟踪在 issue #11。
+每个平台都要确认微信是否使用代理、是否信任本地 CA。在 WSL 里运行 `wx-dlh` 时，微信在 Windows 宿主机上，`wx-dlh ca` 默认使用 Windows 的证书库。`wx-dlh proxy` 和 `wx-dlh capture` 也会提示 Windows 未验证。各平台的验证进度见 [#11](https://github.com/amyteq/at_wxclip/issues/11)。
 
 **keystream 不再需要 Node。** 参考实现把它交给 `decrypt.js`（5.2 MB 的 Emscripten 产物，wasm 以 base64 内嵌，导出 `getDecryptionArray(seedString)`）；M1 把它认出来是标准 ISAAC64，用 `decode_key` 作种子填进结果数组第 0 槽，每个 64 位字按**大端**吐出 131072 字节。`wx_dlh/keystream.py` 就是这个算法的 Python 实现，和 `decrypt.js` 的输出**逐字节一致**——`evals/README.md` 的黄金样本表由 `decrypt.js` 生成，`tests/test_keystream.py` 每次都比对，`tools/keystream-golden.mjs` 可以重新生成这张表并顺手校验移植版。
 
@@ -97,13 +97,15 @@ python -m wx_dlh --help
 
 `scripts/trust-ca.sh` 是同一套逻辑的 shell 版，参数完全一样（`scripts/trust-ca.sh --install --system` ≡ `wx-dlh ca --install --system`），留给本机没装 wx-dlh 的情况，比如 wx-dlh 跑在 Docker 里、宿主机只需要信任 CA。**它要有 openssl**：证书先用 openssl 解析过才会进信任库，查库、删库也都按它算出来的指纹；没有 openssl 就直接报错退出，不会把一个没读过的文件装进信任库。`wx-dlh ca` 不需要 openssl。
 
-| 系统 | 默认（不要 sudo） | `--system` | 状态 |
+| 系统 | 默认（不要 sudo） | `--system` | 端到端验证 |
 |------|------------------|-----------|------|
 | Linux | Flatpak 沙箱 NSS + `~/.pki/nssdb` | 发行版的信任锚目录：Arch、Fedora/RHEL（`update-ca-trust`）、Debian/Ubuntu、openSUSE（`update-ca-certificates`） | 已实测（M0） |
-| macOS | 登录钥匙串，仅当前用户信任（会弹密码框） | 系统钥匙串，admin 域信任（sudo；参考实现用的就是它） | **未在真实 WeChat 上验证**（#11） |
+| macOS | 登录钥匙串，仅当前用户信任（会弹密码框） | 系统钥匙串，admin 域信任（sudo；参考实现用的就是它） | **未验证**（#11） |
 | Windows | `CurrentUser\Root`（certutil，会弹确认框） | `LocalMachine\Root`（要「以管理员身份」开的 shell） | **未验证**（#11） |
 
 Windows 上用 Windows 自己的 Python 跑就行，不需要 Git Bash（shell 版才要 Git Bash / MSYS2 / Cygwin）；**在 WSL 里跑也是装进 Windows 宿主的证书库**，因为 WeChat 跑在宿主上，WSL 发行版自己的信任库它根本不看（`--os linux` 可以改回去）。查找证书按指纹，不按名字（所有 mitmproxy CA 都叫 `mitmproxy`）；指纹由 Python 自己算，不需要 openssl（shell 版要）。
+
+在 [Windows](docs/cross-platform-verification.md#windows) 和 [macOS](docs/cross-platform-verification.md#macos) 上原生安装时，请在**微信的网络设置**中手动填写 HTTP 代理 `127.0.0.1:8899`。在 Windows 上从系统托盘退出微信，在 macOS 上按 ⌘Q 完全退出微信，然后重新打开微信。无需更改系统代理，1.0.0 不提供自动配置。
 
 然后一条命令从播放到可播放文件（默认抓到第一个就停，文件落在 `downloads/`）：
 
@@ -154,6 +156,8 @@ wx-dlh decrypt <file> --key <decode_key>     # 只对已下载的密文重跑解
 同源的 `/__wx-dlh/*` 比参考实现的 `res.wx.qq.com` + 哨兵域名 `aaaa.com` 少一层 CSP 与跨域风险，代价是页面必须是 HTML 响应。M0 已经确认 Linux 客户端走的就是 `channels.weixin.qq.com` 的 H5 页面，注入路线成立。
 
 ### 用 Docker 跑
+
+宿主机上的微信连接 Docker 容器内的 `wx-dlh` 代理，这种用法在 macOS 和 Windows 上均未测试，不在 1.0.0 的支持范围内。详见 [Docker 指南](docs/docker.md#验证过什么)。
 
 Python 环境、mitmproxy、代理、面板和 `capture` 也可以都放进容器（`python:3.12.12-slim-trixie`）：
 
