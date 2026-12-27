@@ -7,14 +7,12 @@ and they are the whole of issue #11:
     routing   how WeChat's traffic reaches our proxy
     trust     how WeChat comes to accept our CA
 
-Two platforms have been carried end to end. On Linux (M0, 2026-09-11) trust is
-`wx-dlh ca --install` plus the LD_PRELOAD spki switch the webview needs, and routing is the
-in-app proxy setting plus `scripts/run-wechat-proxied.sh` - `docs/M0-runbook.md`. On Windows
-(#11, 2026-12-27) the in-app proxy setting and the certificate in `LocalMachine\\Root` were
-enough; running from WSL and the default `CurrentUser\\Root` store were not tried. The code
-is not what made either verified, though; a person watching a real client play a video
-through the proxy is. macOS still waits for that run, and this module exists so that is
-stated out loud. `wx-dlh ca` once probed `flatpak` and
+Linux (M0, 2026-09-11) and native Windows (#11, 2026-12-27) passed end-to-end tests with
+WeChat's in-app proxy. Linux also needed `scripts/run-wechat-proxied.sh` for routing and
+`wx-dlh ca --install` plus the webview's LD_PRELOAD SPKI switch for trust (`docs/M0-runbook.md`).
+On Windows the CA in `LocalMachine\\Root` sufficed. WSL and the default `CurrentUser\\Root`
+store remain untested. This module marks macOS unverified until someone sees a real client
+play a video through the proxy. `wx-dlh ca` once probed `flatpak` and
 `certutil` whichever platform it was on, so a macOS user got three unavailable Linux
 stores and Linux-only commands to run - wrong in a way that looks like a working answer.
 `wx_dlh.trust` now picks the stores by OS; what it cannot say is whether WeChat reads them.
