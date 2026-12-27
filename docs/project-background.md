@@ -103,11 +103,15 @@
 
 ## macOS 客户端
 
-**macOS 是 1.0.0 的目标平台，目前未验证。** [#46 的修复](https://github.com/amyteq/at_wxclip/issues/46#issuecomment-8122180566)已通过 [PR #50](https://github.com/amyteq/at_wxclip/pull/50) 合并。待机主在同一台 Mac 上按 [macOS 验证步骤](cross-platform-verification.md#macos)复测合并后的版本。
+**macOS 是 1.0.0 的目标平台，原生安装已验证。** [#46 的修复](https://github.com/amyteq/at_wxclip/issues/46#issuecomment-8122180566)随 [PR #50](https://github.com/amyteq/at_wxclip/pull/50) 合并后，机主在 `18eed27` 上复测，抓取、下载、解密和本地播放均成功。操作见 [macOS 代理设置与验证步骤](cross-platform-verification.md#macos)。
 
-- 复测日期和 [#11](https://github.com/amyteq/at_wxclip/issues/11) 报告链接待补，`wx-dlh` 构建版本待补。
-- 路由、TLS 信任、注入、抓取、下载与解密、`ffprobe` 编码检查（H.264 和 AAC）的逐项结果待补。
-- 本地播放结果待补，需机主确认本次下载并解密的同一文件有画面、有声音。
+- **报告**　2026-12-27（UTC），机主在 macOS 26.4.1（Apple M5，arm64）、微信 4.2.1 上原生运行 `wx-dlh capture`，见 [#11 的 macOS 复测](https://github.com/amyteq/at_wxclip/issues/11#issuecomment-8131564470)。未比较 Intel 机型。
+- **路由与客户端**　只在微信登录窗口的设置齿轮里手动设置 HTTP 代理，系统代理关闭，无 PAC。视频号使用微信自带的本地包（liteapp），没有来自 `channels.weixin.qq.com` 的 HTML 页面。
+- **TLS 信任**　复测前，登录钥匙串和系统钥匙串都已信任同一张测试证书。未单独测试任一钥匙串，也未验证安装命令或核对微信实际查询的库。`res.wx.qq.com` 没有握手中断，`worker_release.js` 的 7 次响应均为 200 且带钩子。另一个视频 CDN 主机有 1 次握手中断，随后同一主机恢复响应。
+- **注入与抓取**　解密 Worker 回传 6 条 `probe`，抓到 6 条 `decrypt-worker:CUT` 记录。`decode_key` 是 8 至 10 位十进制字符串，`err_msg` 为空，均无标题。
+- **下载与播放**　6 条都下载并解密成功，视频为 H.264，音频为 AAC，FFmpeg 完整解码无错误。面板下载的 2 个文件与 `capture` 下载的对应文件逐字节相同。机主确认本地播放时长、画面和声音正常。
+- **预加载**　机主播放了 3 条，抓到 6 条。另有 13 条视频各只有 1 或 2 次请求经过代理，没有抓取记录。仅凭这些数字无法判断是否漏抓了已播放的视频。
+- **未测范围**　本次未在实机验证 [#68 的旧链接自动恢复](https://github.com/amyteq/at_wxclip/issues/68)，也未测试 [#53 的宿主机微信连接容器代理](https://github.com/amyteq/at_wxclip/issues/53)。
 
 ### macOS 早期实测与原型
 

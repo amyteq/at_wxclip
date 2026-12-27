@@ -685,9 +685,13 @@ if [ "$ACTION" = "add" ]; then
       ;;
     macos)
       echo "Quit WeChat completely (⌘Q, not just the window) and open it again - the"
-      echo "trust settings are read when it starts. Not yet verified with a real WeChat"
-      echo "on macOS (issue #11): if the proxy still logs 'tls alert certificate unknown',"
-      echo "note which process connects (lsof -nP -iTCP:8899) and report it there."
+      echo "trust settings are read when it starts."
+      echo "Native wx-dlh on macOS was verified end to end with WeChat 4.2.1 (issue #11)."
+      echo "Before the run, the test Mac's login and System keychains trusted the same CA."
+      echo "Neither keychain was tested alone. The test did not cover installation of the CA."
+      echo "The default is the login keychain only."
+      echo "If the proxy still logs 'tls alert certificate unknown', note which process"
+      echo "connects (lsof -nP -iTCP:8899) and report it in issue #11."
       ;;
     windows)
       echo "Quit WeChat completely (tray -> 退出) and open it again. Tested with a real WeChat"

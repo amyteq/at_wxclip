@@ -266,6 +266,23 @@ def test_two_certificates_in_one_block_are_refused(make, cert, stale, tmp_path):
 # --- macOS ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("stores", [(), ("keychain",), ("system",), ("all",)])
+def test_macos_install_distinguishes_the_verified_setup_from_the_default(make, stores):
+    t, _, output = make("macos")
+    assert t.apply("install", t.stores(stores))
+    out = output()
+    assert "Native wx-dlh on macOS was verified end to end with WeChat 4.2.1" in out
+    assert "Before the run, the test Mac's login and System keychains trusted the same CA." in out
+    assert "Neither keychain was tested alone" in out
+    assert "test did not cover installation" in out
+    assert "default is the login keychain only" in out
+    assert "not yet verified" not in out.lower()
+    assert "not verified" not in out.lower()
+    assert "⌘Q" in out
+    assert "tls alert certificate unknown" in out
+    assert "lsof -nP -iTCP:8899" in out
+
+
 def test_macos_default_trusts_in_the_login_keychain_without_sudo(make, cert):
     t, system, output = make("macos")
     assert t.apply("install", t.stores())

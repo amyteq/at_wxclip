@@ -50,7 +50,7 @@
 
 - **Python**：MITM 代理（注入 + 抓取 `decode_key`）、keystream、直连下载、XOR 解密、以及提供管理与下载面板的 web server。运行时**只有一个第三方依赖** `mitmproxy`（代理与 CA），其余都是标准库：下载走 `urllib`，面板走 `http.server`
 - **JavaScript**：注入到视频号页面里的 hook 脚本 `web/inject.js`，和加在微信解密脚本前面的 `web/worker-hook.js`
-- [1.0.0 的目标平台](https://github.com/amyteq/at_wxclip/issues/11#issuecomment-8113179232)包括 Linux、Windows 和 macOS。目前 **Linux 和 Windows 的原生安装已验证**，macOS 未验证。
+- [1.0.0 的目标平台](https://github.com/amyteq/at_wxclip/issues/11#issuecomment-8113179232)包括 Linux、Windows 和 macOS。**三个平台的原生安装均已验证**，WSL 未验证。
 
 每个平台都要确认微信是否使用代理、是否信任本地 CA。在 WSL 里运行 `wx-dlh` 时，微信在 Windows 宿主机上，`wx-dlh ca` 默认使用 Windows 的证书库。这种用法还没有验证，`wx-dlh proxy` 和 `wx-dlh capture` 会提示。各平台的验证进度见 [#11](https://github.com/amyteq/at_wxclip/issues/11)。
 
@@ -84,7 +84,7 @@ python -m wx_dlh --help
 
 公开展示时，仓库 CI 只保留维护者手动触发，不因 push、PR、issue、评论或提及自动运行；本地检查仍用 `make lint test`。GitHub App、仓库互动入口和 Actions 开关是独立设置，不能仅靠 workflow 文件关闭，公开前按 [公开检查清单](docs/public-release.md) 分别核实。源码公开不代表 PyPI 已发布，也不扩大下文记录的跨平台或模型验证范围。
 
-在 [Windows](docs/cross-platform-verification.md#windows) 或 [macOS](docs/cross-platform-verification.md#macos) 上逐关验证时，请按手册启动代理，在微信内设置代理并重启微信。检查路由后，安装 CA 并再次重启微信。下面是日常抓取的步骤，Linux 详见 `docs/M0-runbook.md`。
+首次逐关验证时，请按 [Windows](docs/cross-platform-verification.md#windows) 或 [macOS](docs/cross-platform-verification.md#macos) 手册启动代理，按各自的顺序在微信内设置代理。若尚未安装 CA，先检查路由，安装 CA 后再重启微信。下面介绍日常抓取，Linux 详见 `docs/M0-runbook.md`。
 
 ```bash
 .venv/bin/python -m wx_dlh ca             # 生成本地 CA，打印指纹，列出这台机器有哪些信任库
@@ -100,7 +100,7 @@ python -m wx_dlh --help
 | 系统 | 默认（不要 sudo） | `--system` | 端到端验证 |
 |------|------------------|-----------|------|
 | Linux | Flatpak 沙箱 NSS + `~/.pki/nssdb` | 发行版的信任锚目录：Arch、Fedora/RHEL（`update-ca-trust`）、Debian/Ubuntu、openSUSE（`update-ca-certificates`） | 已实测（M0） |
-| macOS | 登录钥匙串，仅当前用户信任（会弹密码框） | 系统钥匙串，admin 域信任（sudo；参考实现用的就是它） | **未验证**（#11） |
+| macOS | 登录钥匙串（`--keychain`），仅当前用户信任（会弹密码框） | 系统钥匙串，admin 域信任（sudo） | [原生安装已验证](https://github.com/amyteq/at_wxclip/issues/11#issuecomment-8131564470)。复测前登录钥匙串和系统钥匙串都已信任同一张证书，未单独测试任一处，也未验证安装命令 |
 | Windows | `CurrentUser\Root`（certutil，会弹确认框） | `LocalMachine\Root`（要「以管理员身份」开的 shell） | 证书在 `LocalMachine\Root` 时已实测，默认位置和 WSL 未验证（#11） |
 
 Windows 上用 Windows 自己的 Python 跑就行，不需要 Git Bash（shell 版才要 Git Bash / MSYS2 / Cygwin）；**在 WSL 里跑也是装进 Windows 宿主的证书库**，因为 WeChat 跑在宿主上，WSL 发行版自己的信任库它根本不看（`--os linux` 可以改回去）。查找证书按指纹，不按名字（所有 mitmproxy CA 都叫 `mitmproxy`）；指纹由 Python 自己算，不需要 openssl（shell 版要）。
@@ -114,7 +114,17 @@ Windows 上用 Windows 自己的 Python 跑就行，不需要 Git Bash（shell �
 .venv/bin/python -m wx_dlh capture --count 3 --max-size 200m --wait 120
 ```
 
-在 Windows 和 macOS 上原生安装时，等代理启动后，在微信的「设置 → 通用设置 → 网络代理」（菜单名以客户端为准）中手动填写 HTTP 代理 `127.0.0.1:8899`。Windows 从系统托盘退出微信，macOS 按 ⌘Q 完全退出微信。重新打开微信，在视频号播放一条视频。代理停止后，在微信里关闭网络代理。无需更改系统代理，1.0.0 不提供自动配置。
+在 macOS 和 Windows 上原生安装时，只需在微信内手动设置 HTTP 代理，无需更改系统代理。1.0.0 不提供自动配置。
+
+**macOS（微信 4.2.1）**　代理入口只在登录窗口，登录后的「设置 → 通用」没有此项。
+
+1. 等代理启动后，按 ⌘Q 完全退出微信，重新打开微信。在登录窗口点击设置齿轮，选择 HTTP 代理，填写地址 `127.0.0.1` 和端口 `8899`，再登录并在视频号播放一条视频。
+2. 代理停止后，按 ⌘Q 完全退出微信，重新打开微信。在登录窗口点击设置齿轮，关闭代理，再登录。
+
+**Windows**　代理入口也在登录窗口。
+
+1. 等代理启动后，从系统托盘退出微信，重新打开微信。在登录窗口打开设置，选择 HTTP 代理，填写地址 `127.0.0.1` 和端口 `8899`，再登录并在视频号播放一条视频。
+2. 代理停止后，从系统托盘退出微信，重新打开微信。在登录窗口打开设置，关闭代理，再登录。
 
 - **首次设置时不要加 `--wait`。** 它从代理启动时开始计时，设置代理、重启微信和播放都算在内，120 秒可能不够。
 - **下载后核对画面。** 微信可能会预加载，抓到的第一条不一定是你点开的视频。不对就加大 `--count` 再抓一次。

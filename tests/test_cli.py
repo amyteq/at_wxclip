@@ -51,20 +51,24 @@ def test_unknown_command_is_rejected():
         build_parser().parse_args(["nope"])
 
 
-def test_an_unverified_platform_is_announced_before_the_proxy_listens(monkeypatch, capsys):
-    """On such a platform the proxy starts fine and captures nothing, which looks exactly
-    like "the video has not been played yet". Say which one it is, on stderr, up front."""
-    monkeypatch.setattr(platforms, "is_verified", lambda *a, **k: False)
-    monkeypatch.setattr(platforms, "current", lambda *a, **k: platforms.MACOS)
+@pytest.fixture
+def wsl(monkeypatch):
+    """The certificate stores are on Windows, but the commands run in WSL."""
+    monkeypatch.setattr(trust, "detect_os", lambda: "windows")
+    monkeypatch.setattr(trust, "is_wsl", lambda: True)
+
+
+def test_an_unverified_platform_is_announced_before_the_proxy_listens(wsl, capsys):
+    """A listening proxy cannot tell us whether WeChat routes through it from WSL."""
     _warn_unverified_platform()
     captured = capsys.readouterr()
-    assert "NOT verified" in captured.err
+    assert "Windows host (from WSL) - NOT verified" in captured.err
     assert platforms.PLAYBOOK in captured.err
     assert captured.out == ""  # never mixed into the capture log's stream
 
 
-def test_a_verified_platform_says_nothing(monkeypatch, capsys):
-    monkeypatch.setattr(platforms, "is_verified", lambda *a, **k: True)
+def test_a_verified_platform_says_nothing(host, capsys):
+    host("win32", "windows")
     _warn_unverified_platform()
     assert capsys.readouterr().err == ""
 
@@ -105,31 +109,38 @@ def proxy_argv(command: str, tmp_path: Path) -> list[str]:
 
 
 @pytest.mark.parametrize("command", ["proxy", "capture"])
-def test_both_runners_warn_before_the_proxy_listens(
-    command, tmp_path, monkeypatch, capsys, never_listens
-):
+def test_both_runners_warn_before_the_proxy_listens(command, tmp_path, wsl, capsys, never_listens):
     """The helper above being right is half of it; the two call sites are the other half.
     Neither may drop the warning, and neither may leave it until the proxy is already up -
     by then the operator has gone to play a video and the terminal is scrolling flows."""
     pytest.importorskip("mitmproxy")
-    monkeypatch.setattr(platforms, "is_verified", lambda *a, **k: False)
-    monkeypatch.setattr(platforms, "current", lambda *a, **k: platforms.WINDOWS)
     main(proxy_argv(command, tmp_path))
     err = capsys.readouterr().err
     assert len(never_listens) == 1
+    assert "Windows host (from WSL)" in err
     assert platforms.PLAYBOOK in err
     assert err.index("NOT verified") < err.index(LISTENING)
 
 
 @pytest.mark.parametrize("command", ["proxy", "capture"])
-def test_a_dry_run_has_no_listener_to_warn_about(
-    command, tmp_path, monkeypatch, capsys, never_listens
+def test_macos_runners_start_without_an_unverified_warning(
+    command, tmp_path, host, capsys, never_listens
 ):
+    pytest.importorskip("mitmproxy")
+    host("darwin", "macos")
+    main(proxy_argv(command, tmp_path))
+    captured = capsys.readouterr()
+    assert len(never_listens) == 1
+    assert LISTENING in captured.err
+    assert "not verified" not in (captured.out + captured.err).lower()
+    assert platforms.ISSUE not in captured.out + captured.err
+
+
+@pytest.mark.parametrize("command", ["proxy", "capture"])
+def test_a_dry_run_has_no_listener_to_warn_about(command, tmp_path, wsl, capsys, never_listens):
     """--dry-run binds nothing, so there is no silent no-capture to warn about - and its
     output is parsed as JSON, which a warning in front of it would break."""
     pytest.importorskip("mitmproxy")
-    monkeypatch.setattr(platforms, "is_verified", lambda *a, **k: False)
-    monkeypatch.setattr(platforms, "current", lambda *a, **k: platforms.WINDOWS)
     assert main([*proxy_argv(command, tmp_path), "--dry-run"]) == 0
     captured = capsys.readouterr()
     assert never_listens == []
@@ -170,21 +181,39 @@ def test_ca_on_windows_lists_the_store_and_says_it_is_verified(tmp_path, capsys,
     assert platforms.ISSUE not in out
 
 
-def test_ca_on_macos_lists_the_stores_and_says_they_are_unverified(tmp_path, capsys, host):
-    """Since #28 `wx-dlh ca` lists the real keychain there, which reads
-    like the whole answer. No real WeChat has accepted the CA through either yet, so the
-    output says that in the same breath, next to the checks that would show it."""
+def test_ca_on_wsl_lists_windows_stores_before_the_unverified_note(tmp_path, capsys, wsl):
+    pytest.importorskip("mitmproxy")
+    assert main(["ca", "--ca-dir", str(tmp_path / "ca")]) == 0
+    out = capsys.readouterr().out
+    assert "Windows host (from WSL) - NOT verified" in out.splitlines()[0]
+    listing, note, _ = out.partition(platforms.unsupported_note())
+    assert "Trust stores on this machine (windows)" in listing
+    stores = [" ".join(line.split()) for line in listing.splitlines()]
+    assert any(line.startswith(r"* --windows CurrentUser\Root") for line in stores)
+    assert any(line.startswith(r"--system LocalMachine\Root") for line in stores)
+    assert platforms.PLAYBOOK in note
+    assert platforms.ISSUE in note
+
+
+def test_ca_on_macos_distinguishes_verified_setup_from_default_store(tmp_path, capsys, host):
     pytest.importorskip("mitmproxy")
     host("darwin", "macos")
     assert main(["ca", "--ca-dir", str(tmp_path / "ca")]) == 0
     out = capsys.readouterr().out
+    status = out.splitlines()[0]
+    assert status.startswith("platform: macOS - verified end to end")
+    assert "same CA already trusted in both the login and System keychains" in status
+    assert "neither tested alone" in status
+    assert "--install defaults to the login keychain" in status
+    assert platforms.PLAYBOOK in status
     assert "mitmproxy-ca-cert.pem" in out
     assert "Trust stores on this machine (macos)" in out
+    stores = [" ".join(line.split()) for line in out.splitlines()]
+    assert any(line.startswith("* --keychain login keychain") for line in stores)
+    assert any(line.startswith("--system System keychain") for line in stores)
     assert "wx-dlh ca --install" in out
-    assert "NOT verified" in out
-    assert "never watched against a real WeChat" in out
-    assert platforms.PLAYBOOK in out
-    assert platforms.ISSUE in out
+    assert "NOT verified" not in out
+    assert platforms.ISSUE not in out
     assert "flatpak" not in out.lower()
 
 

@@ -70,6 +70,9 @@ def test_wsl_is_the_windows_host_it_routes_to(wsl):
     assert platforms.is_verified() is False
     line = platforms.status_line()
     assert "NOT verified" in line
+    assert "#11" in line
+    assert "routing is unimplemented" in line
+    assert platforms.TRUST_COMMAND in line
     assert "WSL" in line  # "Windows" from a Linux shell, unexplained, looks like a bug
     note = platforms.unsupported_note()
     assert "not verified on Windows from WSL" in note
@@ -94,12 +97,9 @@ def test_support_is_none_for_a_platform_nobody_considered():
     assert platforms.support("freebsd13") is None
 
 
-def test_linux_and_windows_are_verified_and_macos_is_not():
-    """The whole boundary rests on this: Linux was carried end to end in M0 and Windows in
-    issue #11. macOS flips after a real client there has been driven through the proxy - not
-    before."""
+def test_native_platforms_are_verified_but_unknown_hosts_are_not():
     assert platforms.is_verified("linux") is True
-    assert platforms.is_verified("darwin") is False
+    assert platforms.is_verified("darwin") is True
     assert platforms.is_verified("win32") is True
     assert platforms.is_verified("freebsd13") is False
 
@@ -118,27 +118,25 @@ def test_other_platforms_point_at_the_playbook_not_at_the_linux_steps():
     assert platforms.SUPPORT[platforms.LINUX].doc == "docs/M0-runbook.md"
 
 
-def test_status_line_marks_the_unverified_platforms_and_names_the_issue():
-    assert "NOT verified" in platforms.status_line("darwin")
-    assert "#11" in platforms.status_line("darwin")
-    for verified in ("linux", "win32"):
-        assert "NOT verified" not in platforms.status_line(verified)
+@pytest.mark.parametrize("raw", ["linux", "darwin", "win32"])
+def test_status_line_marks_native_platforms_verified(raw):
+    assert "verified end to end" in platforms.status_line(raw)
 
 
-def test_trust_points_at_the_command_routing_still_has_none():
-    """#23 gave trust-ca.sh the macOS keychain and the Windows certificate store and #28
-    ported it to `wx-dlh ca --install`; nothing has done the same for routing. Neither
-    changes `verified`."""
+def test_macos_describes_the_manual_proxy_and_the_keychains_already_trusted():
     known = platforms.support("darwin")
+    assert "manual in-app HTTP proxy" in known.routing
+    assert "login window" in known.routing
+    assert "system proxy off" in known.routing
+    assert "networksetup" not in known.routing
+    assert "login and System keychains already trusted the same CA" in known.trust
+    assert "Neither keychain was tested alone" in known.trust
+    assert "default to the login keychain" in known.trust
     assert platforms.TRUST_COMMAND in known.trust
     assert platforms.TRUST_SCRIPT in known.trust
-    assert platforms.TRUST_COMMAND not in known.routing
-    assert platforms.TRUST_SCRIPT not in known.routing
-    assert "never run for this project" in known.routing
-    assert known.verified is False
-    line = platforms.status_line("darwin")
-    assert "routing is unimplemented" in line
-    assert platforms.TRUST_COMMAND in line
+    assert "--keychain" in known.trust
+    assert "--system" in known.trust
+    assert "--all" in known.trust
 
 
 @pytest.fixture
@@ -159,9 +157,9 @@ def test_status_line_for_an_unconsidered_platform_names_the_one_it_was_asked_abo
     assert "linux" not in line
 
 
-def test_unsupported_note_says_what_it_would_take_and_where_the_work_is():
-    note = platforms.unsupported_note("darwin")
-    assert "not verified on macOS." in note
+def test_unsupported_note_says_what_it_would_take_and_where_the_work_is(wsl):
+    note = platforms.unsupported_note()
+    assert "not verified on Windows from WSL" in note
     assert platforms.TRUST_COMMAND in note
     assert platforms.TRUST_SCRIPT in note
     assert platforms.PLAYBOOK in note

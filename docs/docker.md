@@ -53,7 +53,8 @@ macOS 和 Windows 的[原生安装验证](https://github.com/amyteq/at_wxclip/is
 
 ### 2. 让 WeChat 走代理
 
-WeChat 设置 → 通用设置 → 网络代理 → HTTP，`127.0.0.1`，端口 `8899`。Linux 上再加上一步的 `run-wechat-proxied.sh --persist`。
+- **Linux**　WeChat 设置 → 通用设置 → 网络代理 → HTTP，`127.0.0.1`，端口 `8899`。Linux 上再加上一步的 `run-wechat-proxied.sh --persist`。
+- **macOS 和 Windows**　微信内的代理入口见验证手册的 [macOS](cross-platform-verification.md#macos) 和 [Windows](cross-platform-verification.md#windows) 小节。
 
 ### 3. 播放、下载
 
