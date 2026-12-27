@@ -293,10 +293,11 @@ def build_parser(defaults: Settings | None = None) -> argparse.ArgumentParser:
 
     download = sub.add_parser(
         "download",
-        help="download a captured url directly (no proxy) and decrypt its head",
+        help="download a captured URL (direct by default) and decrypt its head",
         description=(
-            "Fetches the media URL straight from the CDN - the proxy is not involved - "
-            "streaming it to disk and XORing the encrypted first 128 KiB as it goes. An "
+            "Downloads directly from the CDN by default. To use an HTTP proxy for "
+            "both HTTP and HTTPS downloads, set WX_DLH_OUTBOUND_PROXY to its URL. "
+            "Streams to disk and decrypts the first 128 KiB as it goes. An "
             "interrupted run leaves a .part file that the next one resumes from."
         ),
     )

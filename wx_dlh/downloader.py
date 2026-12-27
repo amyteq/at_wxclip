@@ -1,8 +1,8 @@
-"""Direct download of a captured media URL - deliberately not through the proxy.
+"""Download a captured media URL directly by default.
 
-The proxy exists to get the decode_key out of the page; it has no business carrying
-hundreds of megabytes of video afterwards. So this module talks to the CDN itself, and
-three of the observed facts shape it (see `evals/jsapi-response-linux-20260911.md`):
+The capture proxy gets the decode_key out of the page. Only WX_DLH_OUTBOUND_PROXY
+selects an outbound proxy for downloads. Three observed facts shape the transfer
+(see `evals/jsapi-response-linux-20260911.md`):
 
 * `file_size` ran from 3.8 MB to 585 MB in one capture, so the body is streamed to disk
   in chunks and never held in memory - the M0 one-shot tool read it whole and must not be
@@ -18,6 +18,7 @@ interrupted run leaves something resumable and never something that looks finish
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import time
 import urllib.error
@@ -204,7 +205,7 @@ def download(
     head_bytes: int = HEAD_BYTES,
     on_progress: Callable[[Progress], None] | None = None,
     progress_interval: float = 0.25,
-    urlopen: Callable[..., Any] = urllib.request.urlopen,
+    urlopen: Callable[..., Any] | None = None,
 ) -> DownloadResult:
     """Fetch `url` into `dest`, decrypting the head with `decode_key` on the way.
 
@@ -224,6 +225,12 @@ def download(
     request = urllib.request.Request(url, headers={"User-Agent": user_agent})
     if start_at:
         request.add_header("Range", f"bytes={start_at}-")
+
+    if urlopen is None:
+        # An empty mapping disables urllib's environment and system proxy discovery.
+        proxy = os.environ.get("WX_DLH_OUTBOUND_PROXY")
+        proxies = {"http": proxy, "https": proxy} if proxy else {}
+        urlopen = urllib.request.build_opener(urllib.request.ProxyHandler(proxies)).open
 
     started = time.monotonic()
     try:

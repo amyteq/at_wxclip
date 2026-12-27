@@ -1,4 +1,4 @@
-"""The downloader, against a real HTTP server on localhost.
+"""The downloader, with socket-free routing checks and real loopback servers.
 
 A stubbed `urlopen` would not catch the parts that actually go wrong - byte ranges, a
 server that ignores one, a body that stops early - so the resume tests use a small
@@ -7,13 +7,19 @@ that are awkward to provoke for real.
 """
 
 import http.server
+import os
 import socketserver
 import threading
 import urllib.error
+import urllib.request
+from contextlib import closing, contextmanager
 from types import SimpleNamespace
 
 import pytest
 
+from wx_dlh.__main__ import main
+from wx_dlh.capture import CaptureLog, Event, Media
+from wx_dlh.config import Settings
 from wx_dlh.downloader import (
     DownloadError,
     Progress,
@@ -23,6 +29,8 @@ from wx_dlh.downloader import (
     suggest_filename,
 )
 from wx_dlh.keystream import HEAD_BYTES, keystream
+from wx_dlh.pipeline import CaptureRunner
+from wx_dlh.server import JOB_DONE, Dashboard
 
 KEY = "1234567890"
 MP4_HEAD = b"\x00\x00\x00\x20ftypisom"
@@ -69,8 +77,9 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 
 
 @pytest.fixture
-def server():
+def server(monkeypatch):
     """A localhost CDN stand-in. `server.handler` tweaks how it behaves."""
+    monkeypatch.delenv("WX_DLH_OUTBOUND_PROXY", raising=False)
     handler = type("Handler", (_Handler,), {})
     httpd = socketserver.TCPServer(("127.0.0.1", 0), handler)
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
@@ -181,12 +190,16 @@ def test_progress_reaches_the_end(tmp_path, server):
 
 
 class FakeResponse:
-    """Just enough of an http.client.HTTPResponse to be read and closed."""
+    """Enough of a response for urllib's status check and the download loop."""
 
     def __init__(self, body: bytes, status: int = 200, headers: dict | None = None) -> None:
-        self.status = status
+        self.status = self.code = status
+        self.msg = "OK"
         self.headers = headers if headers is not None else {"content-length": str(len(body))}
         self._body = body
+
+    def info(self):
+        return self.headers
 
     def read(self, size: int) -> bytes:
         chunk, self._body = self._body[:size], self._body[size:]
@@ -199,18 +212,230 @@ class FakeResponse:
         return False
 
 
+# Use the same cases at the transport boundary and on real loopback connections.
+ROUTES = pytest.mark.parametrize(
+    ("scheme", "source", "outbound"),
+    [
+        (scheme, source, outbound)
+        for scheme in ("http", "https")
+        for source in (
+            f"{scheme}_proxy",
+            f"{scheme.upper()}_PROXY",
+            "all_proxy",
+            "ALL_PROXY",
+            "system",
+        )
+        for outbound in ("unset", "empty")
+    ]
+    + [("http", "conflict", "explicit"), ("https", "conflict", "explicit")],
+)
+
+
+@pytest.fixture
+def proxy_env(monkeypatch):
+    """Keep the host's proxy settings, localhost exemptions and cached opener out."""
+    for name in list(os.environ):
+        if name.lower().endswith("_proxy") or name == "REQUEST_METHOD":
+            monkeypatch.delenv(name)
+    monkeypatch.setattr(urllib.request, "_opener", None)
+    monkeypatch.setattr(urllib.request, "getproxies", urllib.request.getproxies_environment)
+    monkeypatch.setattr(urllib.request, "proxy_bypass", urllib.request.proxy_bypass_environment)
+
+    def configure(
+        source, outbound, ambient="ambient.invalid:3128", selected="outbound.invalid:8080"
+    ):
+        proxy = f"http://{ambient}"
+        if source == "system":
+            monkeypatch.setattr(
+                urllib.request, "getproxies", lambda: {"http": proxy, "https": proxy}
+            )
+        elif source == "conflict":
+            for name in ("http_proxy", "https_proxy", "all_proxy"):
+                monkeypatch.setenv(name, proxy)
+                monkeypatch.setenv(name.upper(), proxy)
+        else:
+            monkeypatch.setenv(source, proxy)
+        if outbound == "explicit":
+            monkeypatch.setenv("WX_DLH_OUTBOUND_PROXY", f"http://{selected}")
+        elif outbound == "empty":
+            monkeypatch.setenv("WX_DLH_OUTBOUND_PROXY", "")
+
+    return configure
+
+
+@pytest.fixture
+def transport(monkeypatch):
+    """Record every first hop after ProxyHandler, before DNS or a socket."""
+    attempts = []
+
+    def do_open(handler, http_class, req, **kwargs):
+        byte_range = req.get_header("Range")
+        attempts.append((req.host, byte_range))
+        if byte_range == "bytes=5000-":
+            return FakeResponse(CIPHER[5000:], status=206)
+        return FakeResponse(CIPHER)
+
+    monkeypatch.setattr(urllib.request.AbstractHTTPHandler, "do_open", do_open)
+    return attempts
+
+
+@ROUTES
+def test_download_first_hop(tmp_path, proxy_env, transport, scheme, source, outbound):
+    proxy_env(source, outbound)
+    result = download(f"{scheme}://cdn.invalid/x", tmp_path / "raw.bin")
+    expected = "outbound.invalid:8080" if outbound == "explicit" else "cdn.invalid"
+    assert transport == [(expected, None)]
+    assert result.path.read_bytes() == CIPHER
+
+
+@pytest.mark.parametrize("scheme", ["http", "https"])
+@pytest.mark.parametrize("name", ["NO_PROXY", "no_proxy"])
+def test_explicit_proxy_respects_no_proxy(
+    tmp_path, monkeypatch, proxy_env, transport, scheme, name
+):
+    proxy_env("conflict", "explicit")
+    monkeypatch.setenv(name, "cdn.invalid")
+    download(f"{scheme}://cdn.invalid/x", tmp_path / "raw.bin")
+    assert transport == [("cdn.invalid", None)]
+
+
+def test_proxy_choice_is_local_to_each_download(tmp_path, monkeypatch, proxy_env, transport):
+    proxy_env("conflict", "explicit")
+    url = "https://cdn.invalid/x"
+    download(url, tmp_path / "proxied.bin")
+    monkeypatch.delenv("WX_DLH_OUTBOUND_PROXY")
+    download(url, tmp_path / "direct.bin")
+    # An injected stock opener should still see the original ambient proxy.
+    download(url, tmp_path / "injected.bin", urlopen=urllib.request.urlopen)
+    assert transport == [
+        ("outbound.invalid:8080", None),
+        ("cdn.invalid", None),
+        ("ambient.invalid:3128", None),
+    ]
+
+
+@pytest.mark.parametrize("caller", ["download", "capture", "dashboard"])
+@pytest.mark.parametrize("outbound", ["unset", "explicit"])
+def test_download_callers_share_routing_and_resume(
+    tmp_path, proxy_env, transport, caller, outbound
+):
+    proxy_env("conflict", outbound)
+    media = Media(url="https://cdn.invalid/x", decode_key=KEY, file_size=len(CIPHER))
+    event = Event(kind="capture", media=(media,))
+    dest = tmp_path / suggest_filename(media.url)
+    dest.with_suffix(".mp4.part").write_bytes(PLAIN[:5000])
+
+    if caller == "download":
+        assert main(["download", media.url, "--key", KEY, "--out", str(dest)]) == 0
+    elif caller == "capture":
+        with closing(CaptureRunner(tmp_path)) as runner:
+            runner.on_event(event)
+        assert not runner.failures
+    else:
+        settings = Settings(capture_dir=tmp_path / "captures", download_dir=tmp_path)
+        CaptureLog(settings.capture_dir).append_event(event)
+        with closing(Dashboard(settings)) as panel:
+            job = panel.start_download(media.url)
+        assert job.state == JOB_DONE, job.error
+
+    expected = "outbound.invalid:8080" if outbound == "explicit" else "cdn.invalid"
+    assert transport == [(expected, "bytes=5000-")]
+    assert dest.read_bytes() == PLAIN
+
+
+class _RouteHandler(_Handler):
+    """Record every accept. Answer HTTP locally and stop HTTPS at the first hop."""
+
+    timeout = 5
+    body = b"clip"
+
+    def handle(self):
+        self.server.requests.append("accepted")
+        if self.rfile.peek(1).startswith(b"\x16"):  # TLS handshake record
+            self.server.requests[-1] = "TLS"
+            return
+        super().handle()
+
+    def do_GET(self):
+        self.server.requests[-1] = f"GET {self.path}"
+        super().do_GET()
+
+    def do_CONNECT(self):
+        self.server.requests[-1] = f"CONNECT {self.path}"
+        self.send_response(502)
+        self.end_headers()
+
+
+@contextmanager
+def recording_endpoint():
+    with socketserver.TCPServer(("127.0.0.1", 0), _RouteHandler) as endpoint:
+        endpoint.host = f"127.0.0.1:{endpoint.server_address[1]}"
+        endpoint.requests = []
+        thread = threading.Thread(target=endpoint.serve_forever, args=(0.01,), daemon=True)
+        thread.start()
+        try:
+            yield endpoint
+        finally:
+            endpoint.shutdown()
+            thread.join()
+
+
+def test_loopback_ambient_proxy_control(proxy_env):
+    """Prove a stock opener really reaches the proxy even for this loopback URL."""
+    with recording_endpoint() as origin, recording_endpoint() as ambient:
+        proxy_env("HTTP_PROXY", "unset", ambient.host)
+        url = f"http://{origin.host}/x"
+        with urllib.request.build_opener().open(url, timeout=5) as response:
+            assert response.read() == b"clip"
+    assert ambient.requests == [f"GET {url}"]
+    assert origin.requests == []
+
+
+@ROUTES
+def test_loopback_download_first_hop(tmp_path, proxy_env, scheme, source, outbound):
+    with (
+        recording_endpoint() as origin,
+        recording_endpoint() as ambient,
+        recording_endpoint() as selected,
+    ):
+        proxy_env(source, outbound, ambient.host, selected.host)
+        path = "/clip?token=x"
+        url = f"{scheme}://{origin.host}{path}"
+        if scheme == "http":
+            result = download(url, tmp_path / "clip.bin", timeout=5)
+            assert result.path.read_bytes() == b"clip"
+            direct, proxied = f"GET {path}", f"GET {url}"
+        else:
+            # Route evidence only. Neither endpoint completes a TLS handshake.
+            with pytest.raises(DownloadError, match="could not reach"):
+                download(url, tmp_path / "clip.bin", timeout=5)
+            direct, proxied = "TLS", f"CONNECT {origin.host}"
+
+    assert ambient.requests == []
+    if outbound == "explicit":
+        assert selected.requests == [proxied]
+        assert origin.requests == []
+    else:
+        assert origin.requests == [direct]
+        assert selected.requests == []
+
+
 def test_the_desktop_user_agent_is_the_one_sent(tmp_path):
     sent = {}
 
     def fake_urlopen(request, timeout=None):
         sent["ua"] = request.get_header("User-agent")
         sent["range"] = request.get_header("Range")
+        sent["timeout"] = timeout
         return FakeResponse(CIPHER)
 
-    result = download("http://cdn.invalid/x", tmp_path / "clip.mp4", urlopen=fake_urlopen)
+    result = download(
+        "http://cdn.invalid/x", tmp_path / "clip.mp4", timeout=7, urlopen=fake_urlopen
+    )
     assert result.size == len(CIPHER)
     assert "Chrome" in sent["ua"]
     assert sent["range"] is None
+    assert sent["timeout"] == 7
 
 
 def test_a_resume_asks_for_the_range_it_needs(tmp_path):
