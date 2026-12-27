@@ -136,7 +136,8 @@ def _add_shot_options(parser: argparse.ArgumentParser) -> None:
         "--min-shots",
         type=int,
         default=frames.DEFAULT_MIN_SHOTS,
-        help="below this many scene changes, fall back to evenly spaced stills "
+        help="with fewer detections (including the first frame), space the remaining "
+        "stills evenly after the opening "
         f"(default {frames.DEFAULT_MIN_SHOTS})",
     )
     parser.add_argument(
@@ -415,10 +416,10 @@ def build_parser(defaults: Settings | None = None) -> argparse.ArgumentParser:
         "shots",
         help="take keyframe screenshots of a downloaded video",
         description=(
-            "Picks the moments where the picture actually changes - ffmpeg's scene score - "
-            "and writes a still for each into the clip's own directory, alongside a "
-            "shots.json saying what was chosen and when. A clip with nothing to detect "
-            "falls back to evenly spaced stills."
+            "Samples the opening at 0, 1 and 2 seconds when available, then picks the "
+            "strongest later scene changes detected by ffmpeg. With too few detections, "
+            "the remaining stills are evenly spaced after the opening. Writes the stills "
+            "and shots.json to the clip's own directory. --every uses only a fixed interval."
         ),
     )
     shots.add_argument("video", type=Path, help="a decrypted, playable file")

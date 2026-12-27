@@ -111,10 +111,82 @@ def test_cull_leaves_a_short_list_alone():
 # -- strategy ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize(
+    ("duration", "changes", "options", "strategy", "expected"),
+    [
+        (7.5, [3.1, 4.2, 5.0, 6.3], {}, "scene", [0, 1, 2, 3.1, 4.2, 5.0, 6.3]),
+        (7.5, [0.5, 3.1, 6.3], {}, "scene", [0, 1, 2, 3.1, 6.3]),
+        (1.5, [0.4, 0.9], {}, "scene", [0, 1]),
+        (30, [], {}, "even", [0, 1, 2, 6.667, 16, 25.333]),
+        (12, [3, 5], {"min_shots": 4}, "even", [0, 1, 2, 7]),
+        (7.5, [3.1, 4.2, 5.0, 6.3], {"max_shots": 2}, "scene", [0, 1]),
+        (12, [], {"every": 5}, "interval", [0, 5, 10]),
+        (0, [], {}, "even", [0]),
+    ],
+    ids=[
+        "later-scenes",
+        "early-cut",
+        "short",
+        "midpoints",
+        "minimum",
+        "capped",
+        "interval",
+        "unknown",
+    ],
+)
+def test_shot_times_in_manifest(
+    video, tmp_path, ffmpeg, duration, changes, options, strategy, expected
+):
+    scenes = [(0, 0)] + [(time, 0.5) for time in changes]
+    saved = sample_manifest(video, tmp_path, ffmpeg, duration, scenes, **options)
+    assert saved["strategy"] == strategy
+    assert [shot["time"] for shot in saved["shots"]] == expected
+    if strategy == "interval":
+        assert not ffmpeg.calls_matching("metadata=print")
+
+
+def sample_manifest(video, tmp_path, ffmpeg, duration, scenes, **options):
+    output = "".join(
+        f"frame:{i} pts:{i} pts_time:{time}\nlavfi.scene_score={score}\n"
+        for i, (time, score) in enumerate(scenes)
+    )
+    ffmpeg.rules.insert(0, ("metadata=print", output))
+    shots = take_shots(video, tmp_path, info=info(duration, path=video), run=ffmpeg, **options)
+    return json.loads(write_manifest(shots).read_text(encoding="utf-8"))
+
+
+def test_opening_leaves_room_for_the_nine_strongest_later_changes(video, tmp_path, ffmpeg):
+    # Odd seconds score higher than even seconds. Within each group later cuts score higher.
+    changes = [(t, (0.6 if t % 2 else 0.3) + t / 100) for t in range(3, 23)]
+    saved = sample_manifest(video, tmp_path, ffmpeg, 60, [(0, 0), *changes])
+    assert saved["strategy"] == "scene"
+    shots = saved["shots"]
+    assert [shot["time"] for shot in shots] == [0, 1, 2, 5, 7, 9, 11, 13, 15, 17, 19, 21]
+    assert all(shot["score"] is None for shot in shots[:3])
+
+
+def test_duplicate_and_out_of_range_cuts_do_not_take_up_slots(video, tmp_path, ffmpeg):
+    scenes = [(0, 0), (2, 0.9), (3, 0.5), (3, 0.7), (3.0001, 0.6), (4, 0.4), (5, 0.9), (6, 0.8)]
+    saved = sample_manifest(video, tmp_path, ffmpeg, 5, scenes, max_shots=5)
+    shots = saved["shots"]
+    assert [shot["time"] for shot in shots] == [0, 1, 2, 3, 4]
+    assert [shot["score"] for shot in shots] == [None, None, None, 0.7, 0.4]
+
+
+def test_interval_respects_the_total_shot_limit(video, tmp_path, ffmpeg):
+    saved = sample_manifest(video, tmp_path, ffmpeg, 15, [], every=4, max_shots=2)
+    assert [shot["time"] for shot in saved["shots"]] == [0, 4]
+
+
+def test_midpoints_do_not_repeat_an_opening_seek_or_round_to_the_end(video, tmp_path, ffmpeg):
+    saved = sample_manifest(video, tmp_path, ffmpeg, 1.001, [(0, 0)], min_shots=5)
+    assert [shot["time"] for shot in saved["shots"]] == [0, 1]
+
+
 def test_plan_uses_scene_detection_when_there_is_enough_to_go_on(video, ffmpeg):
     strategy, times = plan(info(path=video), min_shots=3, run=ffmpeg)
     assert strategy == STRATEGY_SCENE
-    assert len(times) == 5
+    assert [t for t, _ in times] == [0, 1, 2, 3.566667, 4.866667, 6.166667]
 
 
 def test_plan_falls_back_to_spacing_when_nothing_changes(video, ffmpeg):
@@ -179,13 +251,13 @@ def test_grab_complains_if_ffmpeg_wrote_nothing(video, tmp_path, ffmpeg):
 def test_take_shots_writes_a_still_per_chosen_moment(video, tmp_path, ffmpeg):
     shots = take_shots(video, tmp_path / "out", run=ffmpeg)
     assert shots.strategy == STRATEGY_SCENE
-    assert len(shots) == 5
-    assert [shot.index for shot in shots.shots] == [1, 2, 3, 4, 5]
+    assert len(shots) == 6
+    assert [shot.index for shot in shots.shots] == [1, 2, 3, 4, 5, 6]
     assert all(shot.path.is_file() for shot in shots.shots)
-    assert shots.shots[0].score is None
+    assert all(shot.score is None for shot in shots.shots[:3])
     # Full precision is kept on the Shot; only the manifest rounds it.
-    assert shots.shots[1].score == pytest.approx(0.387536)
-    assert "5 screenshot(s)" in shots.summary()
+    assert shots.shots[3].score == pytest.approx(0.389802)
+    assert "6 screenshot(s)" in shots.summary()
 
 
 def test_the_manifest_round_trips(video, tmp_path, ffmpeg):

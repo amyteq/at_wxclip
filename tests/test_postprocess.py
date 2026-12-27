@@ -45,18 +45,18 @@ def test_process_writes_all_three_artefacts(video, tmp_path, ocr, model):
     bundle = postprocess.process(video, tmp_path / "processed", echo=lambda line: None, run=ocr)
     names = {path.name for path in bundle.paths}
     assert names == {MANIFEST_NAME, TEXT_NAME, DETAIL_NAME, SUMMARY_NAME}
-    assert len(bundle.shots) == 5
+    assert len(bundle.shots) == 6
     assert bundle.extraction is not None and not bundle.extraction.is_empty
     assert bundle.model_summary is not None and bundle.model_summary.ok
     assert bundle.directory.name == video.stem
-    assert "5 still(s)" in bundle.report()
+    assert "6 still(s)" in bundle.report()
 
 
 def test_the_summary_step_is_given_the_transcript_and_the_stills(video, tmp_path, ocr, model):
     postprocess.process(video, tmp_path / "p", echo=lambda line: None, run=ocr)
     assert len(model) == 1
     assert "价值 15999 元视觉效果" in model[0]["text"]
-    assert len(model[0]["shots"].shots) == 5
+    assert len(model[0]["shots"].shots) == 6
     assert model[0]["info"] is not None  # the metadata block needs the probe
 
 

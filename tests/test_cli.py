@@ -445,9 +445,12 @@ def test_summarize_can_take_a_text_file_on_its_own(tmp_path, monkeypatch, capsys
     assert "claude-opus-5" in capsys.readouterr().out
 
 
-def test_summarize_dry_run_prints_the_request_and_calls_nothing(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("text", ["价值 15999 元视觉效果\n开发者直接开源了\n", ""])
+def test_summarize_dry_run_prints_the_request_and_calls_nothing(
+    tmp_path, monkeypatch, capsys, text
+):
     transcript = tmp_path / "text.txt"
-    transcript.write_text("价值 15999 元视觉效果\n", encoding="utf-8")
+    transcript.write_text(text, encoding="utf-8")
 
     def forbidden(*a, **kw):  # pragma: no cover - must not be reached
         raise AssertionError("--dry-run must not call the API")
@@ -458,8 +461,33 @@ def test_summarize_dry_run_prints_the_request_and_calls_nothing(tmp_path, monkey
     body = json.loads(capsys.readouterr().out)
     assert body["model"] == "claude-opus-5"
     assert body["output_config"]["effort"] == "medium"
-    assert "价值 15999 元视觉效果" in body["messages"][0]["content"][0]["text"]
+    content = body["messages"][0]["content"]
+    assert all(block["type"] == "text" for block in content)
+    assert (text.strip() or "（没有识别到文字）") in content[0]["text"]
     assert not (tmp_path / "summary.md").exists()
+
+
+def test_summarize_directory_dry_run_with_zero_images_uses_deduplicated_text(
+    video, tmp_path, ffmpeg, monkeypatch, capsys
+):
+    from wx_dlh import extract, frames, media
+
+    directory = tmp_path / "processed"
+    shots = frames.take_shots(video, directory, run=ffmpeg)
+    frames.write_manifest(shots)
+    ffmpeg.rules.append(("tesseract", "重复的标题\n"))
+    extract.write_text(extract.extract_text(shots, run=ffmpeg), directory)
+    monkeypatch.setattr("wx_dlh.__main__.probe", lambda path: media.probe(path, run=ffmpeg))
+    monkeypatch.setattr("wx_dlh.summarize.post_messages", lambda *a, **kw: pytest.fail("API call"))
+
+    assert main(["summarize", str(directory), "--max-images", "0", "--dry-run"]) == 0
+    output = capsys.readouterr().out
+    # Reuse notices for shots.json and text.json precede the request.
+    body = json.loads(output[output.index("{") :])
+    content = body["messages"][0]["content"]
+    assert all(block["type"] == "text" for block in content)
+    assert sum(block["text"].count("重复的标题") for block in content) == 1
+    assert not (directory / "summary.md").exists()
 
 
 def test_summarize_without_credentials_says_what_to_set(tmp_path, monkeypatch, capsys):
