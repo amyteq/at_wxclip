@@ -719,6 +719,8 @@ def cmd_download(args: argparse.Namespace) -> int:
         if not 0 <= args.index < len(entries):
             return _fail(f"--index {args.index} but {log} holds {len(entries)} entries")
         media = entries[args.index].media
+        if not args.out:
+            media = pipeline.with_capture_title(media, args.capture_dir)
 
     url = args.url or (media.download_url if media else "")
     key = args.key or (media.decode_key if media else "")

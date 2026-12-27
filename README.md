@@ -26,7 +26,7 @@
    解密 Worker 的钩子从 CUT 消息里取单个视频的链接、decode_key 和文件大小
         │
         ▼
-④ 回传给 wx-dlh：POST 同源的 /__wx-dlh/capture，代理拦下，不转发上游
+④ 网页同源 POST 到 /__wx-dlh/capture，解密 Worker 跨源 POST 到 https://res.wx.qq.com/__wx-dlh/capture，两种请求都由代理拦截，不转发给上游。
    （参考实现用哨兵域名 aaaa.com 做这件事）
         │
         ▼
