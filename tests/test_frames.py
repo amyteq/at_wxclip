@@ -118,6 +118,11 @@ def test_cull_leaves_a_short_list_alone():
         (7.5, [3.1, 4.2, 5.0, 6.3], {}, "scene", [0, 1, 2, 3.1, 4.2, 5.0, 6.3]),
         (7.5, [0.5, 3.1, 6.3], {}, "scene", [0, 1, 2, 3.1, 6.3]),
         (1.5, [0.4, 0.9], {}, "scene", [0, 1]),
+        (2, [], {}, "even", [0, 1, 1.5]),
+        (10, [], {}, "even", [0, 1, 2, 6]),
+        (10, [0.5, 1.5], {}, "even", [0, 1, 2, 6]),
+        (10, [], {"max_shots": 2}, "even", [0, 1]),
+        (10, [], {"max_shots": 3}, "even", [0, 1, 2]),
         (30, [], {}, "even", [0, 1, 2, 6.667, 16, 25.333]),
         (12, [3, 5], {"min_shots": 4}, "even", [0, 1, 2, 7]),
         (7.5, [3.1, 4.2, 5.0, 6.3], {"max_shots": 2}, "scene", [0, 1]),
@@ -128,6 +133,11 @@ def test_cull_leaves_a_short_list_alone():
         "later-scenes",
         "early-cut",
         "short",
+        "two-seconds",
+        "static",
+        "only-early-cuts",
+        "cap-two",
+        "cap-three",
         "midpoints",
         "minimum",
         "capped",
@@ -159,6 +169,37 @@ def sample_manifest(video, tmp_path, ffmpeg, duration, scenes, **options):
     return json.loads(write_manifest(shots).read_text(encoding="utf-8"))
 
 
+@pytest.mark.parametrize(("cut", "options"), [(6, {}), (8, {}), (8, {"max_shots": 4})])
+def test_single_later_cut_keeps_its_score_and_seek(video, tmp_path, ffmpeg, cut, options):
+    saved = sample_manifest(video, tmp_path, ffmpeg, 10, [(0, 0), (cut, 0.75)], **options)
+    assert saved["strategy"] == "scene"
+    assert [s["time"] for s in saved["shots"]] == [0, 1, 2, cut]
+    assert [s["score"] for s in saved["shots"]] == [None, None, None, 0.75]
+    seeks = [call[call.index("-ss") + 1] for call in ffmpeg.calls_matching("-frames:v")]
+    assert seeks == ["0.000", "1.000", "2.000", f"{cut:.3f}"]
+
+
+@pytest.mark.parametrize(
+    ("cut", "last", "midpoint"),
+    [
+        (2.0004, 9.96, 5.98),  # same seek as the last opening still
+        (9.9601, 9.96, 5.98),  # past the last frame before rounding
+        (9.9608, 9.9609, 5.98),  # past the last frame after rounding
+        (9.9999, 10, 6),  # rounds to the file end
+    ],
+)
+def test_unusable_single_cut_falls_back_to_a_midpoint(ffmpeg, cut, last, midpoint):
+    ffmpeg.rules.insert(0, ("metadata=print", scene_output([(0, 0), (cut, 0.8)])))
+    strategy, times = plan(info(10, last_frame=last), run=ffmpeg)
+    assert strategy == "even"
+    assert [(round(t, 3), score) for t, score in times] == [
+        (0, None),
+        (1, None),
+        (2, None),
+        (midpoint, None),
+    ]
+
+
 @pytest.mark.parametrize(
     ("duration", "last", "changes", "expected"),
     [
@@ -179,7 +220,12 @@ def test_scene_limit_before_ranking(video, ffmpeg, duration, last, changes, expe
 @pytest.mark.parametrize(
     ("duration", "last", "expected"),
     [
-        (12, 11.96, [0, 1, 2]),
+        (2.040, 2.000, [0, 1, 2]),
+        (2.040, 2.0008, [0, 1, 2]),
+        (2.001, 2.001, [0, 1, 2]),
+        (2.040, 2.001, [0, 1, 2, 2.001]),
+        (2.080, 2.040, [0, 1, 2, 2.020]),
+        (12, 11.96, [0, 1, 2, 6.98]),
         (15.04, 15, [0, 1, 2, 8.52]),
         (30, 29.96, [0, 1, 2, 6.667, 16, 25.333]),
     ],
@@ -196,7 +242,7 @@ def test_preprobed_video_keeps_file_duration_without_reprobing(video, tmp_path, 
     metadata = probe(video, run=ffmpeg)
     shots = take_shots(video, tmp_path, info=metadata, run=ffmpeg)
     assert len(ffmpeg.calls_matching("ffprobe")) == 2
-    assert [s.time for s in shots.shots] == [0, 1, 2]
+    assert [s.time for s in shots.shots] == pytest.approx([0, 1, 2, 5.98])
     assert metadata.duration == shots.manifest()["duration"] == 20
     assert "20.00s" in metadata.summary()
     assert "20.0 秒" in describe_clip(metadata)

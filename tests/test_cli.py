@@ -409,7 +409,7 @@ def test_m3_commands_are_wired_up(command):
         pytest.param(2.002, 2.002, 1.968633, None, [0, 1, 1.484], id="silent60"),
         pytest.param(1.05, 1, 0.960, None, [0, 0.24, 0.72], id="audio1"),
         pytest.param(2.05, 2, 1.960, None, [0, 1, 1.48], id="audio2"),
-        pytest.param(20, 10, 9.960, None, [0, 1, 2], id="static10"),
+        pytest.param(20, 10, 9.960, None, [0, 1, 2, 5.98], id="static10"),
         pytest.param(10.05, 10, 9.960, 5, [0, 5], id="interval10"),
         pytest.param(1.001, 1.001, 0.967633, 0.967, [0, 0.967], id="below"),
         pytest.param(1.001, 1.001, 0.967633, 0.968, [0], id="above"),

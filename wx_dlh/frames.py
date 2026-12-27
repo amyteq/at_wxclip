@@ -258,6 +258,24 @@ def _even_plan(
     return times
 
 
+def _even_seeks(
+    duration: float, min_shots: int, max_shots: int, last_frame: float | None
+) -> list[float]:
+    # Preserve a safe plan, including its count near multiples of DEFAULT_EVERY.
+    # Only an overrun calls for a new budget and midpoints over the shorter picture.
+    times = _even_plan(duration, min_shots, max_shots)
+    if times and last_frame is not None and not _in_bounds(times[-1], duration, last_frame):
+        times = _even_plan(duration, min_shots, max_shots, last_frame)
+
+    # A very short final slice can round onto the preceding seek or the end of the file.
+    seeks: dict[float, float] = {}
+    for time in times:
+        seek = round(time, 3)
+        if _in_bounds(time, duration, last_frame):
+            seeks.setdefault(seek, time)
+    return list(seeks.values())
+
+
 def plan(
     info: MediaInfo,
     *,
@@ -276,22 +294,25 @@ def plan(
         return STRATEGY_INTERVAL, [(t, None) for t in ticks]
 
     scenes = detect_scenes(info.path, threshold=threshold, run=run, timeout=timeout)
-    if len(scenes) >= min_shots:
-        return STRATEGY_SCENE, cull(scenes, max_shots, duration=duration, last_frame=last_frame)
+    start = OPENING_TIMES[-1]
+    end = duration if last_frame is None else min(duration, last_frame)
+    can_sample_later = max_shots > len(OPENING_TIMES) and end > start
 
-    # Preserve a safe plan, including its count near multiples of DEFAULT_EVERY.
-    # Only an overrun calls for a new budget and midpoints over the shorter picture.
-    times = _even_plan(duration, min_shots, max_shots)
-    if times and last_frame is not None and not _in_bounds(times[-1], duration, last_frame):
-        times = _even_plan(duration, min_shots, max_shots, last_frame)
+    if len(scenes) < min_shots:
+        times = _even_seeks(duration, min_shots, max_shots, last_frame)
+        if not can_sample_later or times[-1] > start:
+            return STRATEGY_EVEN, [(t, None) for t in times]
 
-    # A very short final slice can round onto the preceding seek or the end of the file.
-    seeks: dict[float, float] = {}
-    for time in times:
-        seek = round(time, 3)
-        if _in_bounds(time, duration, last_frame):
-            seeks.setdefault(seek, time)
-    return STRATEGY_EVEN, [(t, None) for t in seeks.values()]
+    # Even a single cut is useful when the spacing budget only covers the opening.
+    kept = cull(scenes, max_shots, duration=duration, last_frame=last_frame)
+    if not can_sample_later or kept[-1][0] > start:
+        return STRATEGY_SCENE, kept
+
+    # With only one millisecond of picture left, the midpoint can round back to the opening.
+    midpoint = max(start + 0.001, (start + end) / 2)
+    if _in_bounds(midpoint, duration, last_frame):
+        kept.append((midpoint, None))
+    return STRATEGY_EVEN, kept
 
 
 def shot_name(index: int, time: float, suffix: str = ".jpg") -> str:
