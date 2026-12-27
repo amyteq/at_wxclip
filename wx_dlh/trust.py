@@ -91,11 +91,9 @@ WSL_CERTUTIL = "/mnt/c/Windows/System32/certutil.exe"
 MACOS_NOT_FOUND = -25300 & 0xFF
 MACOS_NOT_FOUND_TEXT = "could not be found in the keychain"
 
-#: certutil's "the store holds no such certificate": CRYPT_E_NOT_FOUND. It exits with
-#: that HRESULT and prints it as well, and both are read, because neither is there in
-#: every setting - a Linux parent under WSL interop sees only the low byte of the status,
-#: while the hex code is in certutil's output on a localized Windows too. Unverified
-#: against a real Windows as well (#11). Anything else is a store it could not search.
+#: certutil can report either HRESULT for a missing certificate. Windows 11 returned
+#: NTE_NOT_FOUND in #11. WSL may retain only the low byte, so also check the diagnostic.
+NTE_NOT_FOUND = 0x80090011
 CRYPT_E_NOT_FOUND = 0x80092004
 
 Runner = Callable[..., "subprocess.CompletedProcess[str]"]
@@ -580,19 +578,21 @@ class Trust:
         def listed() -> bool | None:
             """In the store, searched and not in it, or - None - not searched at all.
 
-            A Root store certutil could not search is not a store our CA is absent from:
-            saying so would make `--remove` report an undo that undid nothing and
-            `--list` call a trusted CA gone, both with exit 0. "No such certificate" is
-            `CRYPT_E_NOT_FOUND`, and that one is absence.
+            Only a full HRESULT (signed or unsigned) or an exact diagnostic establishes
+            absence. A low byte alone could hide an unreadable store from --remove.
             """
             found = self._ask([exe, *scope, "-store", "Root", self.sha1])
             if found.returncode == 0:
                 return True
-            why = " ".join((found.stdout + found.stderr).split())
-            if found.returncode in (CRYPT_E_NOT_FOUND, CRYPT_E_NOT_FOUND - (1 << 32)):
-                return False
-            if f"{CRYPT_E_NOT_FOUND:#010x}" in why.lower() or "CRYPT_E_NOT_FOUND" in why:
-                return False
+            why = " ".join(f"{found.stdout} {found.stderr}".split())
+            for code, name in (
+                (NTE_NOT_FOUND, "NTE_NOT_FOUND"),
+                (CRYPT_E_NOT_FOUND, "CRYPT_E_NOT_FOUND"),
+            ):
+                if found.returncode in (code, code - (1 << 32)):
+                    return False
+                if re.search(rf"\b(?:{code:#x}|{name})\b", why, re.IGNORECASE):
+                    return False
             self.warn(f"[{store}] cannot read {where}: certutil exited {found.returncode} {why}")
             return None
 

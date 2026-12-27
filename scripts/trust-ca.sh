@@ -600,20 +600,21 @@ win_path() {
   fi
 }
 
-# Whether the Root store holds this certificate: 0 it does, 1 it does not, 2 the query
-# itself failed - a store that could not be searched is not a store our CA is absent
-# from. certutil says "no such certificate" with CRYPT_E_NOT_FOUND: it exits with that
-# HRESULT and prints it too, and both are read, because neither is there in every
-# setting - a Linux parent under WSL interop sees only the low byte of the status, while
-# the hex code is in the output on a localized Windows as well. Not verified against a
-# real Windows (#11). wx_dlh/trust.py reads the same two signals.
+# Root lookup: 0 present, 1 absent, 2 unreadable. As in wx_dlh/trust.py, accept either
+# missing-certificate HRESULT in full (signed or unsigned). WSL can truncate the status
+# to 17 or 4, so check for an exact code or name in the diagnostic too. Neither low byte
+# alone proves absence.
 win_in_store() {
   local exe="$1" label="$2" listed status=0
   shift 2  # what is left is the scope, which is empty for LocalMachine - hence the +
   listed="$("$exe" ${@+"$@"} -store Root "$SHA1" 2>&1)" || status=$?
-  [ "$status" != 0 ] || return 0
-  [ "$status" != 2148081668 ] || return 1   # 0x80092004, where the whole status survives
-  case "$listed" in *0x80092004*|*CRYPT_E_NOT_FOUND*) return 1 ;; esac
+  case "$status" in
+    0) return 0 ;;
+    2148073489|-2146893807|2148081668|-2146885628) return 1 ;;
+  esac
+  if grep -Eiwq '0x80090011|NTE_NOT_FOUND|0x80092004|CRYPT_E_NOT_FOUND' <<<"$listed"; then
+    return 1
+  fi
   echo "[$label] cannot read the Root store: certutil exited $status" >&2
   return 2
 }
