@@ -935,7 +935,8 @@ def test_preload_recovery_dashboard_first_snapshot_and_concurrent_reads(
     else:
         assert terminal["state"] == "failed" and not terminal["path"]
         for text in (terminal["error"], "\n".join(messages)):
-            assert "not downloaded" in text and "Try playing" in text
+            assert "not downloaded" in text
+            assert ("Try playing" in text) == (case != "promotion")
             for private in ("https://", "private-query", old, "current-secret", BIG_KEY):
                 assert private not in text
         if case == "absent":

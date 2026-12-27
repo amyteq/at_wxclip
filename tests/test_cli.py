@@ -1,10 +1,14 @@
 """CLI surface: what is wired up, what is still a placeholder."""
 
+import http.client
 import io
 import json
 import os
+import socket
+import ssl
 import subprocess
 import sys
+import urllib.error
 import urllib.request
 from functools import partial
 from pathlib import Path
@@ -908,9 +912,99 @@ def test_preload_recovery_controls(tmp_path, monkeypatch, capsys, mode):
     out, err = capsys.readouterr()
     if mode == "bad":
         assert "MP4" in err and "supplied" in err and "key" in err
+        assert str(dest) in err
     if mode in ("override", "transport"):
-        assert "not downloaded" in err and "Try playing" in err
+        assert "not downloaded" in err
+        assert ("Try playing" in err) == (mode == "override")
     assert all(
         secret not in out + err
         for secret in ("private-query", "private-token", media["decode_key"])
     )
+
+
+@pytest.mark.parametrize("saved", [False, True])
+@pytest.mark.parametrize(
+    ("kind", "reason"),
+    [
+        ("proxy", "outbound proxy"),
+        ("auth", "outbound proxy"),
+        ("refused", "outbound proxy"),
+        ("dns", "resolve"),
+        ("cert", "certificate"),
+        ("timeout", "timed out"),
+        ("reset", "interrupted"),
+        ("incomplete", "interrupted"),
+        ("eof", "interrupted"),
+    ],
+)
+def test_preload_recovery_transport_advice(tmp_path, monkeypatch, capsys, saved, kind, reason):
+    media = Media(
+        url="https://private.invalid/media?encfilekey=secret-query",
+        url_token="&token=secret-token",
+        decode_key=KEY,
+    )
+    CaptureLog(tmp_path).append_event(Event(kind="capture", media=(media,)))
+    dest = tmp_path / "clip.mp4"
+    part = tmp_path / "clip.mp4.part"
+    raw = f"exception-secret {media.download_url} {KEY}"
+    interrupted = kind in ("reset", "incomplete", "eof")
+    plain = MP4_HEAD + bytes(400)
+
+    class Interrupted(io.BytesIO):
+        status = code = 200
+        msg = "OK"
+        headers = {"content-length": str(len(plain) + 1)}
+
+        def info(self):
+            return self.headers
+
+        def read(self, size):
+            chunk = super().read(size)
+            if not chunk and kind == "reset":
+                raise ConnectionResetError(raw)
+            if not chunk and kind == "incomplete":
+                raise http.client.IncompleteRead(raw.encode())
+            return chunk
+
+    def serve(handler, http_class, request, **kwargs):
+        if interrupted:
+            return Interrupted(encrypted(plain))
+        if kind == "auth":
+            raise urllib.error.HTTPError(request.full_url, 407, raw, {}, None)
+        if kind == "refused":
+            assert request.host == "proxy.invalid:8080"
+            raise urllib.error.URLError(ConnectionRefusedError(raw))
+        raise urllib.error.URLError(
+            {
+                "proxy": OSError(f"Tunnel connection failed: 407 {raw}"),
+                "dns": socket.gaierror(raw),
+                "cert": ssl.SSLCertVerificationError(raw),
+                "timeout": TimeoutError(raw),
+            }[kind]
+        )
+
+    monkeypatch.setenv("WX_DLH_OUTBOUND_PROXY", "http://proxy.invalid:8080")
+    monkeypatch.setattr(urllib.request, "proxy_bypass", lambda host: False)
+    monkeypatch.setattr(urllib.request.AbstractHTTPHandler, "do_open", serve)
+    monkeypatch.setattr(pipeline, "_history_links", lambda *_: pytest.fail("unexpected lookup"))
+    source = (
+        ["--from-capture", "--capture-dir", str(tmp_path)]
+        if saved
+        else [media.download_url, "--key", KEY]
+    )
+    assert main(["download", *source, "--out", str(dest)]) == 1
+    out, err = capsys.readouterr()
+    assert reason in err.lower() and "Try playing" not in err
+    for secret in (
+        "private.invalid",
+        "secret-query",
+        "secret-token",
+        KEY,
+        "exception-secret",
+        "proxy.invalid",
+    ):
+        assert secret not in out + err
+    assert not dest.exists() and part.exists() == interrupted
+    if interrupted:
+        assert part.read_bytes() == plain
+        assert "same command" in err and "resume" in err and ".part" in err

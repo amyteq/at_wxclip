@@ -780,8 +780,10 @@ def cmd_download(args: argparse.Namespace) -> int:
         return _fail("Download failed. Check the supplied URL, key and output directory.")
     finally:
         printer.close()
-    if not args.no_decrypt and not result.looks_like_mp4:
-        return _fail("MP4 header check failed. Check the supplied URL and key.")
+    if not media and not args.no_decrypt and not result.looks_like_mp4:
+        return _fail(
+            f"Wrote {result.path}. MP4 header check failed. Check the supplied URL and key."
+        )
     print(result.summary())
     return 0
 

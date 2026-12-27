@@ -418,9 +418,11 @@ def test_preload_recovery_history_orders_distinct_signed_links(tmp_path, monkeyp
     signed = CLIP + "&token=second%3D%3D&sig=A%2Bb&v=1&v=2"
     rows = [
         flow("first", at="2026-01-02T01:00:00Z"),
+        flow("unused", path=signed),
         flow("unused", host="findera4.video.qq.com", path=signed),
         flow("tied"),
         flow("current"),
+        flow("current", host="findera4.video.qq.com"),
         flow("missing-time"),
     ]
     del rows[-1]["at"]
@@ -574,7 +576,8 @@ def test_preload_recovery_failure_releases_only_the_failed_clip(tmp_path, stop_a
     assert stopped == ([True] if stop_after else [])
     assert runner.wait(0) is bool(stop_after)
     for output in (runner.summary(), "\n".join(messages)):
-        assert "not downloaded" in output and "Try playing" in output
+        assert "not downloaded" in output
+        assert ("Try playing" in output) == bool(stop_after)
         assert all(secret not in output for secret in ("https://", "clip%2B1", "secret-token", KEY))
 
 

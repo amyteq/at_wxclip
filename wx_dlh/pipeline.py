@@ -36,14 +36,15 @@ def echo_line(line: str) -> None:
 def capture_failure(exc: Exception) -> str:
     """Transport exceptions can contain the full signed URL or key."""
     if isinstance(exc, downloader.HeaderMismatch):
-        reason = "The link and key may belong to different playbacks."
+        reason = (
+            "The link and key may belong to different playbacks. "
+            "Try playing the clip again with capture running."
+        )
     elif isinstance(exc, downloader.DownloadError):
-        reason = f"{exc}."  # Written without the link or the key, and may say what to delete.
+        reason = str(exc)
     else:
         reason = "Check the connection and output directory."
-    return (
-        f"This clip was not downloaded. {reason} Try playing the clip again with capture running."
-    )
+    return f"This clip was not downloaded. {reason}"
 
 
 def download_capture(
@@ -64,7 +65,7 @@ def download_capture(
     key = decode_key if decode_key is not None else media.decode_key
 
     def fetch(url: str, *, probed_size: int | None = None) -> DownloadResult:
-        result = transfer(
+        return transfer(
             url,
             dest,
             decode_key=key,
@@ -77,9 +78,6 @@ def download_capture(
             timeout=timeout,
             on_progress=on_progress,
         )
-        if not result.looks_like_mp4:
-            raise downloader.HeaderMismatch("MP4 header check failed")
-        return result
 
     try:
         return fetch(media.download_url)
@@ -351,7 +349,7 @@ def _history_links(media: Media, capture_dir: Path) -> list[str]:
     host = selected.netloc.lower()
     if not clip_id or not all(_HOST_LABEL.fullmatch(label) for label in host.split(".")):
         return []
-    current = _PLAYER_TAG.sub("", selected._replace(netloc=host).geturl())
+    current = _PLAYER_TAG.sub("", f"{selected.path}?{selected.query}")
     latest: dict[str, tuple[datetime, str, int, str]] = {}
     for log in capture_dir.glob("traffic-*.jsonl"):
         try:
@@ -362,7 +360,7 @@ def _history_links(media: Media, capture_dir: Path) -> list[str]:
                 link = _recorded_link(row, host, clip_id)
                 if not link:
                     continue
-                signed = _PLAYER_TAG.sub("", link)
+                signed = _PLAYER_TAG.sub("", row["path"])
                 if signed == current:
                     continue
                 at = _timestamp(row["at"]) if "at" in row else modified
