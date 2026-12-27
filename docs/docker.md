@@ -225,7 +225,7 @@ docker compose -f compose.gateway.yaml ps
 ### 登录前依次检查（AC12）
 
 1. 用 `docker compose -f compose.gateway.yaml ps -a` 和 `docker inspect` 核对三项服务的状态、健康检查、重启次数、实际发布和挂载。确认只有客户端使用指定的 seccomp 配置。用本机 `ss -lnt` 和容器内 `/proc/net/tcp`、`/proc/net/tcp6` 核对监听。只可忽略 Docker 自带的 DNS 在 `127.0.0.11` 上的监听。代理和面板应只监听各自指定的私有地址，发布只在回环。界面不监听 TCP。确认客户端指向本次代理且探针已通过。访问 http://127.0.0.1:8080 ，面板必须显示代理在线。不要另发测试流量。
-2. 只有机主查看登录窗口，先不扫码。主进程忽略代理环境变量，设置前会直连。机主必须在容器微信的登录窗口选择 HTTP 代理，填写本轮 `WX_DLH_GATEWAY` 的值和端口 `8899`，不填账号密码。没有设置入口或设置失败就停。设置后再按[核对 HTTPS 通信](#核对-https-通信)记下基线并开始观察连接。机主连续观察窗口 30 秒，确认始终能响应。协调人前后复查客户端未退出或重启，不查看或保存二维码。
+2. 只有机主查看登录窗口，先不扫码。即使还没设置应用内代理，微信主进程也可能同时使用代理和直连。仅凭一次经代理成功的 HTTPS 请求，不能判断应用内设置是否生效。机主必须在容器微信的登录窗口选择 HTTP 代理，填写本轮 `WX_DLH_GATEWAY` 的值和端口 `8899`，不填账号密码。没有设置入口或设置失败就停。设置后再按[核对 HTTPS 通信](#核对-https-通信)记下基线并开始观察连接。机主连续观察窗口 30 秒，确认始终能响应。协调人前后复查客户端未退出或重启，不查看或保存二维码。
 3. 用下面的命令逐字节比较客户端 NSS 回读证书和网关当前公共证书。只记录退出是否成功。在客户端按 `scripts/wechat-entrypoint.sh` 的算法计算这张证书的 SPKI。用 `tr '\0' ' ' < /proc/进程号/cmdline` 检查完整命令行，子进程参数可能已用空格拼接。确认 `WeChatAppEx` 主进程和 `network.mojom.NetworkService` 网络进程都在运行，都带有本次的 `--ignore-certificate-errors-spki-list` 值。GPU 进程无需带此值。所有微信进程都不得带 `--no-sandbox`。
 4. 核对观察期间的连接和新增记录，确认至少一次来自微信的 HTTPS 请求经代理成功。未确认就停在扫码前。
 
@@ -249,7 +249,7 @@ sys.exit(sys.stdin.buffer.read() != ca.load_cert(ca.cert_path(Path("/data/ca")))
 
 ### 核对 HTTPS 通信
 
-1. 两次检查都先用本节末尾的计数命令记下基线，再运行下面的连接查询，结束后重新计数。查询期间可在另一个本机终端用 `docker exec` 核对客户端连接。不要保存或转发连接表。
+1. 两次检查都先用本节末尾的计数命令记下基线，再运行下面的连接查询。查询实时显示连接，约 5 分钟后自动结束。可在另一个本机终端用 `docker exec` 核对客户端连接和代理的流量记录。看到所需响应或播放结束后，可按 `Ctrl-C` 提前停止显示，容器内的查询仍会运行到循环结束。显示结束后重新计数。不要保存或转发连接表。
 2. 先按 `DEFAULT_IGNORE_HOSTS` 排除原样转发的主机。只从基线后新增的 `traffic-*.jsonl` 记录里选一条未排除的 `kind=flow`、状态为 2xx 的响应，在本机核对其 `at` 和 `host`。播放时只看视频号主机。
 3. 在 `proxy` 容器用 `getent ahostsv4 主机名` 核对该主机的全部地址。响应同期必须有两条已建立的连接，一条从客户端到代理的 `8899`，另一条从代理到该主机的 `443`。同期代理不能连该主机任一地址的 `80`。在客户端用 `/proc/net/tcp` 的端口和套接字编号对照微信进程的 `/proc/进程号/fd`，确认来源。本轮 `tls_failed_client` 必须为零。
 4. 流量记录没有协议和来源。共享地址、其他请求、采样遗漏等导致无法唯一对应时就停。探针、普通 HTTP、无关的 443 连接、模拟事件和旧记录均不算。
@@ -267,7 +267,7 @@ def endpoint(value):
     ip, port = value.split(":")
     return inet_ntoa(bytes.fromhex(ip)[::-1]), int(port, 16)
 
-for _ in range(150):
+for _ in range(1500):
     now = datetime.now(UTC).isoformat(timespec="milliseconds")
     for line in Path("/proc/net/tcp").read_text().splitlines()[1:]:
         _, local, peer, state, *_ = line.split()
