@@ -310,16 +310,57 @@ def write_capture_log(directory: Path) -> Path:
     return log
 
 
-def test_download_list_shows_what_was_captured(tmp_path, capsys):
+@pytest.fixture
+def download_calls(monkeypatch):
+    calls = []
+
+    def download(url, dest, *, decode_key, expected_size, **kwargs):
+        calls.append((url, decode_key, expected_size))
+        return DownloadResult(dest, len(MP4_HEAD), 0, len(MP4_HEAD), MP4_HEAD, 0.1)
+
+    monkeypatch.setattr("wx_dlh.downloader.download", download)
+    return calls
+
+
+@pytest.mark.parametrize("truncated", [False, True], ids=["complete", "truncated-utf8"])
+def test_download_list_shows_what_was_captured(tmp_path, capsys, truncated):
     captures = tmp_path / "captures"
-    write_capture_log(captures)
+    log = write_capture_log(captures)
+    if truncated:
+        with log.open("ab") as stream:
+            stream.write(b'{"description":"' + "汉".encode()[:2])
     assert main(["download", "--list", "--capture-dir", str(captures)]) == 0
-    out = capsys.readouterr().out
-    assert "[0]" in out and KEY in out and "3.8 MiB" in out
+    header, row = capsys.readouterr().out.splitlines()
+    assert header.startswith("1 media entries")
+    assert row.startswith("  [0]") and KEY in row and "3.8 MiB" in row
+
+
+@pytest.mark.parametrize("damaged", [False, True], ids=["complete", "damaged"])
+def test_download_list_keeps_duplicate_indices_across_bad_lines(
+    tmp_path, capsys, download_calls, damaged
+):
+    url = "https://example.test/clip"
+    first = {"url": url, "url_token": "?first", "decode_key": KEY, "file_size": 10}
+    second = {"url": url, "url_token": "?second", "decode_key": "456", "file_size": 20}
+    log = tmp_path / "captures-1.jsonl"
+    with log.open("wb") as stream:
+        stream.write(json.dumps({"media": [first]}).encode() + b"\n")
+        if damaged:
+            stream.write(b'{"media":[{"url":"bad\xff","decode_key":"7"}]}\n{broken\n\n[]\n')
+        stream.write(json.dumps({"media": [second]}).encode() + b"\n")
+
+    args = ["download", "--capture-dir", str(tmp_path)]
+    assert main([*args, "--list"]) == 0
+    header, a, b = capsys.readouterr().out.splitlines()
+    assert header.startswith("2 media entries")
+    assert a.startswith("  [0]") and f"{KEY}  {url}" in a
+    assert b.startswith("  [1]") and f"456  {url}" in b
+    assert main([*args, "--from-capture", "--index", "1"]) == 0
+    assert download_calls == [(url + "?second", "456", 20)]
 
 
 def test_download_list_capture_time_keeps_repeated_entries_in_index_order(
-    tmp_path, capsys, monkeypatch
+    tmp_path, capsys, download_calls
 ):
     older = write_capture_log(tmp_path)
     os.utime(older, (1, 1))  # The older file has the later name.
@@ -352,15 +393,8 @@ def test_download_list_capture_time_keeps_repeated_entries_in_index_order(
         f"  [2]      3.8 MiB  {prefix}  captured 2026-01-02 03:04:06 UTC",
     ]
 
-    selected = []
-
-    def download(url, dest, **kwargs):
-        selected.append(url)
-        return DownloadResult(dest, len(MP4_HEAD), 0, len(MP4_HEAD), MP4_HEAD, 0.1)
-
-    monkeypatch.setattr("wx_dlh.downloader.download", download)
     assert main([*args, "--from-capture", "--index", "2"]) == 0
-    assert selected == [a["url"] + "?second"]
+    assert download_calls == [(a["url"] + "?second", a["decode_key"], 4_000_000)]
 
 
 def test_download_list_keeps_indexes_for_unknown_capture_time(tmp_path, capsys):
@@ -391,9 +425,44 @@ def test_download_without_a_key_refuses_to_produce_an_unplayable_file(capsys):
     assert "--no-decrypt" in capsys.readouterr().err
 
 
-def test_download_says_where_it_looked_for_captures(tmp_path, capsys):
-    assert main(["download", "--from-capture", "--capture-dir", str(tmp_path / "none")]) == 1
-    assert "no captures-*.jsonl" in capsys.readouterr().err
+@pytest.mark.parametrize("option", ["--list", "--from-capture"])
+@pytest.mark.parametrize(
+    ("error", "reason"),
+    [(PermissionError, "permission denied"), (FileNotFoundError, "file disappeared")],
+)
+def test_cli_reports_unreadable_selected_capture_log(
+    tmp_path, capsys, monkeypatch, download_calls, option, error, reason
+):
+    older = write_capture_log(tmp_path)
+    newest = tmp_path / "captures-latest.jsonl"
+    newest.write_bytes(older.read_bytes())
+    os.utime(older, (1, 1))
+    os.utime(newest, (2, 2))
+    original_open = Path.open
+
+    def open_log(path, *args, **kwargs):
+        if path == newest:
+            raise error(reason)
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", open_log)
+    assert main(["download", option, "--capture-dir", str(tmp_path)]) == 1
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert "read" in output.err and str(newest) in output.err and reason in output.err
+    assert "Traceback" not in output.err and "--index" not in output.err
+    assert "no captures-*.jsonl" not in output.err
+    assert download_calls == []
+
+
+@pytest.mark.parametrize("directory", ["empty", "missing"])
+def test_download_says_where_it_looked_for_captures(tmp_path, capsys, download_calls, directory):
+    captures = tmp_path if directory == "empty" else tmp_path / "none"
+    assert main(["download", "--from-capture", "--capture-dir", str(captures)]) == 1
+    output = capsys.readouterr()
+    assert "no captures-*.jsonl" in output.err
+    assert output.out == ""
+    assert download_calls == []
 
 
 def test_download_rejects_an_index_the_log_does_not_have(tmp_path, capsys):
