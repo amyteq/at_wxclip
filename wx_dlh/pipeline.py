@@ -73,8 +73,9 @@ class CaptureRunner:
     def choose(self, event: Event) -> list[Media]:
         """Which of an event's media entries to fetch, ignoring ones already taken.
 
-        Deduplication is by the bare `url`: `url_token` is reissued for every capture of
-        the same clip, so the full download URL would look new each time round the feed.
+        Deduplication is by `Media.clip`: `url_token` is reissued for every capture of the
+        same clip, so the full download URL would look new each time round the feed, and
+        the page and the decrypt worker can name different hosts for it.
         """
         available = list(event.captures)
         if not available:
@@ -102,9 +103,9 @@ class CaptureRunner:
                 )
                 continue
             with self._lock:
-                if media.url in self._seen:
+                if media.clip in self._seen:
                     continue
-                self._seen.add(media.url)
+                self._seen.add(media.clip)
             chosen.append(media)
         return chosen
 

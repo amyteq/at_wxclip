@@ -232,9 +232,10 @@ def build_parser(defaults: Settings | None = None) -> argparse.ArgumentParser:
         "proxy",
         help="run the MITM proxy: inject the hook script, receive url + decode_key",
         description=(
-            "Runs an HTTP proxy that WeChat should point at. It injects web/inject.js into "
-            "the Channels H5 page, answers the script and capture requests itself, and logs "
-            "every flow it sees under the capture directory."
+            "Runs an HTTP proxy that WeChat should point at. It hooks the Channels H5 page "
+            "(web/inject.js) and WeChat's decrypt worker (web/worker-hook.js), answers the "
+            "script and capture requests itself, and logs every flow it sees under the "
+            "capture directory."
         ),
     )
     _add_proxy_options(proxy, defaults)

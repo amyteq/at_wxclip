@@ -98,6 +98,13 @@ def test_format_event_shows_the_key_and_flags_a_broken_one():
     assert "!!" in format_event(parse_event(json.dumps(broken)))
 
 
+def test_format_event_does_not_say_a_worker_is_missing_its_bridge():
+    probe = {"kind": "probe", "worker": True, "page_url": "worker:blob:"}
+    line = format_event(parse_event(json.dumps(probe)))
+    assert line == "[probe] decrypt worker page=worker:blob:"
+    assert "bridge=no" in format_event(parse_event('{"kind": "probe", "has_bridge": false}'))
+
+
 def test_capture_log_appends_one_json_object_per_line(tmp_path):
     log = CaptureLog(tmp_path / "captures")
     event = parse_event(json.dumps(CAPTURE_PAYLOAD))

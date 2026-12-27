@@ -2,7 +2,7 @@
 
 对应 issue [#11](https://github.com/amyteq/at_wxclip/issues/11)。
 
-`wx-dlh` 里会动字节的部分已经是跨平台的：`keystream`、`decrypt`、`downloader`、`pipeline`、`server`、`web/inject.js`，以及代理本身。**只有两件事不是**：
+`wx-dlh` 里会动字节的部分已经是跨平台的：`keystream`、`decrypt`、`downloader`、`pipeline`、`server`、`web/inject.js`、`web/worker-hook.js`，以及代理本身。**只有两件事不是**：
 
 | | 问题 | Linux 上的答案 |
 |---|---|---|
@@ -28,7 +28,30 @@ M0 在 Linux 上的教训：`update-ca-trust` 成功、`certutil` 成功、证�
 | 3 | **注入** | `captures/captures-*.jsonl` | 有 `kind` 为 `hook` 的事件，且它的 `payload.has_invoke` 是 `true`（= `WeixinJSBridge.invoke` 真的被包上了）。别拿 `probe` 判这一关，见纪律 4 |
 | 4 | **抓取** | 同上 | 有 `capture` 事件，带 `decode_key` |
 
-四关都过之后端到端收尾：
+### liteapp 客户端换一套判据
+
+有的客户端里视频号页面不是网页，而是微信自带的本地包（liteapp，macOS 微信 4.2.1 就是）。这时没有 HTML 经过代理，也没有 `WeixinJSBridge`，上表第 2、3 关的证据永远不会出现，**不能据此判失败**。
+
+**先认出是哪一种：** 打开视频号之后，`traffic-*.jsonl` 里没有 `channels.weixin.qq.com` 的 `text/html` 条目，却有 `res.wx.qq.com` 的 `…/decrypt-video-core/<版本号>/worker_release.js`，就是 liteapp。两样都有的按网页客户端判，用上表。
+
+代理会在这个解密脚本前面加上 `web/worker-hook.js`，四关改看它：
+
+| # | 关 | 怎么看 | 什么算过 |
+|---|---|--------|----------|
+| 1 | **路由** | `captures/traffic-*.jsonl` | 出现上面那条 `worker_release.js` |
+| 2 | **信任** | 同上 | 那条的 `status` 是 200、`injected` 是 `true`（= 拿到了明文并改写），且没有 `res.wx.qq.com` 的 `tls_failed_client` |
+| 3 | **注入** | `captures/captures-*.jsonl` | 有 `kind` 为 `probe` 的事件，`payload.worker` 是 `true`，`page_url` 是 `worker:blob:`（= 改写后的脚本真的跑了，也回传得回来）。纪律 4 说的是网页里的 `probe`，不管这一条 |
+| 4 | **抓取** | 同上 | 有 `api` 为 `decrypt-worker:CUT` 的 `capture` 事件，带链接和 `decode_key` |
+
+看这些记录时注意：
+
+- 微信会预加载，没点开的视频也会被抓到；记录里没有标题和作者，文件名是 `video-<摘要>.mp4`。要拿画面核对是哪一条，别默认第 0 条。
+- 每次打开视频号会起好几个 Worker，各发一条 `probe`，条数多不是问题。
+- 每条 `capture` 只有一个视频，所以 `wx-dlh capture --index` 大于 0 时抓不到它们；`wx-dlh download --from-capture --index` 数的是整份日志，不受影响。
+
+### 收尾
+
+两种客户端都一样，四关都过之后端到端收尾：
 
 ```bash
 wx-dlh download --from-capture --index 0     # 直连下载 + 解密
@@ -170,7 +193,8 @@ python -m wx_dlh proxy
 | 1 路由：webview | | |
 | 2 信任：主进程 | | |
 | 2 信任：webview | | |
-| 3 注入：`hook` 事件的 `has_invoke` | | |
+| 视频号页面：网页还是 liteapp | | |
+| 3 注入：`hook` 事件的 `has_invoke`，liteapp 看 `probe` 的 `worker` | | |
 | 4 `decode_key` 到手 | | |
 | 端到端可播放文件 | | |
 | webview 内核与版本 | | |

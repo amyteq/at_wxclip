@@ -4,10 +4,10 @@ Three things happen here, and the middle one is why a passive sniffer is not eno
 
 1. every flow is summarised into `captures/traffic-*.jsonl`, which is the actual output of
    the M0 spike - it answers "does the Linux client load the Channels H5 page at all";
-2. HTML from the Channels host gets `web/inject.js` appended, and any request under
-   `/__wx-dlh/` is answered by us instead of being forwarded - that is how the script gets
-   in and how it reports back;
-3. what it reports (`url`, `url_token`, `decode_key`, `file_size`) is logged verbatim.
+2. HTML from the Channels host gets `web/inject.js` appended, WeChat's decrypt worker gets
+   `web/worker-hook.js` in front, and any request under `/__wx-dlh/` is answered by us
+   instead of being forwarded - that is how the scripts get in and how they report back;
+3. what they report (`url`, `url_token`, `decode_key`, `file_size`) is logged verbatim.
 
 mitmproxy is imported lazily: it is a dependency, but a heavy one, and the addon only ever
 duck-types the flow objects it is handed - so `import wx_dlh.proxy`, every other subcommand
@@ -82,6 +82,7 @@ class WxDlhAddon:
         self,
         *,
         script: str,
+        worker_hook: str = "",
         page_hosts: Sequence[str] = inject.DEFAULT_PAGE_HOSTS,
         inject_any_html: bool = False,
         strip_csp: bool = True,
@@ -93,6 +94,7 @@ class WxDlhAddon:
         response_factory: Callable[..., Any] | None = None,
     ) -> None:
         self.script = script
+        self.worker_hook = worker_hook
         self.page_hosts = tuple(page_hosts)
         self.inject_any_html = inject_any_html
         self.strip_csp = strip_csp
@@ -121,6 +123,9 @@ class WxDlhAddon:
                 f"wx-dlh {__version__} proxy is intercepting {flow.request.pretty_host}\n",
                 {"content-type": "text/plain; charset=utf-8"},
             )
+        elif inject.is_decrypt_worker(flow.request.pretty_host, path):
+            for header in inject.CONDITIONAL_HEADERS:
+                flow.request.headers.pop(header, None)
 
     def response(self, flow: Any) -> None:
         if getattr(flow, "is_wx_dlh", False):
@@ -140,6 +145,8 @@ class WxDlhAddon:
             any_host=self.inject_any_html,
         ):
             injected = self._inject(flow)
+        elif flow.response.status_code == 200 and inject.is_decrypt_worker(host, flow.request.path):
+            injected = self._hook_worker(flow)
 
         self._log_flow(flow, injected=injected)
 
@@ -256,6 +263,24 @@ class WxDlhAddon:
         self.echo(f"-> injected hook script into {flow.request.pretty_host}{flow.request.path}")
         return True
 
+    def _hook_worker(self, flow: Any) -> bool:
+        try:
+            body = flow.response.content
+        except ValueError as exc:  # a content-encoding we cannot undo
+            self.echo(f"!! could not read the decrypt worker: {exc}")
+            return False
+        if body is None:  # streamed past us: over `stream_large_bodies`
+            self.echo("!! the decrypt worker is too large to rewrite; see --stream-large-bodies")
+            return False
+        # Bytes, not text: WeChat's own script has to come out exactly as it went in.
+        flow.response.content = self.worker_hook.encode("ascii") + body
+        for header in inject.VALIDATOR_HEADERS:
+            flow.response.headers.pop(header, None)
+        flow.response.headers["cache-control"] = "no-store"
+        self.stats.injected += 1
+        self.echo(f"-> hooked the decrypt worker {flow.request.pretty_host}{flow.request.path}")
+        return True
+
     def _save_page(self, flow: Any, html: str) -> None:
         """Keep the original page: whether the H5 page is the one the reference
         implementation expects is exactly what M0 has to answer."""
@@ -298,6 +323,7 @@ def build_addon(
 ) -> WxDlhAddon:
     return WxDlhAddon(
         script=inject.hook_script(version=__version__, include_snippet=include_snippet),
+        worker_hook=inject.worker_hook(version=__version__),
         page_hosts=page_hosts,
         inject_any_html=inject_any_html,
         on_event=on_event,

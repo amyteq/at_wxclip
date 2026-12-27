@@ -106,6 +106,27 @@ def test_the_same_clip_is_not_downloaded_twice_across_captures(tmp_path):
     assert len(recorder.calls) == 1
 
 
+def test_the_page_and_the_decrypt_worker_reporting_one_clip_download_it_once(tmp_path):
+    """Each names its own CDN host and token for the clip; path and query are the same."""
+    query = "/251/20302/stodownload?encfilekey=synthetic&hy=SH"
+
+    def event(api, host, token, query=query):
+        media = media_payload(0) | {"url": f"https://{host}{query}", "url_token": token}
+        return parse_event(json.dumps({"kind": "capture", "api": api, "media": [media]}))
+
+    recorder = Recorder()
+    runner = CaptureRunner(tmp_path, echo=lambda line: None, download=recorder, stop_after=0)
+    runner.on_event(event("finderH5ExtTransfer", "findera4.video.qq.com", "&token=page"))
+    runner.on_event(event("decrypt-worker:CUT", "finder.video.qq.com", "&token=worker&web=1"))
+    other = query.replace("synthetic", "another")
+    runner.on_event(event("decrypt-worker:CUT", "finder.video.qq.com", "&token=x", other))
+    runner.close()
+    assert [call["url"] for call in recorder.calls] == [
+        f"https://findera4.video.qq.com{query}&token=page",
+        f"https://finder.video.qq.com{other}&token=x",
+    ]
+
+
 def test_a_clip_over_max_size_is_skipped(tmp_path):
     """file_size ran to 585 MB in one capture; --max-size is what keeps that off a laptop."""
     _, recorder = run_once(tmp_path, capture_event(size=600_000_000), max_size=200_000_000)

@@ -6,6 +6,7 @@
 !LICENSE
 !wx_dlh/
 !web/inject.js
+!web/worker-hook.js
 !web/dashboard.html
 !web/dashboard.js
 !scripts/docker-entrypoint.sh

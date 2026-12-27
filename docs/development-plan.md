@@ -137,6 +137,7 @@ SDK 是第一选择，但它**装不进同一个 venv**：`anthropic>=1` 要 htt
 这几条是写代理时定的，和参考实现有意不同，理由记在这里免得以后当成 bug 改回去：
 
 - **注入脚本走页面同源**：`<script src="/__wx-dlh/inject.js">`，代理拦下 `/__wx-dlh/*` 自己回，不转发上游。参考实现从 `res.wx.qq.com` 取脚本、往哨兵域名 `aaaa.com` 回传，是为了绕页面 CSP；同源既满足 `script-src 'self'`，回传也不触发 CORS 预检。注入时同时删掉响应的 CSP 头作为双保险。
+- **没有 HTML 时改解密脚本**：有的客户端把视频号页面打包在微信里（macOS 微信 4.2.1，#46），上一条就没有落脚点。代理在 `res.wx.qq.com` 的 `decrypt-video-core/<版本号>/worker_release.js` 前面加一段钩子，原脚本一字不动；请求去掉条件缓存头、响应设 `no-store`，免得停掉代理后微信还在用改过的脚本。
 - **`decode_key` 用正则从响应原文里抠**：`/"decode_key"\s*:\s*("?)(\d{1,20})\1/`。只要经过 `JSON.parse`，裸数字形式的 key 就已经是 float 了（`13835058055282163712` → `13835058055282164000`），而且不报错。引号有没有一并记成 `decode_key_json_type`，正好是 M0 要回答的问题之一。`tools/check-inject.mjs` 专门守着这条。
 - **默认不 MITM `(long|short|minorshort|dns).(wechat.com|weixin.qq.com)`**：那是 mmtls，不是 TLS，让它原样穿过，别把登录搞坏（`--ignore-host` 可改）。本机客户端用的是 `*.wechat.com` 那半边 —— 第一轮只挡了 `*.weixin.qq.com`，结果 276 个 mmtls 请求被白拦，视频也没播出来。
 - **给 webview 加 Chromium switch 靠 LD_PRELOAD**：`scripts/appex-flags-preload.c` 钩 `execv`/`execve`/`execvp`/`posix_spawn`，只对程序名匹配 `WX_DLH_APPEX_TARGET`（默认 `WeChatAppEx`）的 exec 追加 `WX_DLH_APPEX_FLAGS` 里的参数，已在 argv 里的 switch 不重复追加（Chromium 会 re-exec 自己拉子进程）。.so 放在 `~/.var/app/<app-id>/.wx-dlh/` 并 `--persist=.wx-dlh`，沙箱里才看得见。

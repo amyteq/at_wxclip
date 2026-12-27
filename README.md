@@ -14,8 +14,10 @@
         ▼
 ② wx-dlh MITM 代理（必须安装并信任本地 CA，否则看不到 HTTPS 内容）
         ├── 改写 channels.weixin.qq.com 的 HTML 响应，在 </body> 前注入一个 <script>
-        └── 脚本走页面同源 /__wx-dlh/inject.js，由代理自己应答
-            （参考实现是顶替 res.wx.qq.com 上某个脚本的响应体）
+        ├── 脚本走页面同源 /__wx-dlh/inject.js，由代理自己应答
+        │   （参考实现是顶替 res.wx.qq.com 上某个脚本的响应体）
+        └── 视频号页面是微信自带的本地包时（macOS 微信 4.2.1）没有 HTML 可改，
+            改在它从 res.wx.qq.com 加载的解密脚本前面加钩子
         │
         ▼
 ③ 注入脚本 hook window.WeixinJSBridge.invoke，从 JSAPI 响应里取出每条
@@ -46,7 +48,7 @@
 ## 技术栈
 
 - **Python**：MITM 代理（注入 + 抓取 `decode_key`）、keystream、直连下载、XOR 解密、以及提供管理与下载面板的 web server。运行时**只有一个第三方依赖** `mitmproxy`（代理与 CA），其余都是标准库：下载走 `urllib`，面板走 `http.server`
-- **JavaScript**：注入到视频号页面里的 hook 脚本 `web/inject.js`
+- **JavaScript**：注入到视频号页面里的 hook 脚本 `web/inject.js`，和加在微信解密脚本前面的 `web/worker-hook.js`
 - **假设 WeChat 运行在同一台 Linux 机器上** —— 注意参考实现只支持 Win/Mac（代理设置走 Windows 注册表或 macOS `networksetup`，没有 Linux 分支），Linux 侧是自己打通的，见 `docs/project-background.md`
 
 只有**路由**（怎么让 WeChat 的流量到代理）和**信任**（怎么让它接受这张 CA）是平台相关的，其余部分换机器不用动。这两件事目前只在 Linux 上实测过；Windows / macOS 上 `wx-dlh` 会明说没验证过 —— 信任交给 `wx-dlh ca --install`（本机没装 wx-dlh 就用 `scripts/trust-ca.sh`，见下面那张表），路由还没有代码 —— 而不是照着 Linux 猜一遍（`wx_dlh/platforms.py`）。**在 WSL 里报的也是 Windows**：`sys.platform` 是 linux，但 WeChat 跑在宿主机上，要路由、要装证书的都是那台机器，所以平台边界和信任库取的是同一个答案（和 `wx-dlh ca` 装进宿主证书库一致），`wx-dlh proxy` / `capture` 在 WSL 里一样会提示没验证过。要去那两个平台上打通的人，清单在 `docs/cross-platform-verification.md`，跟踪在 issue #11。
