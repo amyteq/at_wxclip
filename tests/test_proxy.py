@@ -14,6 +14,7 @@ import pytest
 from wx_dlh import inject
 from wx_dlh.capture import CaptureLog
 from wx_dlh.config import Settings
+from wx_dlh.pipeline import media_from_log
 from wx_dlh.proxy import (
     DEFAULT_IGNORE_HOSTS,
     DEFAULT_STREAM_LARGE_BODIES,
@@ -109,6 +110,67 @@ def test_takes_a_capture_and_logs_it(addon):
     assert addon.stats.captures == 1
     record = json.loads(addon.capture_log.path.read_text(encoding="utf-8").splitlines()[0])
     assert record["media"][0]["decode_key"] == "13835058055282163712"
+
+
+def worker_skip_flow(**fields):
+    body = {"kind": "worker_skip", "reason": "invalid_seed", "count": 2, **fields}
+    return FakeFlow(
+        host="res.wx.qq.com",
+        path=inject.CAPTURE_PATH,
+        method="POST",
+        body=json.dumps(body).encode(),
+        headers={"user-agent": "private-client"},
+    )
+
+
+def test_worker_skip_is_one_event_without_live_or_logged_media(addon):
+    lines, events = [], []
+    addon.echo = lines.append
+    addon.on_event = events.append
+    flow = worker_skip_flow()
+    addon.request(flow)
+    addon.response(flow)
+    assert flow.response.status_code == 204
+    assert addon.stats.events == 1
+    assert addon.stats.captures == 0
+    assert lines == ["[worker_skip] reason=invalid_seed count=2"]
+    (event,) = events
+    assert event.captures == ()
+    assert event.received_at
+    record = json.loads(addon.capture_log.path.read_text(encoding="utf-8"))
+    assert record == {
+        "received_at": event.received_at,
+        "kind": "worker_skip",
+        "payload": {"reason": "invalid_seed", "count": 2},
+    }
+    assert media_from_log([record], only_valid=False) == []
+    assert not addon.traffic_log.path.exists()
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"reason": "private-message"},
+        {"count": 0},
+        {"count": True},
+        {"count": "2"},
+        {"media": json.loads(CAPTURE_BODY)["media"]},
+    ],
+)
+def test_bad_worker_skip_is_never_logged_or_echoed(addon, fields):
+    lines, events = [], []
+    addon.echo = lines.append
+    addon.on_event = events.append
+    flow = worker_skip_flow(**fields)
+    addon.request(flow)
+    addon.response(flow)
+    assert flow.response.status_code == 400
+    assert flow.response.content == "invalid worker_skip payload\n"
+    assert lines == ["!! bad capture payload from res.wx.qq.com: invalid worker_skip payload"]
+    assert addon.stats.events == addon.stats.captures == 0
+    assert events == []
+    assert not addon.capture_log.path.exists()
+    assert not addon.traffic_log.path.exists()
 
 
 def test_a_capture_preflight_is_answered_without_parsing(addon):
