@@ -137,6 +137,7 @@ SDK 是第一选择，但它**装不进同一个 venv**：`anthropic>=1` 要 htt
 这几条是写代理时定的，和参考实现有意不同，理由记在这里免得以后当成 bug 改回去：
 
 - **注入脚本走页面同源**：`<script src="/__wx-dlh/inject.js">`，代理拦下 `/__wx-dlh/*` 自己回，不转发上游。参考实现从 `res.wx.qq.com` 取脚本、往哨兵域名 `aaaa.com` 回传，是为了绕页面 CSP；同源既满足 `script-src 'self'`，回传也不触发 CORS 预检。注入时同时删掉响应的 CSP 头作为双保险。
+- **没有 HTML 时改解密脚本**：有的客户端把视频号页面打包在微信里（macOS 微信 4.2.1，#46），上一条就没有落脚点。代理在 `res.wx.qq.com` 的 `decrypt-video-core/<版本号>/worker_release.js` 前面加一段钩子，原脚本一字不动；请求去掉条件缓存头、响应设 `no-store`，免得停掉代理后微信还在用改过的脚本。
 - **`decode_key` 用正则从响应原文里抠**：`/"decode_key"\s*:\s*("?)(\d{1,20})\1/`。只要经过 `JSON.parse`，裸数字形式的 key 就已经是 float 了（`13835058055282163712` → `13835058055282164000`），而且不报错。引号有没有一并记成 `decode_key_json_type`，正好是 M0 要回答的问题之一。`tools/check-inject.mjs` 专门守着这条。
 - **默认不 MITM `(long|short|minorshort|dns).(wechat.com|weixin.qq.com)`**：那是 mmtls，不是 TLS，让它原样穿过，别把登录搞坏（`--ignore-host` 可改）。本机客户端用的是 `*.wechat.com` 那半边 —— 第一轮只挡了 `*.weixin.qq.com`，结果 276 个 mmtls 请求被白拦，视频也没播出来。
 - **给 webview 加 Chromium switch 靠 LD_PRELOAD**：`scripts/appex-flags-preload.c` 钩 `execv`/`execve`/`execvp`/`posix_spawn`，只对程序名匹配 `WX_DLH_APPEX_TARGET`（默认 `WeChatAppEx`）的 exec 追加 `WX_DLH_APPEX_FLAGS` 里的参数，已在 argv 里的 switch 不重复追加（Chromium 会 re-exec 自己拉子进程）。.so 放在 `~/.var/app/<app-id>/.wx-dlh/` 并 `--persist=.wx-dlh`，沙箱里才看得见。
@@ -145,8 +146,8 @@ SDK 是第一选择，但它**装不进同一个 venv**：`anthropic>=1` 要 htt
 这几条是 M1 写下载与 capture 时定的：
 
 - **`.part` 里存的是已解密的字节**，不是密文。所以续传时 `HeadDecryptor` 要用文件里已有的长度作为 keystream 偏移；写成从 0 开始会得到一个大小正确、播起来是雪花的文件，而且不报错。
-- **`media[]` 的选择权交给操作者**：一次 capture 带整屏 feed（实测 8 条），只有人知道刚才播的是哪一个。默认跟参考实现一样取 `media[0]`，`--index` / `--all` 覆盖其余情况。
-- **去重按裸 `url`，不按 `download_url`**：`url_token` 每次 capture 都换一份，拿全地址去重等于不去重，同一个视频会随着滚动被反复下载。文件名里的摘要同理，用裸 `url` 算。
+- **`media[]` 的选择权交给操作者**：网页一次 capture 带整屏 feed（实测 8 条），只有人知道刚才播的是哪一个。默认跟参考实现一样取 `media[0]`，`--index` / `--all` 覆盖其余情况。
+- `wx-dlh capture` 按 `url` 的路径和查询串去重。同一个视频，网页和解密 Worker 报的主机名可能不同，`url_token` 也会变。文件名里的摘要仍用含主机名的裸 `url` 算。
 - **下载默认直连 CDN**。抓取代理负责获取 URL 和 `decode_key`。只有在进程环境里把 `WX_DLH_OUTBOUND_PROXY` 设为非空的 HTTP 代理地址，下载器才会使用出站代理。UA 用桌面版 Chrome 那串，和参考实现一致。
 - **`wx-dlh capture` 抓够就自己停**：`proxy.run()` 多了一个 `on_ready`，把一个线程安全的 stop 交给调用方；下载在单独的工作线程上跑，抓够 `--count` 个就从那里把代理关掉。
 

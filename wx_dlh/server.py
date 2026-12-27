@@ -34,7 +34,7 @@ import socket
 import threading
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -187,27 +187,29 @@ class Dashboard:
     # -- what was captured ---------------------------------------------------------------
 
     def media(self) -> list[Media]:
-        """Every captured clip, newest capture first, one entry per clip.
+        """Captured media, newest capture first, one entry per bare `url` including the host.
 
-        Identity is the bare `url`, as in `pipeline`: `url_token` is reissued on every
-        capture of the same clip, so the copy worth keeping is the freshest one - an older
-        entry's token may well have expired. Hence newest log first and newest capture
-        event first within a log.
+        Each capture gets a fresh `url_token` and older tokens can expire, so we read
+        the newest log first and the newest capture first within each log.
 
         Inside one event the order is left alone, because that is the feed order the
         operator saw in WeChat and the numbering `wx-dlh download --index` uses. Reversing
         there would leave row 0 of the panel meaning `--index 7` on the command line.
+
+        The decrypt worker knows no titles, so its entry takes them from the page's one.
         """
-        out: list[Media] = []
-        seen: set[str] = set()
+        out: dict[str, Media] = {}
         for log in pipeline.capture_logs(self.settings.capture_dir):
             for record in reversed(pipeline.read_capture_log(log)):
                 for media in pipeline.media_from_log([record], only_valid=False):
-                    if not media.url or media.url in seen:
+                    if not media.url:
                         continue
-                    seen.add(media.url)
-                    out.append(media)
-        return out
+                    newest = out.setdefault(media.url, media)
+                    if not (newest.description or newest.nickname):
+                        out[media.url] = replace(
+                            newest, description=media.description, nickname=media.nickname
+                        )
+        return list(out.values())
 
     def find(self, url: str) -> Media | None:
         """The captured entry for a bare `url`, which is all the panel is allowed to ask

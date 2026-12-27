@@ -42,7 +42,7 @@ owner 在 [#24 的 review](https://github.com/amyteq/at_wxclip/pull/24#discussio
 |---|---|
 | `name = "wx-dlh"`，`[project.scripts] wx-dlh = …` | 装完就有 `wx-dlh` 命令；import 名是 `wx_dlh`（连字符不能出现在 Python 标识符里，同 `yt-dlp` / `yt_dlp`） |
 | `dynamic = ["version"]` + `[tool.hatch.version]` | 版本号只有一处：`wx_dlh/__init__.py` 的 `__version__`，`wx-dlh --version`、面板、包元数据都读它 |
-| `[tool.hatch.build.targets.wheel.force-include]` | 把 `web/inject.js` 和 `dashboard.*` 复制进 `wx_dlh/_web/`，装好的包不依赖仓库目录 |
+| `[tool.hatch.build.targets.wheel.force-include]` | 把 `web/inject.js`、`web/worker-hook.js` 和 `dashboard.*` 复制进 `wx_dlh/_web/`，装好的包不依赖仓库目录 |
 | `[tool.hatch.build.targets.sdist] include = […]` | sdist 只装白名单里的文件。**不要删**：hatch 默认把 git 没忽略的文件全打进去，而这个工作目录里有过一个未跟踪的 `~/.claude-*` 目录（Claude Code 的本机配置），默认构建会把它一起打包、一起上传 |
 | `dependencies = ["mitmproxy>=11,<13"]` | 唯一的运行时依赖，装 wx-dlh 就带上它 |
 | `license`、`license-files`、`authors` | MIT 许可证（`LICENSE` 进 wheel 和 sdist）和作者，见上面第 2、3 条 |
@@ -122,7 +122,7 @@ make lint test
 python -m wx_dlh --version                      # 首次发布应输出 wx-dlh 1.0.0
 rm -rf dist && uv build                         # dist/wx_dlh-<版本>.tar.gz 和 dist/wx_dlh-<版本>-py3-none-any.whl
 tar tzf dist/*.tar.gz                           # 只该有 wx_dlh/ web/ tests/ scripts/ tools/check-inject.mjs README.md LICENSE pyproject.toml PKG-INFO .gitignore
-unzip -l dist/*.whl                             # 必须有 wx_dlh/_web/inject.js、dashboard.* 和 licenses/LICENSE
+unzip -l dist/*.whl                             # 必须有 wx_dlh/_web/ 下的 inject.js、worker-hook.js、dashboard.* 和 licenses/LICENSE
 uvx twine check dist/*
 ```
 

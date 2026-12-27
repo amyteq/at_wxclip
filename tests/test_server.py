@@ -225,6 +225,23 @@ def test_the_newest_capture_of_a_clip_is_the_one_offered(panel, captures):
     assert live.recorder.calls[0]["url"] == shared + "?token=new"
 
 
+def test_a_worker_capture_keeps_the_title_the_page_reported(panel, captures):
+    """The decrypt worker reports a clip after the page did, with a fresh token and no
+    title; the title is also what the file is named after."""
+    page = media_payload(0, token="&token=old") | {"description": "a clip", "nickname": "someone"}
+    worker = media_payload(0, token="&token=new") | {"description": "", "nickname": ""}
+    write_log(captures, "captures-20260911-100000.jsonl", [page], mtime=1_000_000)
+    write_log(captures, "captures-20260911-120000.jsonl", [worker], mtime=2_000_000)
+
+    live = panel()
+    [entry] = live.state()["media"]
+    assert (entry["description"], entry["nickname"]) == ("a clip", "someone")
+    assert entry["name"].startswith("a-clip-")
+    live.post("/api/download", {"url": entry["url"]})
+    live.wait_for("done")
+    assert live.recorder.calls[0]["url"].endswith("&token=new")
+
+
 def test_the_page_and_its_script_are_served_with_a_charset(panel):
     live = panel()
     status, headers, body = live.get("/")

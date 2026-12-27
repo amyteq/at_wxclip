@@ -14,13 +14,16 @@
         ▼
 ② wx-dlh MITM 代理（必须安装并信任本地 CA，否则看不到 HTTPS 内容）
         ├── 改写 channels.weixin.qq.com 的 HTML 响应，在 </body> 前注入一个 <script>
-        └── 脚本走页面同源 /__wx-dlh/inject.js，由代理自己应答
-            （参考实现是顶替 res.wx.qq.com 上某个脚本的响应体）
+        ├── 脚本走页面同源 /__wx-dlh/inject.js，由代理自己应答
+        │   （参考实现是顶替 res.wx.qq.com 上某个脚本的响应体）
+        └── 视频号页面是微信自带的本地包时（macOS 微信 4.2.1）没有 HTML 可改，
+            改在它从 res.wx.qq.com 加载的解密脚本前面加钩子
         │
         ▼
-③ 注入脚本 hook window.WeixinJSBridge.invoke，从 JSAPI 响应里取出每条
+③ 网页脚本 hook window.WeixinJSBridge.invoke，从 JSAPI 响应里取出每条
    media[] 的 url + url_token、decode_key、file_size、描述、作者
    （实测一次 capture 带 8 条，不是一条；参考实现只取 media[0]）
+   解密 Worker 的钩子从 CUT 消息里取单个视频的链接、decode_key 和文件大小
         │
         ▼
 ④ 回传给 wx-dlh：POST 同源的 /__wx-dlh/capture，代理拦下，不转发上游
@@ -40,13 +43,13 @@
 ### 三个容易搞错的地方
 
 1. **decoder 不是「解析真实下载地址」，而是解密已下载文件的头部。** 下载地址本身不需要解析，它就是 JSAPI 响应里的 `url + url_token`；`decrypt.js` 只负责用 `decode_key` 生成 keystream。项目介绍讨论里「再经过 decoder 来解析出真实的下载地址」这句话与参考实现的代码不一致，以代码为准。
-2. **只被动抓 URL 是不够的。** `decode_key` 不出现在任何网络请求里，只出现在 `WeixinJSBridge` 的 JSAPI 响应中，所以参考实现要注入脚本去 hook 它。拿到 URL 却没有 `decode_key`，下载到的文件前 128 KiB 是密文，播不了。
+2. **只被动抓 URL 是不够的。** 网页脚本从 `WeixinJSBridge` 的 JSAPI 响应里读 `decode_key`，解密 Worker 的钩子从 `CUT` 消息里读它。拿到 URL 却没有 `decode_key`，下载到的文件前 128 KiB 是密文，播不了。
 3. **`decode_key` 全程当字符串传。** 它是 64 位整数，wasm 侧签名是 `std::string`；一旦被当成 JS number 解析就会丢精度，keystream 完全不同而且不会报错。实测 `13835058055282163712` 与其 number 化后的 `13835058055282164000` 生成的 keystream 毫无关系。
 
 ## 技术栈
 
 - **Python**：MITM 代理（注入 + 抓取 `decode_key`）、keystream、直连下载、XOR 解密、以及提供管理与下载面板的 web server。运行时**只有一个第三方依赖** `mitmproxy`（代理与 CA），其余都是标准库：下载走 `urllib`，面板走 `http.server`
-- **JavaScript**：注入到视频号页面里的 hook 脚本 `web/inject.js`
+- **JavaScript**：注入到视频号页面里的 hook 脚本 `web/inject.js`，和加在微信解密脚本前面的 `web/worker-hook.js`
 - **假设 WeChat 运行在同一台 Linux 机器上** —— 注意参考实现只支持 Win/Mac（代理设置走 Windows 注册表或 macOS `networksetup`，没有 Linux 分支），Linux 侧是自己打通的，见 `docs/project-background.md`
 
 只有**路由**（怎么让 WeChat 的流量到代理）和**信任**（怎么让它接受这张 CA）是平台相关的，其余部分换机器不用动。这两件事目前只在 Linux 上实测过；Windows / macOS 上 `wx-dlh` 会明说没验证过 —— 信任交给 `wx-dlh ca --install`（本机没装 wx-dlh 就用 `scripts/trust-ca.sh`，见下面那张表），路由还没有代码 —— 而不是照着 Linux 猜一遍（`wx_dlh/platforms.py`）。**在 WSL 里报的也是 Windows**：`sys.platform` 是 linux，但 WeChat 跑在宿主机上，要路由、要装证书的都是那台机器，所以平台边界和信任库取的是同一个答案（和 `wx-dlh ca` 装进宿主证书库一致），`wx-dlh proxy` / `capture` 在 WSL 里一样会提示没验证过。要去那两个平台上打通的人，清单在 `docs/cross-platform-verification.md`，跟踪在 issue #11。
@@ -131,7 +134,7 @@ wx-dlh decrypt <file> --key <decode_key>     # 只对已下载的密文重跑解
 
 ### 面板（浏览器里挑）
 
-一次 capture 会带回整屏 feed（实测 8 条），命令行里只能靠 `--index` 猜编号；面板就是为这件事来的 —— 一眼看完再点哪条：
+网页一次 capture 会带回整屏 feed（实测 8 条），用命令行得靠 `--index` 猜编号。面板上可以看完再点要下载的那条。
 
 ```bash
 .venv/bin/python -m wx_dlh serve            # 默认 http://127.0.0.1:8080

@@ -1,6 +1,7 @@
 """Choosing what to download out of a capture, and doing it off the proxy's event loop."""
 
 import json
+import threading
 from pathlib import Path
 
 import pytest
@@ -95,6 +96,36 @@ def test_all_takes_every_entry(tmp_path):
     assert len(recorder.calls) == 8
 
 
+def test_all_takes_every_entry_even_with_the_default_count(tmp_path):
+    _, recorder = run_once(tmp_path, capture_event(count=3), all_media=True)
+    assert len(recorder.calls) == 3
+
+
+@pytest.mark.parametrize(
+    ("stop_after", "fail_first", "expected_files"),
+    [(1, False, 1), (1, True, 1), (2, False, 2), (0, False, 3)],
+)
+def test_count_limits_queued_worker_downloads(tmp_path, stop_after, fail_first, expected_files):
+    queued = threading.Event()
+    recorder = Recorder()
+
+    def download(url, dest, **kw):
+        assert queued.wait(timeout=5)
+        recorder.fail = fail_first and not recorder.calls
+        return recorder(url, dest, **kw)
+
+    runner = CaptureRunner(tmp_path, download=download, stop_after=stop_after)
+    for n in range(3):
+        event = {"kind": "capture", "api": "decrypt-worker:CUT", "media": [media_payload(n)]}
+        runner.on_event(parse_event(json.dumps(event)))
+    queued.set()
+    runner.close()
+
+    assert len(recorder.calls) == expected_files + int(fail_first)
+    assert len(runner.failures) == int(fail_first)
+    assert len(runner.results) == expected_files
+
+
 def test_the_same_clip_is_not_downloaded_twice_across_captures(tmp_path):
     """The feed re-reports the same media as the operator scrolls, with a fresh
     `url_token` each time; deduplication has to be on the bare url."""
@@ -104,6 +135,27 @@ def test_the_same_clip_is_not_downloaded_twice_across_captures(tmp_path):
     runner.on_event(capture_event())
     runner.close()
     assert len(recorder.calls) == 1
+
+
+def test_the_page_and_the_decrypt_worker_reporting_one_clip_download_it_once(tmp_path):
+    """Each names its own CDN host and token for the clip; path and query are the same."""
+    query = "/251/20302/stodownload?encfilekey=synthetic&hy=SH"
+
+    def event(api, host, token, query=query):
+        media = media_payload(0) | {"url": f"https://{host}{query}", "url_token": token}
+        return parse_event(json.dumps({"kind": "capture", "api": api, "media": [media]}))
+
+    recorder = Recorder()
+    runner = CaptureRunner(tmp_path, echo=lambda line: None, download=recorder, stop_after=0)
+    runner.on_event(event("finderH5ExtTransfer", "findera4.video.qq.com", "&token=page"))
+    runner.on_event(event("decrypt-worker:CUT", "finder.video.qq.com", "&token=worker&web=1"))
+    other = query.replace("synthetic", "another")
+    runner.on_event(event("decrypt-worker:CUT", "finder.video.qq.com", "&token=x", other))
+    runner.close()
+    assert [call["url"] for call in recorder.calls] == [
+        f"https://findera4.video.qq.com{query}&token=page",
+        f"https://finder.video.qq.com{other}&token=x",
+    ]
 
 
 def test_a_clip_over_max_size_is_skipped(tmp_path):

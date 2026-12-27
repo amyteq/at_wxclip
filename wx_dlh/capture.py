@@ -15,6 +15,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 #: One to twenty decimal digits - `18446744073709551615` is the uint64 ceiling.
 DECODE_KEY_RE = re.compile(r"\A[0-9]{1,20}\Z")
@@ -53,6 +54,13 @@ class Media:
     def download_url(self) -> str:
         """What the reference implementation downloads: `url` with `url_token` appended."""
         return self.url + self.url_token
+
+    @property
+    def clip(self) -> str:
+        """The same for every capture of one clip: `url` without the host, which the client
+        swaps between CDN names, and without the token, which is reissued each time."""
+        parts = urlsplit(self.url)
+        return f"{parts.path}?{parts.query}"
 
     @property
     def decode_key_ok(self) -> bool:
@@ -129,7 +137,9 @@ def format_event(event: Event) -> str:
     head = f"[{event.kind}]"
     if event.api or event.err_msg:
         head += f" {event.api or '?'} err_msg={event.err_msg or '-'}"
-    if event.kind == KIND_PROBE:
+    if event.kind == KIND_PROBE and event.payload.get("worker"):
+        head += f" decrypt worker page={event.page_url or '-'}"
+    elif event.kind == KIND_PROBE:
         bridge = event.payload.get("has_bridge")
         head += f" bridge={'yes' if bridge else 'no'} page={event.page_url or '-'}"
     for media in event.media:

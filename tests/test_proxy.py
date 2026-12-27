@@ -4,6 +4,7 @@ Only the mitmproxy `Response.make` factory is faked; the handlers see the same a
 names mitmproxy hands them.
 """
 
+import gzip
 import json
 import re
 from types import SimpleNamespace
@@ -17,6 +18,7 @@ from wx_dlh.proxy import (
     DEFAULT_IGNORE_HOSTS,
     DEFAULT_STREAM_LARGE_BODIES,
     WxDlhAddon,
+    build_addon,
     proxy_options,
 )
 
@@ -45,11 +47,12 @@ def make_response(status_code=200, content=b"", headers=None):
 class FakeFlow:
     """Enough of a mitmproxy flow for the handlers under test."""
 
-    def __init__(self, *, host, path="/", method="GET", body=b"", response=None):
+    def __init__(self, *, host, path="/", method="GET", body=b"", response=None, headers=None):
         self.request = SimpleNamespace(
             method=method,
             path=path,
             pretty_host=host,
+            headers=dict(headers or {}),
             get_content=lambda: body,
         )
         self.response = response
@@ -68,6 +71,7 @@ def html_flow(
 def addon(tmp_path):
     return WxDlhAddon(
         script="/* hook */",
+        worker_hook="/* worker hook */;",
         capture_log=CaptureLog(tmp_path, "captures"),
         traffic_log=CaptureLog(tmp_path, "traffic"),
         page_dir=tmp_path / "pages",
@@ -310,3 +314,93 @@ def test_a_broken_event_hook_does_not_break_the_capture_channel(tmp_path):
     addon.request(flow)
     assert flow.response.status_code == 204
     assert any("downloader fell over" in line for line in said)
+
+
+WORKER_PATH = "/t/wx_fed/cdn_libs/res/decrypt-video-core/1.3.2/worker_release.js"
+WORKER_BODY = b"self.onmessage=function(){};\xff"  # not valid UTF-8: has to survive as bytes
+WORKER_HEADERS = {
+    "content-type": "application/javascript",
+    "etag": '"synthetic"',
+    "last-modified": "Thu, 01 Jan 2026 00:00:00 GMT",
+    "expires": "Fri, 01 Jan 2027 00:00:00 GMT",
+    "cache-control": "max-age=31536000",
+}
+
+
+def worker_flow(host="res.wx.qq.com", path=WORKER_PATH, status_code=200, content=WORKER_BODY):
+    return FakeFlow(
+        host=host,
+        path=path,
+        headers={"if-none-match": '"synthetic"', "if-modified-since": "x", "accept": "*/*"},
+        response=make_response(status_code, content, WORKER_HEADERS),
+    )
+
+
+@pytest.mark.parametrize("path", [WORKER_PATH, WORKER_PATH.replace("1.3.2", "2.0.0-rc1") + "?v=1"])
+def test_the_decrypt_worker_is_hooked_and_never_cached(addon, path):
+    flow = worker_flow(path=path)
+    addon.request(flow)
+    assert flow.request.headers == {"accept": "*/*"}
+    addon.response(flow)
+    assert flow.response.content == b"/* worker hook */;" + WORKER_BODY
+    assert flow.response.headers == {
+        "content-type": "application/javascript",
+        "cache-control": "no-store",
+    }
+    assert addon.stats.injected == 1
+    assert json.loads(addon.traffic_log.path.read_text(encoding="utf-8"))["injected"] is True
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        {"host": "example.res.wx.qq.com"},
+        {"host": "channels.weixin.qq.com"},
+        {"path": WORKER_PATH.replace("worker_release", "worker_debug")},
+        {"path": WORKER_PATH.replace("/1.3.2", "")},
+        {"path": WORKER_PATH + ".map"},
+        {"path": "/other.js?from=" + WORKER_PATH},
+    ],
+    ids=["subdomain", "other-host", "other-script", "no-version", "suffix", "query"],
+)
+def test_other_scripts_pass_through_untouched(addon, case):
+    flow = worker_flow(**case)
+    addon.request(flow)
+    addon.response(flow)
+    assert flow.request.headers["if-none-match"] == '"synthetic"'
+    assert flow.response.content == WORKER_BODY
+    assert flow.response.headers == WORKER_HEADERS
+    assert addon.stats.injected == 0
+
+
+@pytest.mark.parametrize(("status_code", "content"), [(304, b""), (404, b"gone"), (200, None)])
+def test_a_worker_response_with_nothing_to_hook_is_left_alone(addon, status_code, content):
+    flow = worker_flow(status_code=status_code, content=content)
+    addon.response(flow)
+    assert flow.response.content == content
+    assert flow.response.headers == WORKER_HEADERS
+    assert addon.stats.injected == 0
+
+
+def test_a_compressed_worker_is_hooked_through_real_mitmproxy_messages(tmp_path):
+    """The fakes above have no content-encoding and case-sensitive headers; WeChat's CDN
+    compresses, and mitmproxy has to undo and redo that around the rewrite."""
+    http = pytest.importorskip("mitmproxy.http")
+    flow = worker_flow()
+    flow.request = http.Request.make(
+        "GET", f"https://res.wx.qq.com{WORKER_PATH}", headers={"If-None-Match": '"synthetic"'}
+    )
+    flow.response = http.Response.make(
+        200, WORKER_BODY, {"Content-Encoding": "gzip", "ETag": '"synthetic"'}
+    )
+    assert gzip.decompress(flow.response.raw_content) == WORKER_BODY
+    built = build_addon(Settings(capture_dir=tmp_path), echo=lambda line: None)
+    built.request(flow)
+    built.response(flow)
+    assert "if-none-match" not in flow.request.headers
+    assert "etag" not in flow.response.headers
+    assert flow.response.headers["cache-control"] == "no-store"
+    assert flow.response.headers["content-length"] == str(len(flow.response.raw_content))
+    hook = built.worker_hook.encode()
+    assert b"__WX_DLH_" not in hook and b"decrypt-worker:CUT" in hook
+    assert gzip.decompress(flow.response.raw_content) == hook + WORKER_BODY

@@ -52,11 +52,12 @@ path = "wx_dlh/__init__.py"
 [tool.hatch.build.targets.wheel]
 packages = ["wx_dlh"]
 
-# The hook script and the dashboard live in web/ for people to read; a wheel carries a
+# The hook scripts and the dashboard live in web/ for people to read; a wheel carries a
 # copy of each so the proxy and the server can serve them when wx-dlh is installed
 # rather than run from a checkout (see wx_dlh.inject.asset_source).
 [tool.hatch.build.targets.wheel.force-include]
 "web/inject.js" = "wx_dlh/_web/inject.js"
+"web/worker-hook.js" = "wx_dlh/_web/worker-hook.js"
 "web/dashboard.html" = "wx_dlh/_web/dashboard.html"
 "web/dashboard.js" = "wx_dlh/_web/dashboard.js"
 
@@ -68,6 +69,7 @@ packages = ["wx_dlh"]
 include = [
     "/wx_dlh",
     "/web/inject.js",
+    "/web/worker-hook.js",
     "/web/dashboard.html",
     "/web/dashboard.js",
     "/tests",

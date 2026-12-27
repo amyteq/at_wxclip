@@ -1,7 +1,8 @@
-/* Drive web/inject.js under Node with stubbed browser globals.
+/* Drive web/inject.js and web/worker-hook.js under Node with stubbed browser globals.
  *
- * The point of this check is the precision guard: a JSAPI response carries decode_key as
- * a bare 64-bit number, and anything that reaches it through JSON.parse gets a float.
+ * The point of the page check is the precision guard: a JSAPI response carries decode_key
+ * as a bare 64-bit number, and anything that reaches it through JSON.parse gets a float.
+ * The worker check runs the hook in front of a stand-in for WeChat's decrypt worker.
  * Run it with `node tools/check-inject.mjs`; tests/test_inject_js.py does the same when
  * node is on PATH.
  */
@@ -126,5 +127,98 @@ const before = posts.length;
 window.WeixinJSBridge = window.WeixinJSBridge;
 assert.equal(posts.length, before, "re-hooked an already hooked bridge");
 console.log("ok  hooking is idempotent");
+
+// 6. the worker hook reads CUT messages and leaves the worker it fronts alone
+const workerHook = readFileSync(join(root, "web", "worker-hook.js"), "utf8")
+  .replaceAll("__WX_DLH_CAPTURE_PATH__", CAPTURE_PATH)
+  .replaceAll("__WX_DLH_VERSION__", "test");
+assert.ok(!workerHook.includes("__WX_DLH_"), "template placeholders left in the worker hook");
+assert.match(workerHook, /^[\x00-\x7f]*$/, "the worker hook has to stay ASCII");
+// like the real one: assigns onmessage itself, and starts with no newline or semicolon
+const standIn = "(function(){self.onmessage=function(e){received.push(e.data)}})()";
+
+function startWorker(overrides = {}) {
+  const listeners = [];
+  const sent = [];
+  const scope = {
+    received: [],
+    location: { protocol: "blob:" },
+    navigator: { userAgent: "worker UA" },
+    addEventListener: (type, listener) => type === "message" && listeners.push(listener),
+    fetch: (url, init) => {
+      sent.push({ url, init, body: JSON.parse(init.body) });
+      return Promise.reject(new Error("offline"));
+    },
+    ...overrides,
+  };
+  scope.self = scope;
+  vm.runInNewContext(workerHook + standIn, scope, { filename: "web/worker-hook.js" });
+  const post = (data) => {
+    for (const listener of [...listeners, scope.onmessage]) listener({ data });
+  };
+  return { scope, sent, post, captures: () => sent.filter((p) => p.body.kind === "capture") };
+}
+
+const CLIP = "https://finder.video.qq.com/251/20302/stodownload?encfilekey=synthetic&hy=SH";
+const cut = {
+  cmd: "CUT",
+  url: `${CLIP}&token=one&web=1&taskid=pc-1`,
+  seed: KEY,
+  contentLen: 4194304,
+};
+const worker = startWorker();
+assert.equal(worker.sent.length, 1);
+assert.equal(worker.sent[0].body.kind, "probe");
+assert.equal(worker.sent[0].body.worker, true);
+assert.equal(worker.sent[0].body.page_url, "worker:blob:");
+
+worker.post(cut);
+const [cutPost] = worker.captures();
+assert.equal(cutPost.url, `https://res.wx.qq.com${CAPTURE_PATH}`);
+assert.equal(cutPost.init.headers["Content-Type"], "text/plain;charset=UTF-8");
+assert.equal(cutPost.init.credentials, "omit");
+assert.equal(cutPost.body.api, "decrypt-worker:CUT");
+assert.deepEqual(cutPost.body.media, [
+  {
+    url: CLIP,
+    url_token: "&token=one&web=1&taskid=pc-1",
+    decode_key: KEY,
+    decode_key_json_type: "string",
+    file_size: 4194304,
+    description: "",
+    nickname: "",
+  },
+]);
+
+worker.post({ ...cut, url: `${CLIP}&token=two&taskid=pc-2` });
+assert.equal(worker.captures().length, 1, "a seek reported the same clip again");
+
+const ignored = [
+  new ArrayBuffer(8),
+  null,
+  { cmd: "PAUSE" },
+  { cmd: "DECRYPT_BUFFER", buf: new ArrayBuffer(8), seed: KEY, start: 0 },
+  { ...cut, url: "https://finder.video.qq.com/a", seed: "undefined" },
+  { ...cut, url: "https://finder.video.qq.com/b", seed: Number(KEY) },
+  { ...cut, url: "https://finder.video.qq.com/c", disableDecrypt: true },
+  { ...cut, url: undefined },
+];
+ignored.forEach(worker.post);
+assert.equal(worker.captures().length, 1, "reported a message with no usable address or key");
+
+worker.post({ cmd: "CUT", url: "https://finder.video.qq.com/d?m=1", seed: "7" });
+assert.deepEqual(
+  worker.captures().map((p) => [p.body.media[0].url_token, p.body.media[0].file_size]).at(-1),
+  ["", null],
+);
+assert.equal(worker.scope.received.length, 3 + ignored.length, "the worker lost a message");
+console.log("ok  worker hook reported each clip once, the worker received every message");
+
+for (const broken of [{ fetch: undefined }, { addEventListener: undefined }]) {
+  const { scope, post } = startWorker(broken);
+  post(cut);
+  assert.equal(scope.received.length, 1, "a failing hook stopped the worker");
+}
+console.log("ok  a failing worker hook leaves playback alone");
 
 console.log(`\nall checks passed (${posts.length} posts, ${window.__wx_dlh.invokes} invokes seen)`);

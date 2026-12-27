@@ -5,7 +5,7 @@ hook script posts to `CaptureRunner.on_event`, which runs in mitmproxy's event l
 all it does is choose and enqueue; the downloading happens on one worker thread, one file
 at a time, because two 585 MB downloads racing each other help nobody.
 
-Choosing is the interesting part. A single capture event carries the whole visible feed -
+The decrypt worker reports one clip at a time. A page capture can carry the whole feed -
 eight `media[]` entries on the machine this was measured on, not the one the reference
 implementation assumes - and only the operator knows which one they just played. The
 default is therefore the same as the reference implementation's, `media[0]`, with
@@ -73,8 +73,9 @@ class CaptureRunner:
     def choose(self, event: Event) -> list[Media]:
         """Which of an event's media entries to fetch, ignoring ones already taken.
 
-        Deduplication is by the bare `url`: `url_token` is reissued for every capture of
-        the same clip, so the full download URL would look new each time round the feed.
+        Deduplication is by `Media.clip`: `url_token` is reissued for every capture of the
+        same clip, so the full download URL would look new each time round the feed, and
+        the page and the decrypt worker can name different hosts for it.
         """
         available = list(event.captures)
         if not available:
@@ -102,9 +103,9 @@ class CaptureRunner:
                 )
                 continue
             with self._lock:
-                if media.url in self._seen:
+                if media.clip in self._seen:
                     continue
-                self._seen.add(media.url)
+                self._seen.add(media.clip)
             chosen.append(media)
         return chosen
 
@@ -124,6 +125,8 @@ class CaptureRunner:
             self._pool.submit(self._fetch, media)
 
     def _fetch(self, media: Media) -> None:
+        if not self.all_media and self.finished.is_set():
+            return
         dest = self.destination(media)
         if dest.exists() and not self.overwrite:
             self.echo(f"-- already downloaded: {dest}")

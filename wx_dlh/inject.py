@@ -10,6 +10,7 @@ Everything here is pure string work so it can be tested without a proxy running.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 
@@ -34,6 +35,19 @@ STRIPPED_HEADERS: tuple[str, ...] = (
     "content-security-policy",
     "content-security-policy-report-only",
 )
+
+#: WeChat's decrypt worker, the way in when the Channels page is a package inside the
+#: client and no HTML passes the proxy (macOS WeChat 4.2.1, issue #46).
+WORKER_HOST = "res.wx.qq.com"
+WORKER_PATH_RE = re.compile(r"/decrypt-video-core/[^/]+/worker_release\.js\Z")
+WORKER_HOOK_NAME = "worker-hook.js"
+
+#: Dropped from the worker request: a 304 would leave nothing to rewrite.
+CONDITIONAL_HEADERS: tuple[str, ...] = ("if-none-match", "if-modified-since")
+
+#: Dropped from the rewritten worker, which is also marked `no-store`: a cached copy would
+#: outlive the proxy.
+VALIDATOR_HEADERS: tuple[str, ...] = ("etag", "last-modified", "expires")
 
 
 def script_tag(script_path: str = SCRIPT_PATH) -> str:
@@ -80,6 +94,11 @@ def should_inject(
     return any_host or host_matches(host, page_hosts)
 
 
+def is_decrypt_worker(host: str, path: str) -> bool:
+    """WeChat's decrypt worker script, whatever its version."""
+    return host.lower() == WORKER_HOST and bool(WORKER_PATH_RE.search(path.split("?", 1)[0]))
+
+
 def _asset_candidates(name: str) -> Iterable[Path]:
     """`web/<name>` in a checkout; the copy hatch force-includes in a wheel."""
     here = Path(__file__).resolve()
@@ -112,4 +131,12 @@ def hook_script(
         template.replace("__WX_DLH_CAPTURE_PATH__", capture_path)
         .replace("__WX_DLH_VERSION__", version)
         .replace('"__WX_DLH_INCLUDE_SNIPPET__"', "true" if include_snippet else "false")
+    )
+
+
+def worker_hook(*, capture_path: str = CAPTURE_PATH, version: str = "") -> str:
+    """Read `web/worker-hook.js` and fill in what only the proxy knows."""
+    template = asset_source(WORKER_HOOK_NAME).read_text(encoding="utf-8")
+    return template.replace("__WX_DLH_CAPTURE_PATH__", capture_path).replace(
+        "__WX_DLH_VERSION__", version
     )
