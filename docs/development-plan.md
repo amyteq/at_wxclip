@@ -50,7 +50,7 @@
 ### M1 — CLI 端到端
 
 - [x] `wx-dlh proxy` —— 启动 MITM 代理，注入脚本，接收回传的 `decode_key` + URL（M0 就能用，M1 加了 `on_event` 钩子，`capture` 挂在上面）
-- [x] `wx-dlh download <url> --key <decode_key>` —— 直连下载（不走代理）+ XOR 解密前 128 KiB，支持断点续传。另加 `--from-capture` / `--list`，免得手抄 600 字符的 URL；`--no-decrypt` 只取密文，配合 `wx-dlh decrypt` 排查
+- [x] `wx-dlh download <url> --key <decode_key>` —— 默认直连下载 + XOR 解密前 128 KiB，支持断点续传。另加 `--from-capture` / `--list`，免得手抄 600 字符的 URL；`--no-decrypt` 只取密文，配合 `wx-dlh decrypt` 排查
 - [x] `wx-dlh decrypt <file> --key <decode_key>` —— 对已下载的密文文件单独解密，`--in-place` 只改头部，585 MB 的文件也不用复制一遍
 - [x] `wx-dlh capture` —— 一条命令完成「注入 → 抓 key → 下载 → 解密」，抓够 `--count` 个就自己把代理停掉
 - [x] keystream 来源二选一 —— **选了移植进 Python**，理由见下面「keystream 的取舍」
@@ -147,7 +147,7 @@ SDK 是第一选择，但它**装不进同一个 venv**：`anthropic>=1` 要 htt
 - **`.part` 里存的是已解密的字节**，不是密文。所以续传时 `HeadDecryptor` 要用文件里已有的长度作为 keystream 偏移；写成从 0 开始会得到一个大小正确、播起来是雪花的文件，而且不报错。
 - **`media[]` 的选择权交给操作者**：一次 capture 带整屏 feed（实测 8 条），只有人知道刚才播的是哪一个。默认跟参考实现一样取 `media[0]`，`--index` / `--all` 覆盖其余情况。
 - **去重按裸 `url`，不按 `download_url`**：`url_token` 每次 capture 都换一份，拿全地址去重等于不去重，同一个视频会随着滚动被反复下载。文件名里的摘要同理，用裸 `url` 算。
-- **下载不经过代理**，这条从参考实现继承：代理的职责是把 `decode_key` 弄出来，不该再驮着几百 MB 的视频。UA 用桌面版 Chrome 那串，和参考实现一致。
+- **下载默认直连 CDN**。抓取代理负责获取 URL 和 `decode_key`。只有在进程环境里把 `WX_DLH_OUTBOUND_PROXY` 设为非空的 HTTP 代理地址，下载器才会使用出站代理。UA 用桌面版 Chrome 那串，和参考实现一致。
 - **`wx-dlh capture` 抓够就自己停**：`proxy.run()` 多了一个 `on_ready`，把一个线程安全的 stop 交给调用方；下载在单独的工作线程上跑，抓够 `--count` 个就从那里把代理关掉。
 
 ## 跟踪

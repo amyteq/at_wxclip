@@ -9,7 +9,7 @@ Modules (see docs/development-plan.md):
     capture     - what the hook script posts back, and the decode_key precision guard
     keystream   - ISAAC64 keystream for a decode_key (a port; no Node, no wasm blob)
     decrypt     - XOR of the encrypted head, streaming and offset-aware
-    downloader  - direct download (never through the proxy) plus head decryption
+    downloader  - media download (direct by default) plus head decryption
     pipeline    - capture event -> chosen media -> downloaded, decrypted file
     server      - light web server backing the admin / download dashboard
     trust       - the CA into (and out of) the trust stores WeChat reads, per OS

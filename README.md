@@ -27,7 +27,7 @@
    （参考实现用哨兵域名 aaaa.com 做这件事）
         │
         ▼
-⑤ 直连下载 url（不走代理）
+⑤ 默认直连 CDN 下载，可另指定出站代理
         │
         ▼
 ⑥ 以 decode_key 为种子生成 ISAAC64 keystream（131072 字节 = 128 KiB），
@@ -114,10 +114,18 @@ Windows 上用 Windows 自己的 Python 跑就行，不需要 Git Bash（shell �
 ```bash
 wx-dlh proxy                                 # 只抓，不下载；事件写进 captures/
 wx-dlh download --list                       # 看最近一次抓到了哪些 media
-wx-dlh download --from-capture --index 2     # 按序号直连下载（不走代理）+ 解密
+wx-dlh download --from-capture --index 2     # 按序号下载并解密
 wx-dlh download <url> --key <decode_key>     # 手工给地址和 key
 wx-dlh decrypt <file> --key <decode_key>     # 只对已下载的密文重跑解密
 ```
+
+**媒体下载默认直连 CDN。** 手动下载（`download`）、自动下载（`capture`）和面板下载（`serve`）共用这条规则。WeChat 使用的抓取代理负责获取 URL 和 `decode_key`，下载器不会自动使用它。进程环境里的 `WX_DLH_OUTBOUND_PROXY` 未设置或为空时，下载器忽略系统代理和 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`（含小写形式）。
+
+需要出站代理时，把 `WX_DLH_OUTBOUND_PROXY` 设为 HTTP 代理地址。HTTP 和 HTTPS 下载都使用这个代理，匹配 `NO_PROXY` 或 `no_proxy` 的目标仍直连。原生安装时，单写进 `.env` 不生效，请只给需要代理的 `download`、`capture` 或 `serve` 进程传入变量，例如在 Bash 中运行 `WX_DLH_OUTBOUND_PROXY=http://proxy.example:3128 wx-dlh download --from-capture`。
+
+在 macOS 和 Windows 上，`urllib` 发现非空的 `*_PROXY` 环境变量后就不再读取系统代理。如果在整个 shell 中导出 `WX_DLH_OUTBOUND_PROXY`，随后运行的 `process` 和 `summarize` 发出的模型请求可能因此改为直连。
+
+用 Docker 时，Compose 会把 shell 环境或 `.env` 中的设置传进容器，详见 [Docker 配置](docs/docker.md#配置)。
 
 下载是流式的、带进度、可断点续传：中断会留下 `.part`，再跑一次接着下（`.part` 里存的已经是解密后的字节，续传时 keystream 会从该偏移接上）。`file_size` 实测跨度 3.8 MB – 585 MB，所以任何时候都不会把整个文件读进内存。
 
