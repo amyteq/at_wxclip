@@ -64,12 +64,12 @@ def run_tool(
     *,
     run: Runner = run_default,
     timeout: float | None = None,
+    error_if_stderr_contains: str | None = None,
 ) -> str:
     """Run `name` with `args` and hand back stdout, or raise MediaError with stderr.
 
-    ffmpeg writes its banner and progress to stderr and is chatty even on success, so a
-    failure is judged by the exit status and only then is stderr quoted - and only its
-    tail, because the interesting line is always the last one.
+    ffmpeg writes to stderr even on success, so only check the exit status unless
+    the caller specifies a diagnostic that also signals failure.
     """
     argv = [find_tool(name), *args]
     try:
@@ -81,6 +81,8 @@ def run_tool(
     if completed.returncode != 0:
         tail = "\n".join((completed.stderr or "").strip().splitlines()[-5:])
         raise MediaError(f"{name} exited {completed.returncode}\n{tail}")
+    if error_if_stderr_contains and error_if_stderr_contains in (completed.stderr or ""):
+        raise MediaError(f"{name} reported {error_if_stderr_contains}")
     return completed.stdout or ""
 
 
@@ -165,6 +167,8 @@ def _last_frame(
             ],
             run=run,
             timeout=5 if timeout is None else min(timeout, 5),
+            # ffprobe can exit 0 with valid frames up to the point where an MP4 was cut off.
+            error_if_stderr_contains="partial file",
         )
         data = json.loads(stdout)
         packets = int(str(data["streams"][0]["nb_read_packets"]))

@@ -29,7 +29,7 @@ def test_a_missing_binary_names_the_package_to_install(monkeypatch):
 
 def test_run_tool_hands_back_stdout(monkeypatch):
     monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/ffprobe")
-    runner = FakeRunner(default="hello")
+    runner = FakeRunner(default="hello", stderr="partial file")
     assert run_tool(FFPROBE, ["-version"], run=runner) == "hello"
     assert runner.calls == [["/usr/bin/ffprobe", "-version"]]
 
@@ -120,6 +120,12 @@ def timed_out(argv):
         pytest.param('{"frames":[{"best_effort_timestamp_time":"9.96"}]}', id="missing-count"),
         pytest.param(timed_out, id="timeout"),
         pytest.param(subprocess.CompletedProcess([], 1, "", "bad tail"), id="nonzero"),
+        pytest.param(
+            subprocess.CompletedProcess(
+                [], 0, frame_output(9.96), "[mov,mp4 @ 0x123] stream 0, offset 0x456: partial file"
+            ),
+            id="partial-file",
+        ),
     ],
 )
 def test_unavailable_tail_keeps_duration_only_plan(video, ffmpeg, response):
@@ -131,6 +137,13 @@ def test_unavailable_tail_keeps_duration_only_plan(video, ffmpeg, response):
     assert strategy == "even"
     assert [t for t, _ in times] == [0, 1, 2, 11]
     assert len(ffmpeg.calls_matching("-show_frames")) == 1
+
+
+def test_tail_keeps_last_frame_despite_decoder_warning(video, ffmpeg):
+    warning = "[h264 @ 0x123] mmco: unref short failure"
+    response = subprocess.CompletedProcess([], 0, frame_output(7.433333), warning)
+    ffmpeg.rules.insert(0, ("-show_frames", response))
+    assert probe(video, run=ffmpeg).last_frame == 7.433333
 
 
 def test_a_subtitle_stream_is_recorded_when_there_is_one(video, ffmpeg):
