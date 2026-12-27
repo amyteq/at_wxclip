@@ -105,6 +105,40 @@ def test_format_event_does_not_say_a_worker_is_missing_its_bridge():
     assert "bridge=no" in format_event(parse_event('{"kind": "probe", "has_bridge": false}'))
 
 
+@pytest.mark.parametrize("reason", ["unencrypted", "invalid_seed"])
+def test_worker_skip_keeps_only_the_reason_and_count(tmp_path, reason):
+    stamp = "2026-12-28T00:00:00+00:00"
+    raw = json.dumps({"kind": "worker_skip", "reason": reason, "count": 3})
+    event = parse_event(raw, received_at=stamp)
+    assert event.captures == ()
+    assert event.payload == {"reason": reason, "count": 3}
+    assert format_event(event) == f"[worker_skip] reason={reason} count=3"
+
+    log = CaptureLog(tmp_path)
+    log.append_event(event)
+    assert json.loads(log.path.read_text(encoding="utf-8")) == {
+        "received_at": stamp,
+        "kind": "worker_skip",
+        "payload": {"reason": reason, "count": 3},
+    }
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"count": 1},
+        {"reason": "unencrypted"},
+        {"reason": ["invalid_seed"], "count": 1},
+        {"reason": "invalid_seed", "count": -1},
+        {"reason": "invalid_seed", "count": 1.0},
+        {"reason": "invalid_seed", "count": 1, "user_agent": "private-client"},
+    ],
+)
+def test_rejects_malformed_worker_skips_with_a_fixed_error(fields):
+    with pytest.raises(CaptureError, match="^invalid worker_skip payload$"):
+        parse_event(json.dumps({"kind": "worker_skip", **fields}))
+
+
 def test_capture_log_appends_one_json_object_per_line(tmp_path):
     log = CaptureLog(tmp_path / "captures")
     event = parse_event(json.dumps(CAPTURE_PAYLOAD))

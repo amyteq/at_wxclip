@@ -24,6 +24,7 @@ KIND_PROBE = "probe"
 KIND_HOOK = "hook"
 KIND_INVOKE = "invoke"
 KIND_CAPTURE = "capture"
+KIND_WORKER_SKIP = "worker_skip"
 
 
 class CaptureError(ValueError):
@@ -86,7 +87,7 @@ class Media:
 
 @dataclass(frozen=True)
 class Event:
-    """One post from the hook script: a page probe, an invoke we saw, or a capture."""
+    """One post from a hook script, including diagnostics without media."""
 
     kind: str = KIND_INVOKE
     received_at: str = ""
@@ -115,13 +116,30 @@ def parse_event(raw: bytes | str, *, received_at: str | None = None) -> Event:
     if not isinstance(payload, dict):
         raise CaptureError(f"expected a json object, got {type(payload).__name__}")
 
+    received_at = received_at or datetime.now(UTC).isoformat(timespec="seconds")
+    if payload.get("kind") == KIND_WORKER_SKIP:
+        reason = payload.get("reason")
+        count = payload.get("count")
+        if (
+            payload.keys() != {"kind", "reason", "count"}
+            or reason not in ("unencrypted", "invalid_seed")
+            or type(count) is not int
+            or count <= 0
+        ):
+            raise CaptureError("invalid worker_skip payload")
+        return Event(
+            kind=KIND_WORKER_SKIP,
+            received_at=received_at,
+            payload={"reason": reason, "count": count},
+        )
+
     media_payload = payload.get("media") or []
     if not isinstance(media_payload, list):
         raise CaptureError("media must be a list")
 
     return Event(
         kind=str(payload.get("kind") or KIND_INVOKE),
-        received_at=received_at or datetime.now(UTC).isoformat(timespec="seconds"),
+        received_at=received_at,
         page_url=str(payload.get("page_url") or ""),
         user_agent=str(payload.get("user_agent") or ""),
         api=str(payload.get("api") or ""),
@@ -135,6 +153,8 @@ def format_event(event: Event) -> str:
     """One terminal line. Keeps the key visible - it is the whole point of the exercise -
     but not the description or the author."""
     head = f"[{event.kind}]"
+    if event.kind == KIND_WORKER_SKIP:
+        return f"{head} reason={event.payload['reason']} count={event.payload['count']}"
     if event.api or event.err_msg:
         head += f" {event.api or '?'} err_msg={event.err_msg or '-'}"
     if event.kind == KIND_PROBE and event.payload.get("worker"):
@@ -168,6 +188,10 @@ class CaptureLog:
         return self.path
 
     def append_event(self, event: Event) -> Path:
+        if event.kind == KIND_WORKER_SKIP:
+            return self.append(
+                {"received_at": event.received_at, "kind": event.kind, "payload": event.payload}
+            )
         record = {
             "received_at": event.received_at,
             "kind": event.kind,

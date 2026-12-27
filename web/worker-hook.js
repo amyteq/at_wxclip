@@ -12,12 +12,12 @@
   "use strict";
 
   var seen = {};
+  var skips = {
+    unencrypted: { count: 0, next: 1 },
+    invalid_seed: { count: 0, next: 1 }
+  };
 
-  function send(kind, payload) {
-    payload.kind = kind;
-    payload.page_url = "worker:" + self.location.protocol;
-    payload.user_agent = navigator.userAgent;
-    payload.wx_dlh_version = "__WX_DLH_VERSION__";
+  function post(payload) {
     fetch("https://res.wx.qq.com__WX_DLH_CAPTURE_PATH__", {
       method: "POST",
       body: JSON.stringify(payload),
@@ -26,14 +26,39 @@
     })["catch"](function () {});
   }
 
+  function send(kind, payload) {
+    payload.kind = kind;
+    payload.page_url = "worker:" + self.location.protocol;
+    payload.user_agent = navigator.userAgent;
+    payload.wx_dlh_version = "__WX_DLH_VERSION__";
+    post(payload);
+  }
+
+  function skip(reason) {
+    var counter = skips[reason];
+    counter.count++;
+    if (counter.count === counter.next) {
+      counter.next *= 2;
+      post({ kind: "worker_skip", reason: reason, count: counter.count });
+    }
+  }
+
   function onMessage(event) {
     var cut = event.data;
+    if (!cut || cut.cmd !== "CUT") {
+      return;
+    }
     // disableDecrypt means the file is not encrypted: there is no key to report.
-    if (!cut || cut.cmd !== "CUT" || cut.disableDecrypt || typeof cut.url !== "string") {
+    if (cut.disableDecrypt) {
+      skip("unencrypted");
+      return;
+    }
+    if (typeof cut.url !== "string") {
       return;
     }
     // A seed that is not a digit string is either "undefined" or already lost precision.
     if (typeof cut.seed !== "string" || !/^[0-9]{1,20}$/.test(cut.seed)) {
+      skip("invalid_seed");
       return;
     }
     // CUT repeats on every seek, and what follows the bare address can change each time.
