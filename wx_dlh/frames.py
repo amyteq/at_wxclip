@@ -231,19 +231,17 @@ def plan(
     """Which timestamps to grab, and which strategy produced them."""
     duration = info.duration
     if every is not None:
-        strategy = STRATEGY_INTERVAL
-        times = interval_times(duration, every)[: max(0, max_shots)]
-    else:
-        scenes = detect_scenes(info.path, threshold=threshold, run=run, timeout=timeout)
-        if len(scenes) >= min_shots:
-            return STRATEGY_SCENE, cull(scenes, max_shots, duration=duration)
+        return STRATEGY_INTERVAL, [(t, None) for t in interval_times(duration, every)]
 
-        strategy = STRATEGY_EVEN
-        times = _opening(duration, max_shots)
-        wanted = min(max(min_shots, math.ceil(duration / DEFAULT_EVERY)), max_shots)
-        if times and duration > 0:
-            start = times[-1]
-            times.extend(start + t for t in even_times(duration - start, wanted - len(times)))
+    scenes = detect_scenes(info.path, threshold=threshold, run=run, timeout=timeout)
+    if len(scenes) >= min_shots:
+        return STRATEGY_SCENE, cull(scenes, max_shots, duration=duration)
+
+    times = _opening(duration, max_shots)
+    wanted = min(max(min_shots, math.ceil(duration / DEFAULT_EVERY)), max_shots)
+    if times and duration > 0:
+        start = times[-1]
+        times.extend(start + t for t in even_times(duration - start, wanted - len(times)))
 
     # A very short final slice can round onto the preceding seek or the end of the file.
     seeks: dict[float, float] = {}
@@ -251,7 +249,7 @@ def plan(
         seek = round(time, 3)
         if time == 0 or seek < duration:
             seeks.setdefault(seek, time)
-    return strategy, [(t, None) for t in seeks.values()]
+    return STRATEGY_EVEN, [(t, None) for t in seeks.values()]
 
 
 def shot_name(index: int, time: float, suffix: str = ".jpg") -> str:

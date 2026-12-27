@@ -173,9 +173,14 @@ def test_duplicate_and_out_of_range_cuts_do_not_take_up_slots(video, tmp_path, f
     assert [shot["score"] for shot in shots] == [None, None, None, 0.7, 0.4]
 
 
-def test_interval_respects_the_total_shot_limit(video, tmp_path, ffmpeg):
-    saved = sample_manifest(video, tmp_path, ffmpeg, 15, [], every=4, max_shots=2)
-    assert [shot["time"] for shot in saved["shots"]] == [0, 4]
+def test_interval_ignores_max_shots(video, tmp_path, ffmpeg):
+    saved = sample_manifest(video, tmp_path, ffmpeg, 120, [], every=5, max_shots=12)
+    assert [shot["time"] for shot in saved["shots"]] == list(range(0, 120, 5))
+
+
+def test_interval_keeps_times_that_round_to_the_same_seek_or_the_end(ffmpeg):
+    _, times = plan(info(0.001), every=0.0004, run=ffmpeg)
+    assert [t for t, _ in times] == [0, 0.0004, 0.0008]
 
 
 def test_midpoints_do_not_repeat_an_opening_seek_or_round_to_the_end(video, tmp_path, ffmpeg):

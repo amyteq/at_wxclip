@@ -49,6 +49,6 @@ wx-dlh summarize --text evals/summarize/m0-mac-duo/text.txt --out temp/eval
 
 | 日期 | 运行类型 | 模型 / effort | 样本 | 结论 |
 |------|----------|---------------|------|------|
-| 2026-09-11 | `dry-run` | 未记录 | M3 | 仅检查请求体，不适用评分标准 |
+| 2026-09-11 | `dry-run` | 未记录 | M0 本机视频（7.48 秒） | M3 阶段仅检查请求体，不适用评分标准 |
 | 2026-12-27 | `dry-run` | `claude-opus-5` / `medium` | `m0-mac-duo` | 仅用文字构造请求，未调用模型，不适用评分标准 |
 | 2026-12-27 | `dry-run` | `claude-opus-5` / `medium` | `no-text` | 仅用文字构造请求（空文本提示），未调用模型，不适用评分标准 |

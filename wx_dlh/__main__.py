@@ -130,7 +130,7 @@ def _add_shot_options(parser: argparse.ArgumentParser) -> None:
         "--max-shots",
         type=int,
         default=frames.DEFAULT_MAX_SHOTS,
-        help=f"keep at most this many stills (default {frames.DEFAULT_MAX_SHOTS})",
+        help=f"maximum stills (default {frames.DEFAULT_MAX_SHOTS}, ignored with --every)",
     )
     parser.add_argument(
         "--min-shots",
