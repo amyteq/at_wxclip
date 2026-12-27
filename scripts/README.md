@@ -11,7 +11,8 @@
 
 只供 [`compose.gateway.yaml`](../compose.gateway.yaml) 使用。准备、机主操作、验证顺序和停止方法见[单机网关试验](../docs/docker.md#单机网关试验)。不要在宿主机直接运行以下容器入口。
 
-- `Dockerfile.wechat` 和 `.dockerignore` 只从本目录取构建文件、原有的 `appex-flags-preload.c` 和客户端入口。本地构建时校验官方 amd64 包的 SHA-256，再安装。含微信的镜像不得推送。
+- `Dockerfile.wechat` 和 `.dockerignore` 只从本目录取构建文件、原有的 `appex-flags-preload.c` 和客户端入口。本地构建时先校验官方 amd64 包的 SHA-256，安装后用 `ldd` 检查微信主程序和 `WeChatAppEx` 的依赖。含微信的镜像不得推送。
+- `wechat-seccomp.json` 只供 Compose 在创建客户端时从宿主机读取，不进镜像。它在 Docker Engine 29.10.0 默认规则上只放宽了网页进程建立沙箱所需的四个系统调用。
 - `gateway-ca.py` 在代理容器里做健康检查。它从私有卷读取并校验单张 CA 公共证书，发布到另一个卷。该脚本只在运行时挂载，两个镜像都不收它。
 - `wechat-entrypoint.sh` 在客户端容器里检查专用显示窗口和代理，校验只读证书，导入容器用户的 NSS 库并回查，再带代理和原有 shim 启动微信。检查失败直接退出。
 

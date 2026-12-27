@@ -7,7 +7,7 @@ fail() { echo "wechat: $1" >&2; exit 1; }
 
 gateway=${WX_DLH_GATEWAY:-proxy}
 case "$gateway" in
-    proxy|172.30.26.2) ;;
+    proxy|10.213.26.2) ;;
     *) fail "expected the local proxy service or its private address" ;;
 esac
 proxy="http://$gateway:8899"

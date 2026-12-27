@@ -14,11 +14,11 @@ services:
     image: wx-dlh-gateway:local
     command: ["proxy", "--no-save-flows", "--no-save-pages", "--no-resp-snippet"]
     environment:
-      WX_DLH_PROXY_HOST: 172.30.26.2
+      WX_DLH_PROXY_HOST: 10.213.26.2
       WX_DLH_OUTBOUND_PROXY: ""
     networks:
       default:
-        ipv4_address: 172.30.26.2
+        ipv4_address: 10.213.26.2
     ports:
       - "127.0.0.1:8899:8899"
     volumes:
@@ -35,12 +35,12 @@ services:
   dashboard:
     <<: *local
     image: wx-dlh-gateway:local
-    command: ["serve", "--host", "172.30.26.3", "--proxy-host", "proxy"]
+    command: ["serve", "--host", "10.213.26.3", "--proxy-host", "proxy"]
     environment:
       WX_DLH_OUTBOUND_PROXY: ""
     networks:
       default:
-        ipv4_address: 172.30.26.3
+        ipv4_address: 10.213.26.3
     ports:
       - "127.0.0.1:8080:8080"
     depends_on:
@@ -66,6 +66,7 @@ services:
       dashboard:
         condition: service_started
     hostname: wxclient
+    security_opt: ["seccomp:./scripts/wechat-seccomp.json"]
     shm_size: 512m
     environment:
       WX_DLH_GATEWAY: ${WX_DLH_GATEWAY:-proxy}
@@ -74,7 +75,7 @@ services:
       QT_X11_NO_MITSHM: "1"
     networks:
       default:
-        ipv4_address: 172.30.26.4
+        ipv4_address: 10.213.26.4
     volumes:
       - profile:/home/wechat
       - public-ca:/opt/gateway-client/ca:ro
@@ -96,7 +97,7 @@ networks:
   default:
     ipam:
       config:
-        - subnet: 172.30.26.0/28
+        - subnet: 10.213.26.0/28
 
 volumes:
   private-ca:

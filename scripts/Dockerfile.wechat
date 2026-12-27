@@ -27,7 +27,7 @@ RUN test "$(dpkg-deb -f /tmp/wechat.deb Architecture)" = amd64 \
     && apt-get update && apt-get install -y --no-install-recommends \
        /tmp/wechat.deb ca-certificates curl openssl libnss3-tools \
        dbus-daemon openbox x11-utils fonts-noto-cjk libgl1-mesa-dri libgl1 libegl1 libopengl0 \
-       libasound2 libatk-bridge2.0-0 libgbm1 libgtk-3-0 libpulse0 libxss1 \
+       libasound2 libatk-bridge2.0-0 libatomic1 libgbm1 libgtk-3-0 libpulse0 libxss1 \
        libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 \
        libxcb-render-util0 libxcb-xinerama0 libxkbcommon-x11-0 \
     && command -v wechat \
@@ -42,4 +42,7 @@ COPY --from=build /build/libwx-dlh-appex-flags.so .
 COPY wechat-entrypoint.sh .
 RUN chmod 0555 wechat-entrypoint.sh libwx-dlh-appex-flags.so
 USER wechat
+RUN set -eu; \
+    libs=$(ldd /opt/wechat/wechat /opt/wechat/RadiumWMPF/runtime/WeChatAppEx); \
+    case "$libs" in *"not found"*) echo "$libs" >&2; exit 1 ;; esac
 ENTRYPOINT ["/bin/bash", "wechat-entrypoint.sh"]

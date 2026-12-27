@@ -163,6 +163,8 @@ docker compose run --rm cli --help
 | `dashboard` | 同一镜像运行 `wx-dlh serve`，在自己的私有地址监听，宿主机仅发布到 `127.0.0.1:8080`。通过服务名探测代理，每次请求从只读的 `records` 重读记录。保留只接受已捕获记录的校验和默认直连下载，下载卷独立。本轮不点下载，也不启动 `wx-dlh capture`。 |
 | `client` | 登录状态只在专用的 `profile` 卷里。界面只用本机嵌套的 Xephyr 显示，挂载这一个显示的 Unix 套接字和专用授权文件，均只读。没有界面端口，无需共享宿主桌面、家目录、设备或网络命名空间。 |
 
+按[机主选定的方案 A](https://github.com/amyteq/at_wxclip/issues/26#issuecomment-8122635318)，只有客户端使用 `scripts/wechat-seccomp.json`。它以 Docker Engine 29.10.0 的默认规则（`moby/profiles` 中的 `seccomp/default.json`）为准，只把 `clone`、`clone3`、`unshare` 和 `setns` 改为无条件允许，让网页进程建立沙箱。保留其他限制，不加容器能力。
+
 代理自行在 `private-ca` 卷生成 CA。只有代理能看到这个卷。健康检查确认代理在监听，用 `wx_dlh.ca` 校验 `mitmproxy-ca-cert.pem`，只把单张公共证书原子写入 `public-ca`。已有副本不一致或卷中有其他文件时，健康检查失败，客户端不会启动。带私钥的 `mitmproxy-ca.pem` 不得离开代理。客户端只读挂载公共卷，不接触抓取和下载卷。
 
 客户端先检查显示，再向选定的代理请求本地应答的 `/__wx-dlh/ping`，最多 10 次，每次限时 2 秒，间隔 1 秒。主进程使用容器用户的 NSS 库和进程专用证书包。入口校验 CA、导入并回查证书后才启动。webview 单独依靠 `http_proxy` 等环境变量和原有 `LD_PRELOAD` shim，把这张 CA 的 SPKI 交给 `WeChatAppEx`。不修改微信、不全局关闭校验，也不改宿主机信任、桌面权限或代理。探针和环境变量都不能证明微信实际选用了代理。
@@ -173,8 +175,8 @@ docker compose run --rm cli --help
 
 ### 协调人准备候选版本（AC12）
 
-1. 在独立的干净检出中核对 `git rev-parse HEAD` 和候选差异，先跑 `make lint test`，记录通过数、跳过数和原因。使用本机 Docker Engine、Compose v2 或更新版本及本地构建器。选择只有机主能看到的本地图形会话，准备 Xephyr、xauth、mcookie 和 Bash。使用全新的项目名、卷和空闲显示号 `:90`。检查配置里的私有子网和两个回环端口没有冲突，禁止特权容器、通配监听和远程转发。
-2. 协调人从微信官方 Linux 下载页核对原版 amd64 Debian 包直链，在仓库外独立核验同一包的 SHA-256。只传无凭据的 HTTPS 直链和 64 位十六进制摘要。构建仅接受 `dldir1.qq.com` 或 `dldir1v6.qq.com` 下的 `/weixin/` 直链，不跟随跳转。缺参数、校验失败、架构或包名不符都停。客户端镜像使用 Debian 12，构建需要访问官方包和 Debian 软件源。构建阶段用 curl、sha256sum 和 GCC 编译环境，运行阶段安装软件包依赖、中文字体、图形库、Openbox、D-Bus、X11 工具、curl、OpenSSL 和 NSS 工具。
+1. 在独立的干净检出中核对 `git rev-parse HEAD` 和候选差异，先跑 `make lint test`，记录通过数、跳过数和原因。使用本机 Docker Engine、Compose v2 或更新版本及本地构建器。选择只有机主能看到的本地图形会话，准备 Xephyr、xauth、mcookie 和 Bash。先按本节末尾说明释放上一轮网络，再用新项目名和新卷。确认显示号 `:90` 和两个回环端口空闲。用 `docker network inspect $(docker network ls -q)` 和 `ip route` 检查私有子网 `10.213.26.0/28` 与现有网络没有冲突。禁止特权容器、通配监听和远程转发。
+2. 协调人从微信官方 Linux 下载页核对原版 amd64 Debian 包直链，在仓库外独立核验同一包的 SHA-256。只传无凭据的 HTTPS 直链和 64 位十六进制摘要。构建仅接受 `dldir1.qq.com` 或 `dldir1v6.qq.com` 下的 `/weixin/` 直链，不跟随跳转。缺参数、校验失败、架构或包名不符都停。客户端镜像使用 Debian 12，构建需要访问官方包和 Debian 软件源。构建阶段用 curl、sha256sum 和 GCC 编译环境，运行阶段安装软件包依赖、`libatomic1`、中文字体、图形库、Openbox、D-Bus、X11 工具、curl、OpenSSL 和 NSS 工具。安装后对微信主程序和 `WeChatAppEx` 运行 `ldd`，命令失败或有 `not found` 就停止构建。
 3. 在仓库根目录的 Bash 中执行下列命令。保留同一终端和环境直到停机。`WX_DLH_GATEWAY` 只影响客户端，默认 `proxy`，也可填 Compose 中 `proxy` 的固定私有 IPv4 地址，不带协议和端口。其余值拒绝启动。普通工作流的 `WX_DLH_BIND`、端口和出站代理变量不会传入试验。
 
 ```bash
@@ -222,9 +224,10 @@ docker compose -f compose.gateway.yaml ps
 
 ### 登录前依次检查（AC12）
 
-1. 用 `docker compose -f compose.gateway.yaml ps -a` 和 `docker inspect` 核对三项服务的状态、健康检查、重启次数、实际发布和挂载。用本机 `ss -lnt` 和容器内 `/proc/net/tcp`、`/proc/net/tcp6` 核对实际监听。代理和面板应只监听各自指定的私有地址，发布只在回环。界面不监听 TCP。确认客户端的目标就是本次代理且探针已通过。访问 http://127.0.0.1:8080 ，面板必须显示代理在线。不要向代理另发测试流量。
-2. 登录窗口仅机主可见。由机主在本机确认窗口可响应，连续观察 30 秒，前后复查客户端未退出或重启。协调人只收窗口状态，不查看、读取或保存二维码。不要扫码。若主进程需要在登录界面配置网络代理，由机主在容器微信内选择 HTTP，填写同一 `WX_DLH_GATEWAY` 和端口 `8899`，不填账号密码。无法在登录前证实路由就停。
-3. 用下面的命令在本机逐字节比较客户端 NSS 回读证书和网关当前公共证书。只记录退出是否成功。再核对本次微信发起的真实 HTTPS 成功请求和零次客户端 TLS 失败。必须把客户端进程到代理的连接、代理本地日志中同一时段的目标连接和 `traffic-*.jsonl` 的成功响应对应起来。`kind=flow` 本身没有协议和来源字段，无法确认来源、TLS 或响应结果就停。仅端口可达、通用探针、HTTP、模拟事件或旧记录均不通过。
+1. 用 `docker compose -f compose.gateway.yaml ps -a` 和 `docker inspect` 核对三项服务的状态、健康检查、重启次数、实际发布和挂载。确认只有客户端使用指定的 seccomp 配置。用本机 `ss -lnt` 和容器内 `/proc/net/tcp`、`/proc/net/tcp6` 核对监听。只可忽略 Docker 自带的 DNS 在 `127.0.0.11` 上的监听。代理和面板应只监听各自指定的私有地址，发布只在回环。界面不监听 TCP。确认客户端指向本次代理且探针已通过。访问 http://127.0.0.1:8080 ，面板必须显示代理在线。不要另发测试流量。
+2. 只有机主查看登录窗口，先不扫码。主进程忽略代理环境变量，设置前会直连。机主必须在容器微信的登录窗口选择 HTTP 代理，填写本轮 `WX_DLH_GATEWAY` 的值和端口 `8899`，不填账号密码。没有设置入口或设置失败就停。设置后再按[核对 HTTPS 通信](#核对-https-通信)记下基线并开始观察连接。机主连续观察窗口 30 秒，确认始终能响应。协调人前后复查客户端未退出或重启，不查看或保存二维码。
+3. 用下面的命令逐字节比较客户端 NSS 回读证书和网关当前公共证书。只记录退出是否成功。在客户端按 `scripts/wechat-entrypoint.sh` 的算法计算这张证书的 SPKI。用 `tr '\0' ' ' < /proc/进程号/cmdline` 检查完整命令行，子进程参数可能已用空格拼接。确认 `WeChatAppEx` 主进程和 `network.mojom.NetworkService` 网络进程都在运行，都带有本次的 `--ignore-certificate-errors-spki-list` 值。GPU 进程无需带此值。所有微信进程都不得带 `--no-sandbox`。
+4. 核对观察期间的连接和新增记录，确认至少一次来自微信的 HTTPS 请求经代理成功。未确认就停在扫码前。
 
 ```bash
 set -o pipefail
@@ -240,17 +243,49 @@ sys.exit(sys.stdin.buffer.read() != ca.load_cert(ca.cert_path(Path("/data/ca")))
 只有 AC12 全部通过，协调人才邀请机主继续。**扫码确认会占用微信的「电脑」名额，预计让本人原来电脑上的微信下线。** 不能接受就停在扫码前。
 
 1. 机主独自在本机窗口查看二维码，用自己的手机扫码并确认登录。登录和播放会在本机产生敏感记录。
-2. 打开视频号前立即记下本次流量和事件的基线。机主只播放一条自己原本能看的视频，确认画面正常，不点下载。再查一次，只算基线之后的增量。
-3. 到代理的连接和本地日志必须证实视频号 HTTPS 成功，且无客户端 TLS 失败。还须新增至少一条 `kind=capture` 事件，在原始 `payload.media` 的**同一项**里同时有非空 `url` 和 1–20 位十进制数字组成的字符串 `decode_key`。不要使用顶层已转成字符串的 `media`。原始数值、仅有 URL、探针或只有播放画面都不通过。
+2. 打开视频号前立即按[核对 HTTPS 通信](#核对-https-通信)记下流量和事件的基线并开始观察连接。机主只播放一条自己原本能看的视频，确认画面正常，不点下载。再查一次，只算基线之后的增量。
+3. 按下文核对本次 `channels.weixin.qq.com` 的 HTTPS 通信。还须新增至少一条 `kind=capture` 事件，在原始 `payload.media` 的**同一项**里同时有非空 `url` 和 1–20 位十进制数字组成的字符串 `decode_key`。不要使用顶层已转成字符串的 `media`。原始数值、仅有 URL、探针或只有播放画面都不通过。
 4. 停止播放。机主可在容器微信里退出登录，这会结束该登录会话。原电脑可能需要本人重新登录。
 
-下面的只读命令可在登录前、播放前后分别执行。新项目从空卷开始，比较同一轮的计数差。它只辅助计数，不能判定 HTTPS 或请求来源。
+### 核对 HTTPS 通信
+
+1. 两次检查都先用本节末尾的计数命令记下基线，再运行下面的连接查询，结束后重新计数。查询期间可在另一个本机终端用 `docker exec` 核对客户端连接。不要保存或转发连接表。
+2. 先按 `DEFAULT_IGNORE_HOSTS` 排除原样转发的主机。只从基线后新增的 `traffic-*.jsonl` 记录里选一条未排除的 `kind=flow`、状态为 2xx 的响应，在本机核对其 `at` 和 `host`。播放时只看视频号主机。
+3. 在 `proxy` 容器用 `getent ahostsv4 主机名` 核对该主机的全部地址。响应同期必须有两条已建立的连接，一条从客户端到代理的 `8899`，另一条从代理到该主机的 `443`。同期代理不能连该主机任一地址的 `80`。在客户端用 `/proc/net/tcp` 的端口和套接字编号对照微信进程的 `/proc/进程号/fd`，确认来源。本轮 `tls_failed_client` 必须为零。
+4. 流量记录没有协议和来源。共享地址、其他请求、采样遗漏等导致无法唯一对应时就停。探针、普通 HTTP、无关的 443 连接、模拟事件和旧记录均不算。
+
+下面显示代理侧的 UTC 时间、本地端点、对端和 TCP 状态。`01` 表示已建立。也保留目的端口为 80 的其他状态，避免漏看刚关闭的连接。
+
+```bash
+docker compose -f compose.gateway.yaml exec -T proxy python - <<'PY'
+import time
+from datetime import UTC, datetime
+from pathlib import Path
+from socket import inet_ntoa
+
+def endpoint(value):
+    ip, port = value.split(":")
+    return inet_ntoa(bytes.fromhex(ip)[::-1]), int(port, 16)
+
+for _ in range(150):
+    now = datetime.now(UTC).isoformat(timespec="milliseconds")
+    for line in Path("/proc/net/tcp").read_text().splitlines()[1:]:
+        _, local, peer, state, *_ = line.split()
+        if state == "01" or peer.endswith(":0050"):
+            print(now, endpoint(local), endpoint(peer), state)
+    time.sleep(0.2)
+PY
+```
+
+计数命令只读共享记录。比较同一轮前后的增量，计数本身不能证明 HTTPS 成功。
 
 ```bash
 docker compose -f compose.gateway.yaml exec -T dashboard python - <<'PY'
 import json
+import re
 from pathlib import Path
 from wx_dlh.capture import is_valid_decode_key
+from wx_dlh.proxy import DEFAULT_IGNORE_HOSTS
 
 def rows(name):
     for path in Path("/data/captures").glob(name + "-*.jsonl"):
@@ -268,8 +303,11 @@ success = channels = refused = 0
 for row in rows("traffic"):
     refused += row["kind"] == "tls_failed_client"
     if row["kind"] == "flow" and 200 <= row["status"] < 300:
+        host = row["host"].lower().rstrip(".")
+        if any(re.search(pattern, host + ":") for pattern in DEFAULT_IGNORE_HOSTS):
+            continue
         success += 1
-        channels += row["host"] == "channels.weixin.qq.com"
+        channels += host == "channels.weixin.qq.com"
 events = sum(row["kind"] == "capture" and any(map(paired, row["payload"]["media"]))
              for row in rows("captures"))
 print(dict(success=success, channels=channels, tls_failed_client=refused, paired_events=events))
@@ -284,5 +322,7 @@ PY
 docker compose -f compose.gateway.yaml stop
 kill -TERM "$display_pid"
 ```
+
+`stop` 会保留网络。核对完现场证据、准备下一轮时，先在原终端确认仍是上一轮项目，再运行 `docker compose -f compose.gateway.yaml down`，移除旧容器和网络，保留所有命名卷。不要加 `-v`。确认网段已释放后再换项目名。
 
 原始日志、授权文件和检查输出只留本机。对外只报候选提交、服务名、状态、绑定类别、条数和是否通过。不要贴二维码、路径、私有地址、设备标识、账号、媒体细节、URL 或密钥值。
