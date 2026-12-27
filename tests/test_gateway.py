@@ -1,0 +1,469 @@
+"""Single-host trial. No Docker, display, real trust store, login or sockets."""
+
+import base64
+import hashlib
+import json
+import runpy
+import shutil
+import subprocess
+from contextlib import closing
+from datetime import UTC, datetime, timedelta
+from ipaddress import ip_network
+from pathlib import Path
+
+import pytest
+import test_docker
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+from mitmproxy.certs import create_ca
+from ruamel.yaml import YAML
+
+from wx_dlh import __main__ as cli
+from wx_dlh import ca, proxy, server
+from wx_dlh.capture import parse_event
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / "scripts"
+RECIPE = SCRIPTS / "Dockerfile.wechat"
+LAUNCH = SCRIPTS / "wechat-entrypoint.sh"
+URL = "https://dldir1v6.qq.com/weixin/Universal/Linux/WeChatLinux_x86_64.deb"
+DIGEST = hashlib.sha256(b"synthetic package").hexdigest()
+SHIM = "libwx-dlh-appex-flags.so"
+
+
+def stub(directory, name, body):
+    path = directory / name
+    path.write_text(f"#!/bin/sh\nset -eu\n{body}\n")
+    path.chmod(0o755)
+
+
+@pytest.mark.parametrize(
+    "url,digest,allowed",
+    [
+        (URL, DIGEST, True),
+        ("", DIGEST, False),
+        (URL, "", False),
+        (URL, "0" * 64, False),
+        (URL, DIGEST + "  wechat.deb\n", False),
+        (URL.replace("https:", "http:"), DIGEST, False),
+        (URL.replace(".qq.com", ".qq.com.example"), DIGEST, False),
+    ],
+    ids=["valid", "missing-url", "missing-digest", "wrong-digest", "extra-line", "http", "host"],
+)
+def test_package_gate_precedes_install(tmp_path, url, digest, allowed):
+    """Run just the recipe's fetch/verify step. Only the fake fetcher can supply bytes."""
+    recipe = RECIPE.read_text().replace("\\\n", " ")
+    fetch = next(
+        line
+        for line in recipe.splitlines()
+        if line.startswith("RUN ") and "$WECHAT_DEB_URL" in line
+    )
+    assert "ARG WECHAT_DEB_URL\n" in recipe and "ARG WECHAT_DEB_SHA256\n" in recipe
+    assert recipe.index(fetch) < recipe.index("COPY --from=build /build/wechat.deb")
+    install = recipe.split("COPY --from=build /build/wechat.deb")[1]
+    assert "apt-get install" in install and "/tmp/wechat.deb" in install
+    stub(tmp_path, "curl", 'printf "synthetic package" > wechat.deb')
+    for tool in ("sha256sum", "grep"):
+        (tmp_path / tool).symlink_to(shutil.which(tool))
+    result = subprocess.run(
+        ["/bin/sh", "-c", fetch.removeprefix("RUN ")],
+        cwd=tmp_path,
+        env={"PATH": str(tmp_path), "WECHAT_DEB_URL": url, "WECHAT_DEB_SHA256": digest},
+        capture_output=True,
+    )
+    assert (result.returncode == 0) == allowed, result.stderr
+
+
+@pytest.mark.parametrize(
+    "output,code,allowed",
+    [
+        ("libatomic.so.1 => /lib/libatomic.so.1", 0, True),
+        ("libx.so => not found", 0, False),
+        ("", 1, False),
+    ],
+    ids=["complete", "missing-library", "missing-file"],
+)
+def test_client_runtime_libraries(tmp_path, output, code, allowed):
+    runtime = (
+        RECIPE.read_text().replace("\\\n", " ").split("COPY --from=build /build/wechat.deb")[1]
+    )
+    install = next(line for line in runtime.splitlines() if "apt-get install" in line)
+    assert "libatomic1" in install.split()
+    check = next(
+        line for line in runtime.splitlines() if line.startswith("RUN ") and "ldd " in line
+    )
+    assert runtime.index(install) < runtime.index(check)
+    stub(tmp_path, "ldd", 'printf "%s\\n" "$@" >> checked\necho "$OUTPUT"\nexit "$CODE"')
+    result = subprocess.run(
+        ["/bin/sh", "-c", check.removeprefix("RUN ")],
+        cwd=tmp_path,
+        env={"PATH": str(tmp_path), "OUTPUT": output, "CODE": str(code)},
+        capture_output=True,
+    )
+    assert (result.returncode == 0) == allowed, result.stderr
+    if allowed:
+        assert set((tmp_path / "checked").read_text().splitlines()) == {
+            "/opt/wechat/wechat",
+            "/opt/wechat/RadiumWMPF/runtime/WeChatAppEx",
+        }
+
+
+@pytest.fixture(scope="module")
+def certificate():
+    _, cert = create_ca("test", "offline", 2048)
+    return cert
+
+
+def invalid_certificate(failure):
+    """Isolate the CA constraint and expiry checks with otherwise valid self-signatures."""
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "offline")])
+    now = datetime.now(UTC)
+    return (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(days=2))
+        .not_valid_after(now + timedelta(days=-1 if failure == "expired" else 1))
+        .add_extension(x509.BasicConstraints(ca=failure != "non-ca", path_length=None), True)
+        .sign(key, hashes.SHA256())
+        .public_bytes(Encoding.PEM)
+    )
+
+
+@pytest.fixture
+def client(tmp_path, certificate):
+    """Only local PEM operations are real. A closed PATH prevents accidental live probes."""
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    for name in ("openssl", "cmp", "grep", "base64", "mkdir", "timeout"):
+        (tools / name).symlink_to(shutil.which(name))
+    stub(tools, "sleep", ":")
+    stub(tools, "openbox", ":")
+    stub(tools, "xdpyinfo", '[ "$FAIL" != display ]')
+    stub(tools, "env", '[ "$FAIL" != loader ] || echo "preload ignored" >&2')
+    stub(tools, "cat", 'printf "synthetic roots\\n"; /bin/cat "$2"')
+    stub(
+        tools,
+        "curl",
+        """echo "probe $*" >> calls
+[ "$FAIL" != unavailable ] || exit 7
+[ "$FAIL" != wrong ] || exit 0
+echo 'wx-dlh 0.0 proxy is intercepting gateway.invalid'""",
+    )
+    stub(
+        tools,
+        "certutil",
+        """echo "trust $*" >> calls
+case " $* " in
+  *" -A "*) [ "$FAIL" != import ] ;;
+  *" -L "*) [ "$FAIL" = mismatch ] || /bin/cat expected.der ;;
+  *" -V "*) [ "$FAIL" != verify ] ;;
+esac""",
+    )
+    stub(
+        tools,
+        "dbus-run-session",
+        """echo "launch $* $http_proxy $https_proxy $no_proxy $WX_DLH_APPEX_FLAGS" >> calls
+[ "$HTTP_PROXY" = "$http_proxy" ] && [ "$HTTPS_PROXY" = "$http_proxy" ]
+[ "$ALL_PROXY" = "$http_proxy" ] && [ "$all_proxy" = "$http_proxy" ]
+[ "$NO_PROXY" = "$no_proxy" ] && [ -s "$SSL_CERT_FILE" ]""",
+    )
+    (tmp_path / SHIM).write_bytes(b"shim placeholder")
+    (tmp_path / "expected.der").write_bytes(certificate.public_bytes(Encoding.DER))
+    pem = tmp_path / "ca/mitmproxy-ca-cert.pem"
+    pem.parent.mkdir()
+    pem.write_bytes(certificate.public_bytes(Encoding.PEM))
+    calls = tmp_path / "calls"
+    calls.touch()
+
+    def run(**env):
+        assert LAUNCH.is_file()
+        result = subprocess.run(
+            ["/bin/bash", str(LAUNCH)],
+            cwd=tmp_path,
+            env={
+                "HOME": str(tmp_path),
+                "PATH": str(tools),
+                "ALL_PROXY": "http://unwanted.invalid",
+                "NO_PROXY": "*",
+                "FAIL": "",
+                **env,
+            },
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        return result, calls.read_text().splitlines()
+
+    return pem, run
+
+
+@pytest.mark.parametrize("private_ip", [False, True], ids=["service", "private-ip"])
+def test_client_launches_once_with_gateway_trust(client, certificate, private_ip, stack):
+    pem, run = client
+    assert (
+        stack["services"]["client"]["environment"]["WX_DLH_GATEWAY"] == "${WX_DLH_GATEWAY:-proxy}"
+    )
+    address = (
+        stack["services"]["proxy"]["networks"]["default"]["ipv4_address"] if private_ip else "proxy"
+    )
+    result, calls = run(**({"WX_DLH_GATEWAY": address} if private_ip else {}))
+    assert result.returncode == 0, result.stderr
+    proxy = f"http://{address}:8899"
+    assert proxy in calls[0] and "--max-time 2" in calls[0] and "/__wx-dlh/ping" in calls[0]
+    assert any("-A" in line and "C,," in line and "mitmproxy-ca-cert.pem" in line for line in calls)
+    spki = certificate.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
+    expected = base64.b64encode(hashlib.sha256(spki).digest()).decode()
+    launches = [line for line in calls if line.startswith("launch ")]
+    assert launches == [
+        f"launch -- env LD_PRELOAD={pem.parents[1]}/{SHIM} wechat "
+        f"{proxy} {proxy} localhost,127.0.0.1 --ignore-certificate-errors-spki-list={expected}"
+    ]
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "missing",
+        "invalid",
+        "non-ca",
+        "expired",
+        "key",
+        "bundle",
+        "import",
+        "mismatch",
+        "verify",
+        "display",
+        "shim",
+        "loader",
+        "unavailable",
+        "wrong",
+    ],
+)
+def test_client_fails_closed(client, failure):
+    pem, run = client
+    if failure == "missing":
+        pem.unlink()
+    if failure == "invalid":
+        pem.write_bytes(b"not X.509")
+    if failure in ("non-ca", "expired"):
+        pem.write_bytes(invalid_certificate(failure))
+    if failure == "key":
+        pem.write_bytes(pem.read_bytes() + b"-----BEGIN PRIVATE KEY-----\n")
+    if failure == "bundle":
+        pem.write_bytes(pem.read_bytes() * 2)
+    if failure == "shim":
+        (pem.parents[1] / SHIM).unlink()
+    result, calls = run(FAIL=failure)
+    assert result.returncode == 1
+    assert not any(line.startswith("launch ") for line in calls)
+    if failure not in ("import", "mismatch", "verify"):
+        assert not any(line.startswith("trust ") for line in calls)
+    if failure == "non-ca":
+        assert "expected a CA" in result.stderr
+    if failure == "expired":
+        assert "invalid gateway CA" in result.stderr
+    if failure in ("unavailable", "wrong"):
+        assert 1 < len(calls) <= 10
+
+
+@pytest.mark.parametrize("address", ["0.0.0.0", "::", "[::]", "8.8.8.8", "proxy:89", "other"])
+def test_client_rejects_unknown_destination(client, address):
+    _, run = client
+    result, calls = run(WX_DLH_GATEWAY=address)
+    assert result.returncode != 0 and not calls
+
+
+def test_client_and_gateway_build_allowlists(monkeypatch):
+    excluded = [
+        "mitmproxy-ca.pem",
+        "ca/mitmproxy-ca-cert.pem",
+        "auth.key",
+        "wechat.deb",
+        ".env",
+        ".Xauthority",
+        ".xwechat/Cookies",
+        "xwechat_files/login.db",
+        ".pki/nssdb/key4.db",
+        "traffic-test.jsonl",
+        "captures/captures-test.jsonl",
+        "flows-test.mitm",
+        "downloads/clip.mp4",
+        "gateway-ca.py",
+        "wechat-seccomp.json",
+    ]
+    assert not any(
+        test_docker.context_takes(p + name) for p in ("", "scripts/") for name in excluded
+    )
+    rules = (SCRIPTS / ".dockerignore").read_text().splitlines()
+    monkeypatch.setattr(test_docker, "dockerignore", lambda: rules)
+    assert not any(test_docker.context_takes(name) for name in excluded)
+    assert test_docker.allowlisted() == {RECIPE.name, LAUNCH.name, "appex-flags-preload.c"}
+    recipe = RECIPE.read_text()
+    assert "COPY appex-flags-preload.c ." in recipe
+    assert f"-o {SHIM} appex-flags-preload.c -ldl" in recipe
+    assert f"COPY --from=build /build/{SHIM} ." in recipe
+    assert "USER wechat" in recipe and 'ENTRYPOINT ["/bin/bash", "wechat-entrypoint.sh"]' in recipe
+
+
+def test_only_public_ca_is_exported(tmp_path, certificate):
+    export = runpy.run_path(str(SCRIPTS / "gateway-ca.py"))["export_ca"]
+    public = tmp_path / "public"
+    public.mkdir()
+    pem = certificate.public_bytes(Encoding.PEM)
+    key = b"-----BEGIN PRIVATE KEY-----\n"
+    ca.key_path(tmp_path).write_bytes(key + pem)
+    with pytest.raises(FileNotFoundError):
+        export(tmp_path, public)
+    for bad in (b"invalid", pem + key, key + pem, pem * 2):
+        ca.cert_path(tmp_path).write_bytes(bad)
+        with pytest.raises(ValueError):
+            export(tmp_path, public)
+    assert not list(public.iterdir())
+    ca.cert_path(tmp_path).write_bytes(pem)
+    export(tmp_path, public)
+    export(tmp_path, public)
+    assert list(public.iterdir()) == [ca.cert_path(public)]
+    assert ca.cert_path(public).read_bytes() == pem
+    ca.cert_path(public).write_bytes(b"stale")
+    with pytest.raises(ValueError):
+        export(tmp_path, public)
+    ca.cert_path(public).write_bytes(pem)
+    ca.key_path(public).write_bytes(key)
+    with pytest.raises(ValueError):
+        export(tmp_path, public)
+
+
+@pytest.fixture
+def stack():
+    return YAML(typ="safe").load(ROOT / "compose.gateway.yaml")
+
+
+def test_client_seccomp(stack):
+    services = stack["services"]
+    assert services["client"].get("security_opt") == ["seccomp:./scripts/wechat-seccomp.json"]
+    for name in ("proxy", "dashboard"):
+        assert "security_opt" not in services[name]
+    forbidden = {"privileged", "cap_add", "devices", "pid", "ipc", "userns_mode", "network_mode"}
+    for service in services.values():
+        assert forbidden.isdisjoint(service)
+        assert "--no-sandbox" not in str(service)
+    for path in (RECIPE, LAUNCH, SCRIPTS / "appex-flags-preload.c"):
+        assert "--no-sandbox" not in path.read_text()
+
+    profile = json.loads((SCRIPTS / "wechat-seccomp.json").read_text())
+    assert profile["defaultAction"] == "SCMP_ACT_ERRNO"
+    approved = {"names": ["clone", "clone3", "setns", "unshare"], "action": "SCMP_ACT_ALLOW"}
+    assert profile["syscalls"].count(approved) == 1
+    profile["syscalls"].remove(approved)
+    # Docker Engine 29.10.0 default.json with just these four names removed.
+    baseline = json.dumps(profile, sort_keys=True, separators=(",", ":")).encode()
+    assert hashlib.sha256(baseline).hexdigest() == (
+        "15c0aa0d452655cb46739817f7a94797837ff91a08f4df4dd4a6448780bdfcee"
+    )
+
+
+def test_trial_subnet(stack):
+    (config,) = stack["networks"]["default"]["ipam"]["config"]
+    subnet = ip_network(config["subnet"])
+    assert subnet.is_private
+    pools = [ip_network(f"172.{n}.0.0/16") for n in range(17, 32)]
+    assert not any(subnet.overlaps(pool) for pool in [*pools, ip_network("192.168.0.0/16")])
+    assert config == {"subnet": "10.213.26.0/28"}
+    for index, name in enumerate(("proxy", "dashboard", "client"), start=2):
+        network = stack["services"][name]["networks"]["default"]
+        assert network["ipv4_address"] == str(subnet[index])
+
+
+def test_private_mounts_and_services(stack):
+    services = stack["services"]
+    assert set(services) == {"proxy", "dashboard", "client"}
+    proxy_service, dashboard, client = (services[s] for s in ("proxy", "dashboard", "client"))
+    assert proxy_service["build"] == "."
+    assert proxy_service["image"] == dashboard["image"]
+    assert client["build"]["context"] == "./scripts"
+    assert client["build"]["dockerfile"] == RECIPE.name
+    for arg in ("WECHAT_DEB_URL", "WECHAT_DEB_SHA256"):
+        assert client["build"]["args"][arg].startswith(f"${{{arg}:?")
+    assert client["platform"] == "linux/amd64"
+    for service in services.values():
+        assert "restart" not in service
+        assert service["pull_policy"] == "never"
+    assert set(proxy_service["volumes"]) == {
+        "private-ca:/data/ca",
+        "records:/data/captures",
+        "public-ca:/run/gateway-ca",
+        "./scripts/gateway-ca.py:/opt/gateway-ca.py:ro",
+    }
+    assert proxy_service["healthcheck"]["test"] == ["CMD", "python", "/opt/gateway-ca.py"]
+    assert set(dashboard["volumes"]) == {"records:/data/captures:ro", "downloads:/data/downloads"}
+    assert client["depends_on"]["proxy"]["condition"] == "service_healthy"
+    assert set(v for v in client["volumes"] if isinstance(v, str)) == {
+        "public-ca:/opt/gateway-client/ca:ro",
+        "profile:/home/wechat",
+    }
+    ui = [v for v in client["volumes"] if isinstance(v, dict)]
+    assert {v["target"]: v["source"] for v in ui} == {
+        "/tmp/.X11-unix/X90": "/tmp/.X11-unix/X90",
+        "/run/xephyr.auth": "${XDG_RUNTIME_DIR:?use a local session}/${COMPOSE_PROJECT_NAME}.auth",
+    }
+    assert all(v["read_only"] and not v["bind"]["create_host_path"] for v in ui)
+    assert all(not options for options in stack["volumes"].values())
+
+
+@pytest.mark.parametrize("override", ["0.0.0.0", "::", "[::]", "8.8.8.8", "localhost:80", "*"])
+def test_only_fixed_bindings(stack, override, monkeypatch, tmp_path):
+    """Exercise the real CLI parser with hostile legacy settings, stopping before any bind."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "_ensure_ca", lambda path: ca.cert_path(path))
+    settings = {}
+
+    def record_proxy(config, *, addon, options):
+        settings["proxy"] = config
+        assert options["ignore_hosts"] == list(proxy.DEFAULT_IGNORE_HOSTS)
+        assert addon.on_event is None
+        addon.capture_log.append_event(
+            parse_event(
+                '{"kind":"capture","media":[{"url":"https://media.invalid/a","decode_key":"0042"}]}'
+            )
+        )
+        return 0
+
+    def record_dashboard(config):
+        settings["dashboard"] = config
+        with closing(server.Dashboard(config)) as panel:
+            assert panel.find("https://media.invalid/a").decode_key == "0042"
+            assert panel.find("https://media.invalid/unknown") is None
+            assert not panel.jobs()
+        return 0
+
+    monkeypatch.setattr(proxy, "run", record_proxy)
+    monkeypatch.setattr(server, "serve", record_dashboard)
+    services = stack["services"]
+    assert not services["client"].get("ports")
+    for name, port in (("proxy", 8899), ("dashboard", 8080)):
+        service = services[name]
+        assert service["ports"] == [f"127.0.0.1:{port}:{port}"]
+        assert "$" not in str(service)
+        assert service["command"][0] == ("proxy" if name == "proxy" else "serve")
+        with monkeypatch.context() as env:
+            env.setenv("WX_DLH_CAPTURE_DIR", str(tmp_path / "records"))
+            env.delenv("WX_DLH_PROXY_PORT", raising=False)
+            env.delenv("WX_DLH_SERVER_PORT", raising=False)
+            for var in ("WX_DLH_BIND", "WX_DLH_PROXY_HOST", "WX_DLH_SERVER_HOST"):
+                env.setenv(var, override)
+            for key, value in service["environment"].items():
+                env.setenv(key, value)
+            assert service["environment"]["WX_DLH_OUTBOUND_PROXY"] == ""
+            assert cli.main(service["command"]) == 0
+    assert settings["proxy"].proxy_host == "10.213.26.2"
+    assert settings["proxy"].proxy_port == 8899
+    assert settings["dashboard"].server_host == "10.213.26.3"
+    assert settings["dashboard"].server_port == 8080
+    assert settings["dashboard"].proxy_host == "proxy"
+    assert settings["dashboard"].proxy_port == 8899

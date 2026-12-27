@@ -1,0 +1,107 @@
+# Opt in with -f compose.gateway.yaml. Keep the ordinary host-client project separate.
+name: wx-dlh-gateway
+
+x-local: &local
+  init: true
+  pull_policy: never
+  logging:
+    driver: local
+
+services:
+  proxy:
+    <<: *local
+    build: .
+    image: wx-dlh-gateway:local
+    command: ["proxy", "--no-save-flows", "--no-save-pages", "--no-resp-snippet"]
+    environment:
+      WX_DLH_PROXY_HOST: 10.213.26.2
+      WX_DLH_OUTBOUND_PROXY: ""
+    networks:
+      default:
+        ipv4_address: 10.213.26.2
+    ports:
+      - "127.0.0.1:8899:8899"
+    volumes:
+      - private-ca:/data/ca
+      - records:/data/captures
+      - public-ca:/run/gateway-ca
+      - ./scripts/gateway-ca.py:/opt/gateway-ca.py:ro
+    healthcheck:
+      test: ["CMD", "python", "/opt/gateway-ca.py"]
+      interval: 5s
+      timeout: 4s
+      retries: 6
+
+  dashboard:
+    <<: *local
+    image: wx-dlh-gateway:local
+    command: ["serve", "--host", "10.213.26.3", "--proxy-host", "proxy"]
+    environment:
+      WX_DLH_OUTBOUND_PROXY: ""
+    networks:
+      default:
+        ipv4_address: 10.213.26.3
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      proxy:
+        condition: service_healthy
+    volumes:
+      - records:/data/captures:ro
+      - downloads:/data/downloads
+
+  client:
+    <<: *local
+    platform: linux/amd64
+    build:
+      context: ./scripts
+      dockerfile: Dockerfile.wechat
+      args:
+        WECHAT_DEB_URL: ${WECHAT_DEB_URL:?supply the official HTTPS package URL}
+        WECHAT_DEB_SHA256: ${WECHAT_DEB_SHA256:?supply its verified SHA-256 digest}
+        WECHAT_UID: ${WECHAT_UID:-1000}
+    depends_on:
+      proxy:
+        condition: service_healthy
+      dashboard:
+        condition: service_started
+    hostname: wxclient
+    security_opt: ["seccomp:./scripts/wechat-seccomp.json"]
+    shm_size: 512m
+    environment:
+      WX_DLH_GATEWAY: ${WX_DLH_GATEWAY:-proxy}
+      DISPLAY: ":90"
+      XAUTHORITY: /run/xephyr.auth
+      QT_X11_NO_MITSHM: "1"
+    networks:
+      default:
+        ipv4_address: 10.213.26.4
+    volumes:
+      - profile:/home/wechat
+      - public-ca:/opt/gateway-client/ca:ro
+      # Just the nested Xephyr display and its dedicated cookie.
+      - type: bind
+        source: /tmp/.X11-unix/X90
+        target: /tmp/.X11-unix/X90
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${XDG_RUNTIME_DIR:?use a local session}/${COMPOSE_PROJECT_NAME}.auth
+        target: /run/xephyr.auth
+        read_only: true
+        bind:
+          create_host_path: false
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 10.213.26.0/28
+
+volumes:
+  private-ca:
+  public-ca:
+  records:
+  downloads:
+  profile:

@@ -1,0 +1,48 @@
+# Local-only Linux amd64 trial. Build from scripts/, never from a client profile.
+FROM debian:bookworm-slim AS build
+WORKDIR /build
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates curl gcc libc6-dev
+COPY appex-flags-preload.c .
+RUN cc -O2 -fPIC -shared -o libwx-dlh-appex-flags.so appex-flags-preload.c -ldl
+
+# Accept only direct official links and an independently checked digest. No redirects.
+ARG WECHAT_DEB_URL
+ARG WECHAT_DEB_SHA256
+RUN set -eu; \
+    case "$WECHAT_DEB_URL" in \
+      https://dldir1.qq.com/weixin/*.deb|https://dldir1v6.qq.com/weixin/*.deb) ;; \
+      *) exit 1 ;; \
+    esac; \
+    test "${#WECHAT_DEB_SHA256}" = 64; \
+    printf '%s\n' "$WECHAT_DEB_SHA256" | grep -Eq '^[0-9A-Fa-f]{64}$'; \
+    curl --fail --silent --show-error --globoff --output wechat.deb "$WECHAT_DEB_URL"; \
+    printf '%s  wechat.deb\n' "$WECHAT_DEB_SHA256" | sha256sum --check -
+
+FROM debian:bookworm-slim
+ENV PATH=$PATH:/opt/wechat
+COPY --from=build /build/wechat.deb /tmp/wechat.deb
+RUN test "$(dpkg-deb -f /tmp/wechat.deb Architecture)" = amd64 \
+    && test "$(dpkg-deb -f /tmp/wechat.deb Package)" = wechat \
+    && apt-get update && apt-get install -y --no-install-recommends \
+       /tmp/wechat.deb ca-certificates curl openssl libnss3-tools \
+       dbus-daemon openbox x11-utils fonts-noto-cjk libgl1-mesa-dri libgl1 libegl1 libopengl0 \
+       libasound2 libatk-bridge2.0-0 libatomic1 libgbm1 libgtk-3-0 libpulse0 libxss1 \
+       libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 \
+       libxcb-render-util0 libxcb-xinerama0 libxkbcommon-x11-0 \
+    && command -v wechat \
+    && rm /tmp/wechat.deb && rm -rf /var/lib/apt/lists/*
+
+# The disposable nested display's authority file is readable only by its owner.
+ARG WECHAT_UID=1000
+RUN useradd --create-home --uid "$WECHAT_UID" wechat
+ENV HOME=/home/wechat LANG=C.UTF-8
+WORKDIR /opt/gateway-client
+COPY --from=build /build/libwx-dlh-appex-flags.so .
+COPY wechat-entrypoint.sh .
+RUN chmod 0555 wechat-entrypoint.sh libwx-dlh-appex-flags.so
+USER wechat
+RUN set -eu; \
+    libs=$(ldd /opt/wechat/wechat /opt/wechat/RadiumWMPF/runtime/WeChatAppEx); \
+    case "$libs" in *"not found"*) echo "$libs" >&2; exit 1 ;; esac
+ENTRYPOINT ["/bin/bash", "wechat-entrypoint.sh"]
