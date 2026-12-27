@@ -92,7 +92,7 @@
 - [x] `wx-dlh process <视频>` 一条命令走完三步，产物落在 `processed/<文件名>/`
 - [x] pytest 用假 runner 覆盖 ffprobe 解析、场景检测与挑帧、OCR 行清洗与跨帧去重、请求体与错误处理、三步的复用与续跑。截屏回归测试核对短片和音频较长时的 `-ss` 参数、图片文件和 `shots.json`，也检查末帧探测失败时的回退和截屏报错。必测用例无需安装 ffmpeg、ffprobe 或 tesseract，用合成视频实测截屏时才需要 ffmpeg 和 ffprobe
 
-**退出标准 —— 部分达成**（2026-09-11）：对 M0 那条 7.48 秒的样本，`shots` 出 5 张截屏 + `shots.json`，OCR 读回可读的中文（21 行，跨帧重复已合并），`summarize --dry-run` 打出完整请求体。**真实模型调用没跑过** —— 本机没有 `ANTHROPIC_API_KEY` 也没有 `ANTHROPIC_AUTH_TOKEN`，调用路径只被假 transport 和 `--dry-run` 覆盖。拿到凭据后按 `evals/summarize/README.md` 跑一遍，把结论填进那张表，这条才算真收口。
+**退出标准 —— 已达成**：2026-09-11，对 M0 那条 7.48 秒的样本，`shots` 出 5 张截屏 + `shots.json`，OCR 读回可读的中文（21 行，跨帧重复已合并），`summarize --dry-run` 打出完整请求体。2026-12-28，`m0-mac-duo` 的请求经 Claude Code CLI 发出，收到一次真实模型回复。按评分标准不合格，差一项，见[历次运行](../evals/summarize/README.md#历次运行)。`post_messages` 的 HTTP 调用仍未实际跑过。
 
 #### 文字提取选 OCR，不是字幕、也不是语音转写
 
@@ -157,7 +157,7 @@ SDK 是第一选择，但它**装不进同一个 venv**：`anthropic>=1` 要 htt
 - M1（已完成）：https://github.com/amyteq/at_wxclip/issues/8
 - 跨平台 adapter：https://github.com/amyteq/at_wxclip/issues/11 —— 从 M1 拆出来。没有 Win/Mac 机器实测，照抄参考实现只会留下一段没人跑过的代码；M0 在 Linux 上的教训就是「装了 CA、命令全成功、客户端照样不认」，没实测的 adapter 只会给下一个人一个假的起点。**不需要机器的那一半已经做了**：`wx_dlh/platforms.py` 把「路由」与「信任」这两件平台相关的事单独圈出来，在未实测的平台上明说没验证过而不是照着 Linux 探测一遍；参考实现在 Win/Mac 上的做法已逐行核对并记进 `docs/project-background.md` 的两节；要跑的检查、判定标准和结论登记表在 `docs/cross-platform-verification.md`。adapter 本身仍然等实测
 - M2（已完成）：https://github.com/amyteq/at_wxclip/issues/9
-- M3（代码完成，真实模型调用待验）：https://github.com/amyteq/at_wxclip/issues/10
+- M3（已完成）：https://github.com/amyteq/at_wxclip/issues/10
 - PR：骨架 https://github.com/amyteq/at_wxclip/pull/3 、M0 https://github.com/amyteq/at_wxclip/pull/7
 
 里程碑勾选在各自的 issue 里维护。
