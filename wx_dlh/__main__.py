@@ -694,7 +694,12 @@ def _log_entries(capture_dir: Path) -> tuple[Path, list[pipeline.CaptureRow]]:
     log = pipeline.newest_capture_log(capture_dir)
     if log is None:
         raise FileNotFoundError(f"no captures-*.jsonl under {capture_dir} - run `wx-dlh proxy`")
-    return log, list(pipeline.capture_rows(pipeline.read_capture_log(log)))
+    try:
+        records = pipeline.read_capture_log(log)
+    except OSError as exc:
+        reason = exc.strerror or str(exc) or type(exc).__name__
+        raise OSError(f"cannot read capture log {log}: {reason}") from exc
+    return log, list(pipeline.capture_rows(records))
 
 
 def cmd_download(args: argparse.Namespace) -> int:
@@ -704,7 +709,7 @@ def cmd_download(args: argparse.Namespace) -> int:
             return _fail("give a url or --from-capture, not both")
         try:
             log, entries = _log_entries(args.capture_dir)
-        except FileNotFoundError as exc:
+        except OSError as exc:
             return _fail(str(exc))
         if args.list:
             print(f"{len(entries)} media entries with a decode_key in {log}")

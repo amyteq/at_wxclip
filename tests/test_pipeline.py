@@ -331,6 +331,25 @@ def test_a_half_written_log_line_is_skipped_not_fatal(tmp_path):
     assert len(read_capture_log(log)) == 1
 
 
+def test_capture_log_keeps_the_record_before_a_truncated_utf8_character(tmp_path):
+    log = tmp_path / "captures-1.jsonl"
+    first = {"media": [media_payload(0)]}
+    log.write_bytes(json.dumps(first).encode() + b'\n{"description":"' + "汉".encode()[:2])
+    assert read_capture_log(log) == [first]
+
+
+def test_capture_log_skips_only_damaged_and_non_object_lines(tmp_path):
+    log = tmp_path / "captures-1.jsonl"
+    first = {"media": [media_payload(0) | {"description": "汉字"}]}
+    second = {"media": [media_payload(0) | {"url_token": "?second"}]}
+    log.write_bytes(
+        json.dumps(first, ensure_ascii=False).encode()
+        + b'\n{"description":"bad \xff byte"}\n{broken\n\n[]\n'
+        + json.dumps(second).encode()
+    )
+    assert read_capture_log(log) == [first, second]
+
+
 def test_media_from_log_keeps_only_entries_that_can_be_downloaded(tmp_path):
     records = [
         {"media": [media_payload(0), media_payload(1, key="1.2e+19")]},

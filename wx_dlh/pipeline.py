@@ -188,9 +188,13 @@ def capture_logs(capture_dir: Path, name: str = "captures") -> list[Path]:
 
     The CLI numbers only the newest log. Titles can come from any log.
     """
-    return sorted(
-        Path(capture_dir).glob(f"{name}-*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True
-    )
+    mtimes = {}
+    for path in Path(capture_dir).glob(f"{name}-*.jsonl"):
+        try:
+            mtimes[path] = path.stat().st_mtime
+        except FileNotFoundError:  # Removed between directory listing and stat.
+            continue
+    return sorted(mtimes, key=mtimes.__getitem__, reverse=True)
 
 
 def newest_capture_log(capture_dir: Path, name: str = "captures") -> Path | None:
@@ -200,17 +204,18 @@ def newest_capture_log(capture_dir: Path, name: str = "captures") -> Path | None
 
 
 def read_capture_log(path: Path) -> list[dict]:
-    """Parse a capture log, skipping lines a crash left half-written."""
+    """Skip damaged UTF-8 or JSON lines and let the caller handle file errors."""
     records = []
-    for line in Path(path).read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        try:
-            record = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(record, dict):
-            records.append(record)
+    with Path(path).open("rb") as stream:
+        for line in stream:
+            if not line.strip():
+                continue
+            try:
+                record = json.loads(line.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            if isinstance(record, dict):
+                records.append(record)
     return records
 
 
@@ -267,9 +272,13 @@ def capture_rows(records: Iterable[dict], *, only_valid: bool = True) -> Iterato
 
 
 def _recent_rows(capture_dir: Path) -> Iterator[CaptureRow]:
-    """Newest logs and events first, preserving feed order inside each event."""
+    """Newest readable logs and events first, preserving feed order inside each event."""
     for log in capture_logs(capture_dir):
-        for row in capture_rows(reversed(read_capture_log(log)), only_valid=False):
+        try:
+            records = read_capture_log(log)
+        except OSError:
+            continue
+        for row in capture_rows(reversed(records), only_valid=False):
             if row.media.url:
                 yield row
 

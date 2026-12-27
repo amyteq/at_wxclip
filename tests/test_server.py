@@ -61,6 +61,17 @@ def write_log(directory: Path, name: str, media: list[dict], *, mtime: float | N
     return log
 
 
+def fail_log_operation(monkeypatch, log, operation, error):
+    original = getattr(Path, operation)
+
+    def fail_for_log(path, *args, **kwargs):
+        if path == log:
+            raise error(str(path))
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, operation, fail_for_log)
+
+
 class Recorder:
     """Stands in for downloader.download and remembers what it was asked for."""
 
@@ -192,6 +203,38 @@ def dashboard(settings, monkeypatch):
     monkeypatch.setattr("wx_dlh.server.port_open", lambda host, port: False)
     with closing(Dashboard(settings, download=Recorder(), echo=lambda line: None)) as dashboard:
         yield dashboard
+
+
+@pytest.mark.parametrize(
+    ("operation", "error"), [("open", PermissionError), ("stat", FileNotFoundError)]
+)
+def test_dashboard_skips_unavailable_capture_log_and_reads_completed_append(
+    captures, dashboard, monkeypatch, operation, error
+):
+    a, b, c = media_payload(0), media_payload(1), media_payload(2)
+    write_log(captures, "captures-older.jsonl", [b], mtime=1)
+    middle = write_log(captures, "captures-middle.jsonl", [media_payload(3)], mtime=2)
+    newest = write_log(captures, "captures-newest.jsonl", [a])
+    record = {"media": [c | {"description": "汉"}]}
+    line = json.dumps(record, ensure_ascii=False).encode() + b"\n"
+    cut = line.index("汉".encode()) + 2
+    with newest.open("ab") as stream:
+        stream.write(line[:cut])
+    os.utime(newest, (3, 3))
+    fail_log_operation(monkeypatch, middle, operation, error)
+
+    assert [row["url"] for row in dashboard.state()["media"]] == [a["url"], b["url"]]
+    with newest.open("ab") as stream:
+        stream.write(line[cut:])
+    assert [row["url"] for row in dashboard.state()["media"]] == [c["url"], a["url"], b["url"]]
+
+
+def test_dashboard_has_no_media_when_the_only_capture_log_is_unreadable(
+    captures, dashboard, monkeypatch
+):
+    log = write_log(captures, "captures-1.jsonl", [media_payload(0)])
+    fail_log_operation(monkeypatch, log, "open", PermissionError)
+    assert dashboard.state()["media"] == []
 
 
 @pytest.fixture
@@ -455,6 +498,38 @@ def test_cli_borrows_an_older_title_without_adding_indices(settings, cli_recorde
         [latest] = dashboard.media()
         assert (latest.description, latest.nickname) == ("", "author")
         assert dashboard.media_json(latest)["downloaded"] is True
+
+
+@pytest.mark.parametrize(
+    ("problem", "older_title"),
+    [("damaged", ""), ("denied", ""), ("missing", ""), ("denied", "older title")],
+)
+def test_cli_skips_bad_capture_log_when_looking_for_a_title(
+    captures, cli_recorder, capsys, monkeypatch, problem, older_title
+):
+    if older_title:
+        page = media_payload(0, size=100, token="?page") | {"description": older_title}
+        write_log(captures, "captures-older.jsonl", [page], mtime=1)
+    unreadable = media_payload(0) | {"description": "unavailable"}
+    middle = write_log(captures, "captures-middle.jsonl", [unreadable])
+    if problem == "damaged":
+        middle.write_bytes(middle.read_bytes().replace(b"unavailable", b"bad\xff"))
+    else:
+        error = PermissionError if problem == "denied" else FileNotFoundError
+        fail_log_operation(monkeypatch, middle, "open", error)
+    os.utime(middle, (2, 2))
+    selected = media_payload(0, key=BIG_KEY, size=200, token="?selected")
+    write_log(captures, "captures-newest.jsonl", [selected], mtime=3)
+
+    assert main(["download", "--list"]) == 0
+    header, row = capsys.readouterr().out.splitlines()
+    assert header.startswith("1 media entries") and BIG_KEY in row
+    assert main(["download", "--from-capture"]) == 0
+    [call] = cli_recorder.calls
+    assert call["url"] == selected["url"] + "?selected"
+    assert call["decode_key"] == BIG_KEY
+    assert call["expected_size"] == 200
+    assert call["dest"].name == suggest_filename(selected["url"], description=older_title)
 
 
 def test_cli_does_not_borrow_a_title_across_hosts(settings, cli_recorder):
