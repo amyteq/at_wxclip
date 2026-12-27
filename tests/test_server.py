@@ -20,6 +20,8 @@ from pathlib import Path
 
 import pytest
 
+from wx_dlh import downloader
+from wx_dlh.__main__ import main
 from wx_dlh.capture import CaptureLog
 from wx_dlh.config import Settings
 from wx_dlh.downloader import DownloadResult, suggest_filename
@@ -386,6 +388,123 @@ def test_a_worker_capture_keeps_the_title_the_page_reported(panel, captures):
     live.post("/api/download", {"url": entry["url"]})
     live.wait_for("done")
     assert live.recorder.calls[0]["url"].endswith("&token=new")
+
+
+# -- CLI downloads seen by the in-process dashboard --------------------------------------
+
+
+@pytest.fixture
+def cli_recorder(settings, monkeypatch):
+    recorder = Recorder()
+    monkeypatch.setattr(downloader, "download", recorder)
+    monkeypatch.setenv("WX_DLH_CAPTURE_DIR", str(settings.capture_dir))
+    monkeypatch.setenv("WX_DLH_DOWNLOAD_DIR", str(settings.download_dir))
+    return recorder
+
+
+def append_capture(log, media):
+    with log.open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps({"kind": "capture", "media": [media]}) + "\n")
+
+
+@pytest.mark.parametrize("title_first", [True, False], ids=["title-first", "title-last"])
+@pytest.mark.parametrize("index", [0, 1])
+def test_cli_and_dashboard_share_capture_title(settings, cli_recorder, title_first, index):
+    page = media_payload(0, key=BIG_KEY, size=100, token="?page") | {
+        "description": "a clip",
+        "nickname": "author",
+    }
+    worker = media_payload(0, size=200, token="?worker")
+    rows = [page, worker] if title_first else [worker, page]
+    log = write_log(settings.capture_dir, "captures-1.jsonl", [rows[0]])
+    append_capture(log, rows[1])
+
+    assert main(["download", "--from-capture", "--index", str(index)]) == 0
+    [call] = cli_recorder.calls
+    selected = rows[index]
+    assert call["url"] == selected["url"] + selected["url_token"]
+    assert call["decode_key"] == selected["decode_key"]
+    assert call["expected_size"] == selected["file_size"]
+    assert call["dest"] == settings.download_dir / "a-clip-9d3e780a4d.mp4"
+
+    with closing(Dashboard(settings)) as dashboard:
+        [latest] = dashboard.media()
+        assert latest.download_url == rows[1]["url"] + rows[1]["url_token"]
+        assert latest.decode_key == rows[1]["decode_key"]
+        assert latest.file_size == rows[1]["file_size"]
+        assert (latest.description, latest.nickname) == ("a clip", "author")
+        entry = dashboard.media_json(latest)
+        assert entry["name"] == call["dest"].name
+        assert entry["downloaded"] is True
+
+
+def test_cli_borrows_an_older_title_without_adding_indices(settings, cli_recorder, capsys):
+    # Even a row with an unusable key can supply a title. Keep feed order within the event.
+    first = media_payload(0, key="bad") | {"nickname": "author"}
+    second = media_payload(0) | {"description": "later in feed"}
+    write_log(settings.capture_dir, "captures-2.jsonl", [first, second], mtime=1)
+    write_log(settings.capture_dir, "captures-1.jsonl", [media_payload(0, key=BIG_KEY)], mtime=2)
+
+    assert main(["download", "--from-capture", "--index", "1"]) == 1
+    assert "holds 1 entries" in capsys.readouterr().err
+    assert main(["download", "--from-capture", "--index", "0"]) == 0
+    [call] = cli_recorder.calls
+    assert call["decode_key"] == BIG_KEY
+    assert call["dest"].name == "author-9d3e780a4d.mp4"
+    with closing(Dashboard(settings)) as dashboard:
+        [latest] = dashboard.media()
+        assert (latest.description, latest.nickname) == ("", "author")
+        assert dashboard.media_json(latest)["downloaded"] is True
+
+
+def test_cli_does_not_borrow_a_title_across_hosts(settings, cli_recorder):
+    other = media_payload(0) | {"url": "https://other.example/251/clip0", "description": "other"}
+    write_log(settings.capture_dir, "captures-1.jsonl", [media_payload(0), other])
+    assert main(["download", "--from-capture"]) == 0
+    [call] = cli_recorder.calls
+    assert call["dest"].name == "video-9d3e780a4d.mp4"
+    with closing(Dashboard(settings)) as dashboard:
+        first, second = dashboard.media()
+        assert dashboard.media_json(first)["downloaded"] is True
+        assert dashboard.media_json(second)["downloaded"] is False
+
+
+def test_late_title_preserves_the_old_file(settings, cli_recorder):
+    log = write_log(settings.capture_dir, "captures-1.jsonl", [media_payload(0)])
+    old = settings.download_dir / "video-9d3e780a4d.mp4"
+    old.parent.mkdir()
+    old.write_bytes(b"original")
+    with closing(Dashboard(settings)) as dashboard:
+        [initial] = dashboard.media()
+        assert dashboard.media_json(initial)["downloaded"] is True
+
+        append_capture(log, media_payload(0) | {"description": "new title"})
+        [latest] = dashboard.media()
+        entry = dashboard.media_json(latest)
+        assert entry["name"] == "new-title-9d3e780a4d.mp4"
+        assert entry["downloaded"] is False
+        assert [file["name"] for file in dashboard.downloads()] == [old.name]
+
+        assert main(["download", "--from-capture", "--index", "0"]) == 0
+        [latest] = dashboard.media()
+        assert dashboard.media_json(latest)["downloaded"] is True
+        assert {file["name"] for file in dashboard.downloads()} == {old.name, entry["name"]}
+        assert old.read_bytes() == b"original"
+
+
+def test_cli_keeps_the_selected_title_and_explicit_output(settings, cli_recorder):
+    selected = media_payload(0) | {"nickname": "selected"}
+    log = write_log(settings.capture_dir, "captures-1.jsonl", [selected])
+    append_capture(log, media_payload(0) | {"description": "recent"})
+    append_capture(log, media_payload(0))
+    explicit = settings.download_dir / "named.mp4"
+    assert main(["download", "--from-capture", "--index", "0"]) == 0
+    assert main(["download", "--from-capture", "--index", "2", "--out", str(explicit)]) == 0
+    assert main(["download", selected["url"], "--key", KEY]) == 0
+    titled, named, direct = cli_recorder.calls
+    assert titled["dest"].name == "selected-9d3e780a4d.mp4"
+    assert named["dest"] == explicit
+    assert direct["dest"].name == "video-9d3e780a4d.mp4"
 
 
 def test_the_page_and_its_script_are_served_with_a_charset(panel):

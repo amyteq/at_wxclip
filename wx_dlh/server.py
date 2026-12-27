@@ -34,7 +34,7 @@ import socket
 import threading
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -198,21 +198,7 @@ class Dashboard:
 
         The decrypt worker knows no titles, so its entry takes them from the page's one.
         """
-        out: dict[str, pipeline.CaptureRow] = {}
-        for log in pipeline.capture_logs(self.settings.capture_dir):
-            records = reversed(pipeline.read_capture_log(log))
-            for row in pipeline.capture_rows(records, only_valid=False):
-                media = row.media
-                if not media.url:
-                    continue
-                newest = out.get(media.url)
-                if newest is None:
-                    out[media.url] = row
-                elif not (newest.media.description or newest.media.nickname):
-                    newest.media = replace(
-                        newest.media, description=media.description, nickname=media.nickname
-                    )
-        return list(out.values())
+        return pipeline.latest_rows(self.settings.capture_dir)
 
     def media(self) -> list[Media]:
         return [row.media for row in self._media_rows()]
