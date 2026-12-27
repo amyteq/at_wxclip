@@ -11,7 +11,7 @@
 
 原生安装请看 [Windows](#windows) 或 [macOS](#macos) 的操作步骤。两个平台都在微信内手动设置代理，无需修改系统代理。1.0.0 不提供自动设置代理的功能。设置完成后，按下面的清单逐项验证。
 
-## 为什么是清单先于代码
+## 为什么要看客户端侧的证据
 
 M0 在 Linux 上的教训：`update-ca-trust` 成功、`certutil` 成功、证书确实躺在那个路径上，客户端照样报 `tls alert certificate unknown`。真正的原因要到进程的 `/proc/<pid>/maps` 里才照得出来（Flatpak 沙箱不挂载 `$HOME/.pki`；webview 的根证书编译在 `WeChatAppEx` 二进制里）。
 
@@ -23,10 +23,10 @@ M0 在 Linux 上的教训：`update-ca-trust` 成功、`certutil` 成功、证�
 
 装 CA 前先按主机名看第 1 关。`kind=tls_failed_client` 表示 TLS 握手中断，即使没有 `path` 也能说明请求到了代理。单凭这条记录无法判断客户端类型或中断原因。装好 CA、重启微信后再打开视频号，四关和最后的播放结果都看这一次。
 
-**第 2 关先选表，再看目标主机是否恢复。** 只读重启微信后这次打开视频号时追加到 `captures/traffic-*.jsonl` 的记录，按行序看。旧日志若把 `host` 写成 `('res.wx.qq.com', 443)`，就按元组里的域名 `res.wx.qq.com` 归组。
+**先选表，第 2 到第 4 关都用这张表。第 2 关再看目标主机是否恢复。** 只读重启微信后这次打开视频号时追加到 `captures/traffic-*.jsonl` 的记录，按行序看。旧日志若把 `host` 写成 `('res.wx.qq.com', 443)`，就按元组里的域名 `res.wx.qq.com` 归组。
 
 - 网页表的目标主机是 `channels.weixin.qq.com`。本次该主机返回过 `text/html`（可带字符集）就用网页表，即使同时看到了 liteapp 的解密脚本。
-- 本次 `channels.weixin.qq.com` 没有返回 HTML 时，用 liteapp 表，目标主机是 `res.wx.qq.com`。网页主机的中断不影响 liteapp 的通过结论，脚本响应也不能证明网页主机已恢复。
+- 本次 `channels.weixin.qq.com` 没有返回 HTML 时，用 liteapp 表，目标主机是 `res.wx.qq.com`。有符合 liteapp 表第 2 关的脚本响应，就在登记表里填 liteapp。网页主机的中断不影响 liteapp 的通过结论，脚本响应也不能证明网页主机已恢复。
 
 目标主机没有握手中断时，找到一条符合所选表第 2 关的响应就通过。目标主机有过中断时，在它**最后一次中断后**找到合格响应就通过，否则失败，请检查微信是否信任代理的 CA。成功后又中断，仍需新的合格响应。其他主机或另一次打开视频号时的响应都不算。
 
@@ -56,16 +56,17 @@ M0 在 Linux 上的教训：`update-ca-trust` 成功、`certutil` 成功、证�
 
 看这些记录时注意：
 
-- 微信会预加载，没点开的视频也会被抓到；记录里没有标题和作者，文件名是 `video-<摘要>.mp4`。要拿画面核对是哪一条，别默认第 0 条。
+- 微信会预加载，没点开的视频也会被抓到。有的预加载只请求视频开头，没有 `capture` 事件，点开后才有；记录里没有标题和作者，文件名是 `video-<摘要>.mp4`。要拿画面核对是哪一条，别默认第 0 条。
 - 每次打开视频号会起好几个 Worker，各发一条 `probe`，条数多不是问题。
 - 重启 `wx-dlh proxy` 或 `wx-dlh capture` 后，关掉视频号再打开。每个 Worker 只在启动时发一次 `probe`，同一个视频也只报一次。
 - 每条 `capture` 只有一个视频，所以 `wx-dlh capture --index` 大于 0 时抓不到它们；`wx-dlh download --from-capture --index` 数的是整份日志，不受影响。
 
 ### 收尾
 
-两种客户端都在四关通过后下载这次抓到的视频。把示例中的 `0` 换成目标视频的序号。
+两种客户端都在四关通过后下载这次抓到的视频。先列出视频和序号，序号从 0 开始，再把第二条命令中的 `0` 换成目标视频的序号。liteapp 抓到的视频没有标题，下载后要看画面核对。下载命令打印的是相对路径，从运行命令的目录算起。
 
 ```sh
+wx-dlh download --list
 wx-dlh download --from-capture --index 0
 ```
 
@@ -139,7 +140,7 @@ HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings
 1. **应用内代理对微信主进程生效吗？** 从托盘退出并重新打开微信后，主进程的请求有没有到达代理？
 2. **换机器或微信版本后，视频号的请求仍经过代理吗？** 只看到主进程的请求还不够，按第 1 关检查视频号的流量。
 3. **视频号 webview 是什么内核？** Windows 上用的是 XWeb / RadiumWMPF 还是系统 WebView2？
-4. **webview 查不查系统信任库？** Linux 上**不查**（根证书编译在二进制里），所以只能用 `--ignore-certificate-errors-spki-list`。参考实现在 Windows 上能成，说明那里的内核大概率查系统库 ——**但这是推断，不是实测，必须在机器上确认**。不成立的话就要找 Windows 上等价的「给 webview 加 Chromium switch」的办法，LD_PRELOAD 那招在 Windows 上不存在。
+4. **webview 查不查系统信任库？** Linux 上**不查**（根证书编译在二进制里），所以只能用 `--ignore-certificate-errors-spki-list`。Windows 上**查**：2026-12-27 的实测把证书装进 `LocalMachine\Root`，没加任何启动参数，视频号的 HTTPS 请求就能解密。只装进默认的 `CurrentUser\Root` 是否够用，还没有测过。
 5. **mmtls 的 host 是哪一半？** Linux 上是 `*.wechat.com`，参考实现按的是 `*.weixin.qq.com`。代理默认不 MITM `(long|short|minorshort|dns).(wechat.com|weixin.qq.com)`，两边都盖住了，但 `captures/traffic-*.jsonl` 里 host 异常稀少的话要回头看这条（`--ignore-host` 可改）。
 6. **`err_msg` 与 `decode_key` 的形态。** 参考实现的注释说 Windows 是 `H5ExtTransfer:ok`；Linux 实测是「api 名同 macOS（`finderH5ExtTransfer`）、`err_msg` 同 Windows」的混血。`decode_key` 在 Linux 上是**带引号、8–10 位**，参考实现样本里是 20 位。两样都记下来，脱敏后进 `evals/`。
 
@@ -227,22 +228,22 @@ sudo security add-trusted-cert -d -r trustRoot \
 
 | | Windows | macOS |
 |---|---|---|
-| 验证日期 / 验证人 | | |
-| WeChat 版本 | | |
-| OS 版本（含架构） | | |
-| 1 路由：主进程 | | |
-| 1 路由：webview | | |
-| 2 信任：主进程 | | |
-| 2 信任：webview | | |
-| 视频号页面：网页还是 liteapp | | |
-| 3 注入：`hook` 事件的 `has_invoke`，liteapp 看 `probe` 的 `worker` | | |
-| 4 `decode_key` 到手 | | |
-| 端到端可播放文件 | | |
-| webview 内核与版本 | | |
-| webview 查不查系统信任库 | | |
-| mmtls host 是哪一半 | | |
-| api 名 / `err_msg` | | |
-| `decode_key` 位数 / 带不带引号 | | |
+| 验证日期 / 验证人 | 2026-12-27，机主操作微信 | |
+| WeChat 版本 | 4.1.15.12 | |
+| OS 版本（含架构） | Windows 11 Pro 10.0.26100，x64 | |
+| 1 路由：主进程 | ✅ | |
+| 1 路由：webview | ✅ 只在微信里设代理 | |
+| 2 信任：主进程 | 未单独核对 | |
+| 2 信任：webview | ✅ 证书在 `LocalMachine\Root` | |
+| 视频号页面：网页还是 liteapp | liteapp | |
+| 3 注入：`hook` 事件的 `has_invoke`，liteapp 看 `probe` 的 `worker` | ✅ `worker` 为 `true` | |
+| 4 `decode_key` 到手 | ✅ 3 条 | |
+| 端到端可播放文件 | ✅ H.264 和 AAC，机主确认有画面和声音 | |
+| webview 内核与版本 | `WeChatAppEx`，版本未记录 | |
+| webview 查不查系统信任库 | 查 | |
+| mmtls host 是哪一半 | 未核对 | |
+| api 名 / `err_msg` | `decrypt-worker:CUT`，`err_msg` 为空 | |
+| `decode_key` 位数 / 带不带引号 | 9–10 位，字符串 | |
 
 ## 参考
 

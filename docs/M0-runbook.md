@@ -134,7 +134,7 @@ jq -r 'select(.kind=="flow") | .host' captures/traffic-*.jsonl | sort | uniq -c 
 
 | 现象 | 结论 / 下一步 |
 |------|---------------|
-| 终端出现 `TLS refused by the client` / webview 弹「您的连接不是私密连接」 | 客户端**已经在走代理**了，只是不认这张 CA。webview 的话看第 3.4 节（装 CA 没用，要那个 spki switch，并确认参数真的进了进程 cmdline）；主进程的话回到第 1 步，注意 `--persist=.pki` |
+| 终端出现 `TLS refused by the client` / webview 弹「您的连接不是私密连接」 | 同一主机随后恢复时可以忽略。没有恢复，说明客户端**已经在走代理**了，只是不认这张 CA。webview 的话看第 3.4 节（装 CA 没用，要那个 spki switch，并确认参数真的进了进程 cmdline）；主进程的话回到第 1 步，注意 `--persist=.pki` |
 | `traffic-*.jsonl` 里完全没有 `channels.weixin.qq.com` | webview 没走代理 —— 第一轮就是这个，用第 3 节的环境变量重启；也可以直接看 WeChat 自己的记录确认它到底开了什么页面：`sqlite3 ~/.var/app/com.tencent.WeChat/.xwechat/radium/web/profiles/multitab_*/History 'select url from urls order by last_visit_time desc limit 5'` |
 | 有 `channels.weixin.qq.com` 的 HTML + `injected: true` | 注入点成立，看 `captures-*.jsonl` 里的 `probe` |
 | `probe` 的 `has_bridge` 为 `true`、随后有 `hook` | **注入路线在 Linux 上成立** |

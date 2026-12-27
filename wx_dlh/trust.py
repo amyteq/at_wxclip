@@ -693,8 +693,8 @@ AFTER_INSTALL: dict[str, tuple[str, ...]] = {
         "note which process connects (lsof -nP -iTCP:8899) and report it there.",
     ),
     "windows": (
-        "Quit WeChat completely (tray -> 退出) and open it again. Not yet verified with",
-        "a real WeChat on Windows (issue #11).",
+        "Quit WeChat completely (tray -> 退出) and open it again. Tested with a real WeChat",
+        "only with the certificate in LocalMachine\\Root (--system), see issue #11.",
     ),
 }
 

@@ -64,15 +64,14 @@ def wsl(monkeypatch):
 
 
 def test_wsl_is_the_windows_host_it_routes_to(wsl):
-    """`sys.platform` says linux and WeChat is not there - it runs on the host, whose
-    routing is unimplemented and whose certificate store nothing has watched work. Calling
-    that a verified Linux machine suppresses the one warning this module exists to print."""
+    """`sys.platform` says linux and WeChat is not there - it runs on the host. Windows was
+    verified with wx-dlh on Windows itself, so from WSL the warning still has to come."""
     assert platforms.current() == platforms.WINDOWS
     assert platforms.is_verified() is False
     line = platforms.status_line()
     assert "NOT verified" in line
     assert "WSL" in line  # "Windows" from a Linux shell, unexplained, looks like a bug
-    assert "not verified on Windows" in platforms.unsupported_note()
+    assert "not verified on Windows from WSL" in platforms.unsupported_note()
 
 
 def test_an_explicit_platform_is_still_taken_at_face_value_under_wsl(wsl):
@@ -93,13 +92,13 @@ def test_support_is_none_for_a_platform_nobody_considered():
     assert platforms.support("freebsd13") is None
 
 
-def test_only_linux_is_verified():
-    """The whole boundary rests on this: Linux was carried end to end in M0, and nothing
-    else has been. Flipping one of these to True is the last step of issue #11, after a
-    real client on that platform has been driven through the proxy - not before."""
+def test_linux_and_windows_are_verified_and_macos_is_not():
+    """The whole boundary rests on this: Linux was carried end to end in M0 and Windows in
+    issue #11. macOS flips after a real client there has been driven through the proxy - not
+    before."""
     assert platforms.is_verified("linux") is True
     assert platforms.is_verified("darwin") is False
-    assert platforms.is_verified("win32") is False
+    assert platforms.is_verified("win32") is True
     assert platforms.is_verified("freebsd13") is False
 
 
@@ -111,7 +110,7 @@ def test_every_known_platform_says_how_routing_and_trust_would_work():
         assert known.doc.strip()
 
 
-def test_unverified_platforms_point_at_the_playbook_not_at_the_linux_steps():
+def test_other_platforms_point_at_the_playbook_not_at_the_linux_steps():
     for name in (platforms.MACOS, platforms.WINDOWS):
         assert platforms.SUPPORT[name].doc == platforms.PLAYBOOK
     assert platforms.SUPPORT[platforms.LINUX].doc == "docs/M0-runbook.md"
@@ -119,23 +118,23 @@ def test_unverified_platforms_point_at_the_playbook_not_at_the_linux_steps():
 
 def test_status_line_marks_the_unverified_platforms_and_names_the_issue():
     assert "NOT verified" in platforms.status_line("darwin")
-    assert "#11" in platforms.status_line("win32")
-    assert "NOT verified" not in platforms.status_line("linux")
+    assert "#11" in platforms.status_line("darwin")
+    for verified in ("linux", "win32"):
+        assert "NOT verified" not in platforms.status_line(verified)
 
 
-@pytest.mark.parametrize("raw", ["darwin", "win32"])
-def test_trust_points_at_the_command_routing_still_has_none(raw):
+def test_trust_points_at_the_command_routing_still_has_none():
     """#23 gave trust-ca.sh the macOS keychain and the Windows certificate store and #28
     ported it to `wx-dlh ca --install`; nothing has done the same for routing. Neither
     changes `verified`."""
-    known = platforms.support(raw)
+    known = platforms.support("darwin")
     assert platforms.TRUST_COMMAND in known.trust
     assert platforms.TRUST_SCRIPT in known.trust
     assert platforms.TRUST_COMMAND not in known.routing
     assert platforms.TRUST_SCRIPT not in known.routing
     assert "never run for this project" in known.routing
     assert known.verified is False
-    line = platforms.status_line(raw)
+    line = platforms.status_line("darwin")
     assert "routing is unimplemented" in line
     assert platforms.TRUST_COMMAND in line
 
@@ -158,10 +157,9 @@ def test_status_line_for_an_unconsidered_platform_names_the_one_it_was_asked_abo
     assert "linux" not in line
 
 
-@pytest.mark.parametrize(("raw", "name"), [("darwin", "macOS"), ("win32", "Windows")])
-def test_unsupported_note_says_what_it_would_take_and_where_the_work_is(raw, name):
-    note = platforms.unsupported_note(raw)
-    assert f"not verified on {name}" in note
+def test_unsupported_note_says_what_it_would_take_and_where_the_work_is():
+    note = platforms.unsupported_note("darwin")
+    assert "not verified on macOS." in note
     assert platforms.TRUST_COMMAND in note
     assert platforms.TRUST_SCRIPT in note
     assert platforms.PLAYBOOK in note

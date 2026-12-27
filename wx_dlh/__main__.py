@@ -575,8 +575,8 @@ def _ensure_ca(ca_dir: Path) -> Path:
 def _warn_unverified_platform() -> None:
     """Say so before listening on a platform where WeChat has never been routed here.
 
-    The proxy starts fine anywhere; what fails is silent. Without this, a Windows or
-    macOS operator sees a healthy proxy capturing nothing and has no way to tell that
+    The proxy starts fine anywhere; what fails is silent. Without this, a macOS
+    or WSL operator sees a healthy proxy capturing nothing and has no way to tell that
     from "the video has not been played yet" - see issue #11.
     """
     if platforms.is_verified():

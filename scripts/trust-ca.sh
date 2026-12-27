@@ -691,8 +691,8 @@ if [ "$ACTION" = "add" ]; then
       echo "note which process connects (lsof -nP -iTCP:8899) and report it there."
       ;;
     windows)
-      echo "Quit WeChat completely (tray -> 退出) and open it again. Not yet verified with"
-      echo "a real WeChat on Windows (issue #11)."
+      echo "Quit WeChat completely (tray -> 退出) and open it again. Tested with a real WeChat"
+      echo "only with the certificate in LocalMachine\\Root (--system), see issue #11."
       ;;
   esac
   echo "Undo with: scripts/trust-ca.sh --remove"
