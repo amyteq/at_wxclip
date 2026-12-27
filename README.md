@@ -121,11 +121,9 @@ wx-dlh decrypt <file> --key <decode_key>     # 只对已下载的密文重跑解
 
 **媒体下载默认直连 CDN。** 手动下载（`download`）、自动下载（`capture`）和面板下载（`serve`）共用这条规则。WeChat 使用的抓取代理负责获取 URL 和 `decode_key`，下载器不会自动使用它。进程环境里的 `WX_DLH_OUTBOUND_PROXY` 未设置或为空时，下载器忽略系统代理和 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`（含小写形式）。
 
-需要出站代理时，把 `WX_DLH_OUTBOUND_PROXY` 设为 HTTP 代理地址。HTTP 和 HTTPS 下载都使用这个代理，匹配 `NO_PROXY` 或 `no_proxy` 的目标仍直连。原生安装要在启动相应进程时传入变量，单写进 `.env` 不生效。下面的写法只为这次下载指定代理。
+需要出站代理时，把 `WX_DLH_OUTBOUND_PROXY` 设为 HTTP 代理地址。HTTP 和 HTTPS 下载都使用这个代理，匹配 `NO_PROXY` 或 `no_proxy` 的目标仍直连。原生安装时，单写进 `.env` 不生效，请只给需要代理的 `download`、`capture` 或 `serve` 进程传入变量，例如在 Bash 中运行 `WX_DLH_OUTBOUND_PROXY=http://proxy.example:3128 wx-dlh download --from-capture`。
 
-```bash
-WX_DLH_OUTBOUND_PROXY=http://proxy.example:3128 wx-dlh download --from-capture
-```
+在 macOS 和 Windows 上，`urllib` 发现非空的 `*_PROXY` 环境变量后就不再读取系统代理。如果在整个 shell 中导出 `WX_DLH_OUTBOUND_PROXY`，随后运行的 `process` 和 `summarize` 发出的模型请求可能因此改为直连。
 
 用 Docker 时，Compose 会把 shell 环境或 `.env` 中的设置传进容器，详见 [Docker 配置](docs/docker.md#配置)。
 

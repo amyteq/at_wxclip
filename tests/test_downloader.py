@@ -6,6 +6,7 @@ handler that speaks 206 the way a CDN does. Faked responses are kept for the fai
 that are awkward to provoke for real.
 """
 
+import http.client
 import http.server
 import os
 import socketserver
@@ -312,6 +313,32 @@ def test_proxy_choice_is_local_to_each_download(tmp_path, monkeypatch, proxy_env
         ("cdn.invalid", None),
         ("ambient.invalid:3128", None),
     ]
+
+
+@pytest.mark.parametrize("proxy", ["http://127.0.0.1:31x8", "http:/127.0.0.1:3128"])
+def test_malformed_proxy_names_the_variable(tmp_path, monkeypatch, proxy_env, capsys, proxy):
+    monkeypatch.setenv("WX_DLH_OUTBOUND_PROXY", proxy)
+    monkeypatch.setattr("socket.create_connection", lambda *a, **kw: pytest.fail("unexpected dial"))
+    args = ["download", "https://cdn.invalid/x", "--no-decrypt", "--out", str(tmp_path / "raw")]
+    assert main(args) == 1
+    error = capsys.readouterr().err
+    assert "WX_DLH_OUTBOUND_PROXY" in error
+    assert "Traceback" not in error
+    assert proxy not in error
+
+
+@pytest.mark.parametrize("outbound", ["unset", "explicit"])
+def test_malformed_media_port_is_not_a_proxy_error(tmp_path, proxy_env, outbound):
+    proxy_env("conflict", outbound)
+    with pytest.raises(http.client.InvalidURL):
+        download("https://cdn.invalid:bad/x", tmp_path / "raw")
+
+
+def test_no_proxy_bypasses_a_malformed_proxy_port(tmp_path, monkeypatch, proxy_env, transport):
+    proxy_env("conflict", "explicit", selected="outbound.invalid:31x8")
+    monkeypatch.setenv("NO_PROXY", "cdn.invalid")
+    download("https://cdn.invalid/x", tmp_path / "raw")
+    assert transport == [("cdn.invalid", None)]
 
 
 @pytest.mark.parametrize("caller", ["download", "capture", "dashboard"])

@@ -1,8 +1,6 @@
-"""Download a captured media URL directly by default.
+"""Download directly unless WX_DLH_OUTBOUND_PROXY selects an outbound proxy.
 
-The capture proxy gets the decode_key out of the page. Only WX_DLH_OUTBOUND_PROXY
-selects an outbound proxy for downloads. Three observed facts shape the transfer
-(see `evals/jsapi-response-linux-20260911.md`):
+Three observations from `evals/jsapi-response-linux-20260911.md` shape the transfer:
 
 * `file_size` ran from 3.8 MB to 585 MB in one capture, so the body is streamed to disk
   in chunks and never held in memory - the M0 one-shot tool read it whole and must not be
@@ -18,6 +16,7 @@ interrupted run leaves something resumable and never something that looks finish
 from __future__ import annotations
 
 import hashlib
+import http.client
 import os
 import re
 import time
@@ -27,6 +26,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from wx_dlh.decrypt import HEAD_SAMPLE, HeadDecryptor, looks_like_mp4
 from wx_dlh.keystream import HEAD_BYTES
@@ -226,15 +226,24 @@ def download(
     if start_at:
         request.add_header("Range", f"bytes={start_at}-")
 
+    proxy = os.environ.get("WX_DLH_OUTBOUND_PROXY") if urlopen is None else None
     if urlopen is None:
-        # An empty mapping disables urllib's environment and system proxy discovery.
-        proxy = os.environ.get("WX_DLH_OUTBOUND_PROXY")
         proxies = {"http": proxy, "https": proxy} if proxy else {}
         urlopen = urllib.request.build_opener(urllib.request.ProxyHandler(proxies)).open
 
     started = time.monotonic()
     try:
         response = urlopen(request, timeout=timeout)
+    except (http.client.InvalidURL, ValueError) as exc:
+        if proxy:
+            try:
+                address = urlsplit(proxy if "/" in proxy else f"//{proxy}")
+                _ = address.port  # urlsplit validates the port only on access.
+                if not address.hostname or " " in address.hostname:
+                    raise ValueError
+            except ValueError:
+                raise DownloadError("invalid WX_DLH_OUTBOUND_PROXY address") from exc
+        raise
     except urllib.error.HTTPError as exc:
         # 416 means the range is past the end - the file is already whole, or the .part
         # is longer than the resource and has to go.
