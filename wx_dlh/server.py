@@ -334,10 +334,10 @@ class Dashboard:
             self._job_for_url[media.url] = job.id
 
         if dest.is_file() and not overwrite:
-            job.state = JOB_SKIPPED
             job.path = str(dest)
             job.downloaded = dest.stat().st_size
             job.finished_at = _now()
+            job.state = JOB_SKIPPED
             return job
 
         self._pool.submit(self._fetch, job, media, dest, overwrite)
@@ -364,19 +364,19 @@ class Dashboard:
                 on_progress=on_progress,
             )
         except Exception as exc:  # one failed clip must not take the panel down
-            job.state = JOB_FAILED
             job.error = str(exc)
             job.finished_at = _now()
+            job.state = JOB_FAILED
             self.echo(f"!! download failed: {exc}")
             return
 
-        job.state = JOB_DONE
         job.path = str(result.path)
         job.name = Path(result.path).name
         job.downloaded = result.size
         job.total = result.size
         job.looks_like_mp4 = result.looks_like_mp4
         job.finished_at = _now()
+        job.state = JOB_DONE
         self.echo(f"<- {result.summary()}")
         if not result.looks_like_mp4:
             self.echo("!! the decrypted head is not an mp4 box - the decode_key looks wrong")

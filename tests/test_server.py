@@ -12,13 +12,14 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 
 from wx_dlh.config import Settings
 from wx_dlh.downloader import DownloadResult
-from wx_dlh.server import Dashboard, make_server, parse_byte_range
+from wx_dlh.server import Dashboard, Job, make_server, parse_byte_range
 
 KEY = "1234567890"
 #: The key from the background notes: 20 digits, and a float rounds it to
@@ -262,6 +263,56 @@ def test_an_unknown_path_is_a_json_404(panel):
 
 
 # -- starting a download -----------------------------------------------------------------
+
+
+def _terminal_snapshot(settings, monkeypatch, *, fail=False, existing=False):
+    """Capture what a poll could see at the first terminal write, before the worker continues."""
+    snapshots = []
+    original_setattr = Job.__setattr__
+
+    def observe(job, name, value):
+        original_setattr(job, name, value)
+        if name == "state" and value in ("done", "failed", "skipped"):
+            snapshots.append(job.as_json())
+
+    monkeypatch.setattr(Job, "__setattr__", observe)
+    write_log(settings.capture_dir, "captures-20260911-120000.jsonl", [media_payload(0)])
+    dashboard = Dashboard(settings, download=Recorder(fail=fail), echo=lambda line: None)
+    with closing(dashboard):
+        media = dashboard.media()[0]
+        dest = dashboard.destination(media)
+        if existing:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(b"already downloaded")
+        dashboard.start_download(media.url, overwrite=False)
+
+    assert snapshots
+    return snapshots[0], dest
+
+
+def test_done_terminal_state_includes_download_result(settings, monkeypatch):
+    done, dest = _terminal_snapshot(settings, monkeypatch)
+    assert done["state"] == "done"
+    assert done["path"] == str(dest)
+    assert done["name"] == dest.name
+    assert done["downloaded"] == done["total"] == len(MP4_HEAD)
+    assert done["looks_like_mp4"] is True
+    assert done["finished_at"]
+
+
+def test_failed_terminal_state_includes_error(settings, monkeypatch):
+    failed, _ = _terminal_snapshot(settings, monkeypatch, fail=True)
+    assert failed["state"] == "failed"
+    assert failed["error"] == "the CDN said no"
+    assert failed["finished_at"]
+
+
+def test_skipped_terminal_state_includes_existing_file(settings, monkeypatch):
+    skipped, dest = _terminal_snapshot(settings, monkeypatch, existing=True)
+    assert skipped["state"] == "skipped"
+    assert skipped["path"] == str(dest)
+    assert skipped["downloaded"] == dest.stat().st_size
+    assert skipped["finished_at"]
 
 
 def test_a_download_runs_and_lands_a_file(panel, captures, downloads):
