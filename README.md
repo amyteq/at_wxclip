@@ -118,11 +118,15 @@ Windows 上用 Windows 自己的 Python 跑就行，不需要 Git Bash（shell �
 
 ```bash
 wx-dlh proxy                                 # 只抓，不下载；事件写进 captures/
-wx-dlh download --list                       # 看最近一次抓到了哪些 media
+wx-dlh download --list                       # 查看最近写入的日志中的视频、编号和抓取时间
 wx-dlh download --from-capture --index 2     # 按序号下载并解密
 wx-dlh download <url> --key <decode_key>     # 手工给地址和 key
 wx-dlh decrypt <file> --key <decode_key>     # 只对已下载的密文重跑解密
 ```
+
+`download --list` 每行末尾的 `captured 2026-01-02 03:04:05 UTC` 表示代理收到抓取事件的时间。同一事件里的视频共用这个时间。时间缺失或无效时显示 `capture time unknown`。微信可能会预加载视频，单凭抓取时间无法判断你点开了哪一条。
+
+`--list` 和 `--from-capture` 每次都读取最近写入的一份日志，按记录顺序从 0 给可下载的条目编号，重复出现的视频也各占一个编号。只要这份日志没变，就可以用 `--index` 选择列表中对应的条目。日志更新或切换后，请重新运行 `--list` 核对编号。
 
 **媒体下载默认直连 CDN。** 手动下载（`download`）、自动下载（`capture`）和面板下载（`serve`）共用这条规则。WeChat 使用的抓取代理负责获取 URL 和 `decode_key`，下载器不会自动使用它。进程环境里的 `WX_DLH_OUTBOUND_PROXY` 未设置或为空时，下载器忽略系统代理和 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`（含小写形式）。
 
@@ -136,7 +140,7 @@ wx-dlh decrypt <file> --key <decode_key>     # 只对已下载的密文重跑解
 
 ### 面板（浏览器里挑）
 
-网页一次 capture 会带回整屏 feed（实测 8 条），用命令行得靠 `--index` 猜编号。面板上可以看完再点要下载的那条。
+网页一次抓取可能带回一整屏视频（实测 8 条）。在面板上可以对照抓取时间和说明，点选要下载的视频。
 
 ```bash
 .venv/bin/python -m wx_dlh serve            # 默认 http://127.0.0.1:8080
@@ -145,7 +149,9 @@ wx-dlh decrypt <file> --key <decode_key>     # 只对已下载的密文重跑解
 
 它和 `wx-dlh proxy` 是两个进程：面板只探一下代理端口通不通，并把该跑的命令显示出来。典型用法是两个终端，一个跑 `wx-dlh proxy`，一个跑 `wx-dlh serve`，然后在 WeChat 里播视频、在浏览器里点下载。面板每次请求都重读 `captures/`，所以不用重启它。
 
-面板上有：代理状态、捕获列表（说明、大小、`decode_key`、是否已下载）、下载进度、以及下载目录里的文件（可以直接播或另存为；`/files/` 支持 Range，所以拖进度条也没问题）。
+面板显示代理状态、捕获列表、下载进度和下载目录里的文件。文件可以直接播放或另存为，`/files/` 支持 Range，可以拖动播放进度条。
+
+捕获列表的「抓取时间」是代理收到事件的时间（UTC），缺失或无效时显示「未知」。同一链接只列一次，时间取自最新记录。来自 liteapp 的视频如果仍没有标题，「说明」栏会提示「来自 liteapp，可能是微信预加载的视频」。抓到记录并不表示你点开过这条视频。列表还会显示大小、`decode_key` 和下载状态。
 
 **面板不接受 URL**，只接受它刚展示过的那条记录的裸 `url`，不在抓取记录里的一概拒绝 —— 否则浏览器里的任意页面都能驱使这个进程去抓任意地址并写进下载目录。同理，`decode_key` 出去是 JSON 字符串，页面只把它当文本显示：裸数字一经 `JSON.parse` 就会静默丢精度。
 

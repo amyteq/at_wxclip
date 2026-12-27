@@ -101,11 +101,13 @@ function renderMedia(media) {
   media.forEach((item, index) => {
     const row = document.createElement("tr");
     cell(row, index, "num");
+    cell(row, item.capture_time || "未知", "muted");
 
     const what = cell(row, "");
     const title = document.createElement("div");
     title.className = "title";
-    title.textContent = item.description || "(无说明)";
+    title.textContent =
+      item.description || (item.liteapp ? "来自 liteapp，可能是微信预加载的视频" : "(无说明)");
     what.appendChild(title);
     if (item.nickname) {
       const who = document.createElement("div");

@@ -10,6 +10,7 @@ from wx_dlh.capture import Media, parse_event
 from wx_dlh.downloader import DownloadResult
 from wx_dlh.pipeline import (
     CaptureRunner,
+    capture_rows,
     media_from_log,
     newest_capture_log,
     read_capture_log,
@@ -262,6 +263,22 @@ def test_media_from_log_keeps_only_entries_that_can_be_downloaded(tmp_path):
     entries = media_from_log(records)
     assert [e.url for e in entries] == ["https://finder.video.qq.com/251/clip0"]
     assert len(media_from_log(records, only_valid=False)) == 3
+
+
+@pytest.mark.parametrize(
+    ("received_at", "expected"),
+    [
+        ("2026-01-02T11:04:05+08:00", "2026-01-02 03:04:05 UTC"),
+        ("2026-01-02T03:04:05Z", "2026-01-02 03:04:05 UTC"),
+        ("2026-01-02T03:04:05", None),  # No time zone to convert from.
+        ("2026-02-30T03:04:05+00:00", None),
+        (123, None),
+    ],
+)
+def test_capture_time_requires_a_valid_timestamp_with_a_zone(received_at, expected):
+    record = {"received_at": received_at, "media": [media_payload(0)]}
+    [row] = capture_rows([record])
+    assert row.capture_time == expected
 
 
 @pytest.mark.parametrize("count", [1, 8])

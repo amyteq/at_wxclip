@@ -1,6 +1,7 @@
 """CLI surface: what is wired up, what is still a placeholder."""
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -10,6 +11,7 @@ import pytest
 from tests.conftest import static_video
 from wx_dlh import __version__, platforms, trust
 from wx_dlh.__main__ import PLANNED, _warn_unverified_platform, build_parser, main
+from wx_dlh.downloader import DownloadResult
 from wx_dlh.keystream import HEAD_BYTES, keystream
 
 
@@ -314,6 +316,64 @@ def test_download_list_shows_what_was_captured(tmp_path, capsys):
     assert main(["download", "--list", "--capture-dir", str(captures)]) == 0
     out = capsys.readouterr().out
     assert "[0]" in out and KEY in out and "3.8 MiB" in out
+
+
+def test_download_list_capture_time_keeps_repeated_entries_in_index_order(
+    tmp_path, capsys, monkeypatch
+):
+    older = write_capture_log(tmp_path)
+    os.utime(older, (1, 1))  # The older file has the later name.
+    log = tmp_path / "captures-20260102-030405.jsonl"
+    a = {
+        "url": "https://example.test/a/" + "x" * 60,
+        "url_token": "?first",
+        "decode_key": "13835058055282163712",
+        "file_size": 4_000_000,
+    }
+    b = {"url": "https://example.test/b", "decode_key": KEY, "file_size": 42}
+    page = {
+        "received_at": "2026-01-02T03:04:05+00:00",
+        "api": "finderH5ExtTransfer",
+        "media": [a, {"decode_key": KEY}, b],
+    }
+    worker = {
+        "received_at": "2026-01-02T03:04:06+00:00",
+        "api": "decrypt-worker:CUT",
+        "media": [a | {"url_token": "?second"}],
+    }
+    log.write_text(json.dumps(page) + "\n" + json.dumps(worker) + "\n", encoding="utf-8")
+    args = ["download", "--capture-dir", str(tmp_path)]
+    assert main([*args, "--list"]) == 0
+    prefix = f"{a['decode_key']}  {a['url'][:70]}"
+    assert capsys.readouterr().out.splitlines() == [
+        f"3 media entries with a decode_key in {log}",
+        f"  [0]      3.8 MiB  {prefix}  captured 2026-01-02 03:04:05 UTC",
+        f"  [1]         42 B  {KEY}  {b['url']}  captured 2026-01-02 03:04:05 UTC",
+        f"  [2]      3.8 MiB  {prefix}  captured 2026-01-02 03:04:06 UTC",
+    ]
+
+    selected = []
+
+    def download(url, dest, **kwargs):
+        selected.append(url)
+        return DownloadResult(dest, len(MP4_HEAD), 0, len(MP4_HEAD), MP4_HEAD, 0.1)
+
+    monkeypatch.setattr("wx_dlh.downloader.download", download)
+    assert main([*args, "--from-capture", "--index", "2"]) == 0
+    assert selected == [a["url"] + "?second"]
+
+
+def test_download_list_keeps_indexes_for_unknown_capture_time(tmp_path, capsys):
+    log = write_capture_log(tmp_path)  # missing received_at
+    bad = {"url": "https://example.test/bad", "decode_key": "invalid"}
+    valid = {"url": "https://example.test/b", "decode_key": KEY}
+    with log.open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps({"received_at": "bad", "media": [bad, valid]}) + "\n")
+    assert main(["download", "--list", "--capture-dir", str(tmp_path)]) == 0
+    header, first, second = capsys.readouterr().out.splitlines()
+    assert header.startswith("2 media entries")
+    assert first.startswith("  [0]") and first.endswith("  capture time unknown")
+    assert second == f"  [1] size unknown  {KEY}  {valid['url']}  capture time unknown"
 
 
 def test_download_needs_something_to_download(capsys):

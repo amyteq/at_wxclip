@@ -8,6 +8,9 @@ that tries to climb out of the download directory. The downloader itself is a st
 
 import json
 import os
+import re
+import shutil
+import subprocess
 import threading
 import time
 import urllib.error
@@ -17,8 +20,10 @@ from pathlib import Path
 
 import pytest
 
+from wx_dlh.capture import CaptureLog
 from wx_dlh.config import Settings
-from wx_dlh.downloader import DownloadResult
+from wx_dlh.downloader import DownloadResult, suggest_filename
+from wx_dlh.inject import asset_source
 from wx_dlh.server import Dashboard, Job, make_server, parse_byte_range
 
 KEY = "1234567890"
@@ -166,6 +171,146 @@ def panel(settings: Settings):
 
 
 # -- what the panel shows ----------------------------------------------------------------
+
+
+PAGE_EVENT = {
+    "kind": "capture",
+    "api": "finderH5ExtTransfer",
+    "received_at": "2026-01-02T03:04:05+00:00",
+}
+WORKER_EVENT = {
+    "kind": "capture",
+    "api": "decrypt-worker:CUT",
+    "received_at": "2026-01-02T03:04:06+00:00",
+}
+
+
+@pytest.fixture
+def dashboard(settings, monkeypatch):
+    monkeypatch.setattr("wx_dlh.server.port_open", lambda host, port: False)
+    with closing(Dashboard(settings, download=Recorder(), echo=lambda line: None)) as dashboard:
+        yield dashboard
+
+
+@pytest.fixture
+def capture_feed(captures, dashboard):
+    log = CaptureLog(captures)
+    log.append({"media": [media_payload(5)]})
+    log.append(
+        {"received_at": "bad", "api": "decrypt-worker:CUT-extra", "media": [media_payload(4)]}
+    )
+    page = media_payload(0, token="?old") | {"description": "a clip", "nickname": "someone"}
+    # A newer nickname alone already prevents the older title from being copied.
+    other = media_payload(1) | {"description": "older title"}
+    log.append(PAGE_EVENT | {"media": [page, other]})
+    log.append(PAGE_EVENT | {"media": [media_payload(2, key=BIG_KEY), media_payload(3, key="bad")]})
+    log.append(WORKER_EVENT | {"media": [media_payload(1) | {"nickname": "作者"}]})
+    log.append(WORKER_EVENT | {"media": [media_payload(0, token="?new")]})
+    return dashboard.state()["media"]
+
+
+def test_capture_time_and_source_follow_each_event(capture_feed):
+    assert [(row["url"], row["capture_time"], row["liteapp"]) for row in capture_feed] == [
+        (media_payload(0)["url"], "2026-01-02 03:04:06 UTC", True),
+        (media_payload(1)["url"], "2026-01-02 03:04:06 UTC", True),
+        (media_payload(2)["url"], "2026-01-02 03:04:05 UTC", False),
+        (media_payload(3)["url"], "2026-01-02 03:04:05 UTC", False),
+        (media_payload(4)["url"], None, False),
+        (media_payload(5)["url"], None, False),
+    ]
+    assert capture_feed[3]["decode_key_ok"] is False
+
+
+def test_capture_time_and_token_survive_title_fallback(dashboard, capture_feed):
+    row = capture_feed[0]
+    assert row["capture_time"] == "2026-01-02 03:04:06 UTC"
+    assert row["liteapp"] is True
+    assert (row["description"], row["nickname"]) == ("a clip", "someone")
+    assert row["name"] == suggest_filename(row["url"], description="a clip")
+    assert dashboard.find(row["url"]).url_token == "?new"
+
+
+def test_capture_time_and_preload_hint_render_in_their_columns(capture_feed):
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is needed to render the dashboard")
+    # Keep the initial poll pending. Drive renderMedia directly with the real state rows.
+    script = """
+        const fs = require("fs");
+        class Element {
+          children = [];
+          textContent = "";
+          appendChild(node) { this.children.push(node); }
+          append(...nodes) { this.children.push(...nodes); }
+          addEventListener() {}
+        }
+        const body = new Element();
+        const document = {
+          getElementById: id => id === "media" ? body : new Element(),
+          createElement: () => new Element(),
+        };
+        const page = {
+          document, fetch: () => new Promise(() => {}), setTimeout() {}, clearTimeout() {},
+        };
+        require("vm").runInNewContext(fs.readFileSync(process.argv[1], "utf8"), page);
+        page.renderMedia(JSON.parse(fs.readFileSync(0, "utf8")));
+        function text(node) {
+          if (typeof node === "string") return node;
+          return [node.textContent, ...node.children.map(text)].filter(Boolean).join(" ");
+        }
+        console.log(JSON.stringify(body.children.map(row => row.children.map(text))));
+    """
+    result = subprocess.run(
+        [node, "-e", script, str(asset_source("dashboard.js"))],
+        input=json.dumps(capture_feed),
+        capture_output=True,
+        encoding="utf-8",
+        check=True,
+    )
+    rows = json.loads(result.stdout)
+    html = asset_source("dashboard.html").read_text(encoding="utf-8")
+    header = html.split('<tbody id="media">')[0].rsplit("<thead>", 1)[1]
+    columns = re.findall(r"<th\b[^>]*>(.*?)</th>", header)
+    assert columns == ["#", "抓取时间", "说明", "大小", "decode_key", "url", ""]
+    assert all(len(row) == len(columns) for row in rows)
+    assert [row[1:3] for row in rows] == [
+        ["2026-01-02 03:04:06 UTC", "a clip someone"],
+        ["2026-01-02 03:04:06 UTC", "来自 liteapp，可能是微信预加载的视频 作者"],
+        ["2026-01-02 03:04:05 UTC", "(无说明)"],
+        ["2026-01-02 03:04:05 UTC", "(无说明)"],
+        ["未知", "(无说明)"],
+        ["未知", "(无说明)"],
+    ]
+    assert rows[2][4] == BIG_KEY
+
+
+def test_capture_time_refreshes_after_append_and_keeps_existing_file(
+    dashboard, captures, downloads
+):
+    log = CaptureLog(captures)
+    page = media_payload(0, token="?old")
+    worker = media_payload(0, token="?new")
+    log.append(PAGE_EVENT | {"media": [page]})
+    [before] = dashboard.state()["media"]
+    assert before["capture_time"] == "2026-01-02 03:04:05 UTC"
+    assert before["liteapp"] is False
+    assert before["downloaded"] is False
+
+    downloads.mkdir()
+    name = suggest_filename(page["url"])
+    (downloads / name).write_bytes(MP4_HEAD)
+    log.append(WORKER_EVENT | {"media": [worker]})
+    [after] = dashboard.state()["media"]
+    assert after["capture_time"] == "2026-01-02 03:04:06 UTC"
+    assert after["liteapp"] is True
+    assert after["description"] == after["nickname"] == ""
+    assert after["name"] == before["name"] == name
+    assert name.startswith("video-")
+    assert after["downloaded"] is True
+    assert dashboard.find(page["url"]).url_token == "?new"
+    job = dashboard.start_download(page["url"])
+    assert job.state == "skipped"
+    assert job.path == str(downloads / name)
 
 
 def test_state_lists_the_whole_captured_feed(panel, captures):

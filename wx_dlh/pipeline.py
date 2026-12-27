@@ -16,8 +16,10 @@ from __future__ import annotations
 
 import json
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 
 from wx_dlh import downloader
@@ -225,3 +227,37 @@ def media_from_log(records: Sequence[dict], *, only_valid: bool = True) -> list[
                 continue
             out.append(media)
     return out
+
+
+@dataclass
+class CaptureRow:
+    """A media entry and the display details of the event that supplied it."""
+
+    media: Media
+    capture_time: str | None
+    liteapp: bool
+
+
+def _capture_time(received_at: object) -> str | None:
+    """Display the proxy's receipt time without assuming the reader's local time zone."""
+    if not isinstance(received_at, str):
+        return None
+    try:
+        timestamp = datetime.fromisoformat(received_at)
+        if timestamp.tzinfo is None:
+            return None
+        return timestamp.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+    except (ValueError, OverflowError):
+        return None
+
+
+def capture_rows(records: Iterable[dict], *, only_valid: bool = True) -> Iterator[CaptureRow]:
+    """Keep repeated URLs paired with their own event in the caller's record order."""
+    for record in records:
+        entries = media_from_log([record], only_valid=only_valid)
+        if not entries:
+            continue
+        capture_time = _capture_time(record.get("received_at"))
+        liteapp = record.get("api") == "decrypt-worker:CUT"
+        for media in entries:
+            yield CaptureRow(media, capture_time, liteapp)
