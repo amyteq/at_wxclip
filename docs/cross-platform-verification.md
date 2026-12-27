@@ -21,29 +21,38 @@ M0 在 Linux 上的教训：`update-ca-trust` 成功、`certutil` 成功、证�
 
 四道关正好对应 `wx-dlh proxy` 已经在写的日志，所以不需要额外工具，跑起来看文件就行。**一次只推进一关**：合并着验，失败时分不清是哪一层坏的（Linux 第一轮就是这样白烧了一轮）。
 
+装 CA 前先按主机名看第 1 关。`kind=tls_failed_client` 表示 TLS 握手中断，即使没有 `path` 也能说明请求到了代理。单凭这条记录无法判断客户端类型或中断原因。装好 CA、重启微信后再打开视频号，四关和最后的播放结果都看这一次。
+
+**第 2 关先选表，再看目标主机是否恢复。** 只读重启微信后这次打开视频号时追加到 `captures/traffic-*.jsonl` 的记录，按行序看。旧日志若把 `host` 写成 `('res.wx.qq.com', 443)`，就按元组里的域名 `res.wx.qq.com` 归组。
+
+- 网页表的目标主机是 `channels.weixin.qq.com`。本次该主机返回过 `text/html`（可带字符集）就用网页表，即使同时看到了 liteapp 的解密脚本。
+- 本次 `channels.weixin.qq.com` 没有返回 HTML 时，用 liteapp 表，目标主机是 `res.wx.qq.com`。网页主机的中断不影响 liteapp 的通过结论，脚本响应也不能证明网页主机已恢复。
+
+目标主机没有握手中断时，找到一条符合所选表第 2 关的响应就通过。目标主机有过中断时，在它**最后一次中断后**找到合格响应就通过，否则失败，请检查微信是否信任代理的 CA。成功后又中断，仍需新的合格响应。其他主机或另一次打开视频号时的响应都不算。
+
+两张表都没有合格响应时，只要 `channels.weixin.qq.com` 有握手中断，第 2 关也判失败，请检查 CA 信任。既不符合通过条件也不符合失败条件时，证据不足，不判通过。
+
 | # | 关 | 怎么看 | 什么算过 |
 |---|---|--------|----------|
 | 1 | **路由** | `captures/traffic-*.jsonl` | 出现 `channels.weixin.qq.com` 的条目。只看到头像、mmtls 那些 host = 主进程进来了、webview 没进来 |
-| 2 | **信任** | 同上 + `captures/pages/*.html` | 那条不是 TLS 握手失败，且 `pages/` 下真的落了 HTML 文件（= 拿到了明文） |
+| 2 | **信任** | 本次 `traffic-*.jsonl`，如 `channels.weixin.qq.com` 有中断，只看它最后一次中断之后的行 | 同一行有 `kind=flow`、`host=channels.weixin.qq.com`、`status=200`，且 `content_type` 为 `text/html`（可带字符集） |
 | 3 | **注入** | `captures/captures-*.jsonl` | 有 `kind` 为 `hook` 的事件，且它的 `payload.has_invoke` 是 `true`（= `WeixinJSBridge.invoke` 真的被包上了）。别拿 `probe` 判这一关，见纪律 4 |
 | 4 | **抓取** | 同上 | 有 `capture` 事件，带 `decode_key` |
 
+网页主机最后一次中断后收到上述 HTML 响应就通过。非 HTML 响应不能证明网页已恢复。启用页面保存时，再到 `captures/pages/*.html` 核对本次保存的原始页面。旧文件不能代替本次日志。
+
 ### liteapp 客户端换一套判据
 
-有的客户端里视频号页面不是网页，而是微信自带的本地包（liteapp，macOS 微信 4.2.1 就是）。这时没有 HTML 经过代理，也没有 `WeixinJSBridge`，上表第 2、3 关的证据永远不会出现，**不能据此判失败**。
-
-装 CA 前先按主机名看第 1 关。`tls_failed_client` 能说明请求到了代理，但没有请求路径，这时还分不出客户端类型。装好 CA、重启微信后再打开视频号，四关和最后的播放结果都看这一次。
-
-第 2 关确认信任后，再根据 `traffic-*.jsonl` 里的响应判断客户端类型。只要有 `channels.weixin.qq.com` 的 `text/html` 响应，就按网页客户端判，用上表。没有这个响应，却有 `res.wx.qq.com` 的 `…/decrypt-video-core/<版本号>/worker_release.js`，就是 liteapp。
-
-代理会在这个解密脚本前面加上 `web/worker-hook.js`，四关改看它：
+有的客户端（如 macOS 微信 4.2.1）用微信自带的本地包（liteapp）打开视频号。页面本身不经过代理，也没有 `WeixinJSBridge`。代理会在 `res.wx.qq.com` 返回的解密脚本前面加上 `web/worker-hook.js`。
 
 | # | 关 | 怎么看 | 什么算过 |
 |---|---|--------|----------|
 | 1 | **路由** | `captures/traffic-*.jsonl` | 打开视频号后出现 `res.wx.qq.com` 或 `channels.weixin.qq.com` 的条目，`tls_failed_client` 也算 |
-| 2 | **信任** | 同上 | 这次打开视频号时，`res.wx.qq.com` 没有 `tls_failed_client`，且上述 `worker_release.js` 的 `status` 是 200、`injected` 是 `true` |
+| 2 | **信任** | 本次 `traffic-*.jsonl`，如 `res.wx.qq.com` 有中断，只看它最后一次中断之后的行 | 同一行有 `kind=flow`、`host=res.wx.qq.com`、`status=200`、`injected=true`，且 `path` 去掉查询串后以 `/decrypt-video-core/<版本号>/worker_release.js` 结尾。版本号须为一个非空路径段 |
 | 3 | **注入** | `captures/captures-*.jsonl` | 有 `kind` 为 `probe` 的事件，`payload.worker` 是 `true`，`page_url` 是 `worker:blob:`（= 改写后的脚本真的跑了，也回传得回来）。纪律 4 说的是网页里的 `probe`，不管这一条 |
 | 4 | **抓取** | 同上 | 有 `api` 为 `decrypt-worker:CUT` 的 `capture` 事件，带链接和 `decode_key` |
+
+按 liteapp 表判断时，即使 `res.wx.qq.com` 连续中断两次，只要该主机最后一次中断后有一条合格的脚本响应就通过。无关脚本的 200、解密脚本的 304 或 `injected=false` 都不能证明已恢复。
 
 看这些记录时注意：
 
@@ -54,12 +63,27 @@ M0 在 Linux 上的教训：`update-ca-trust` 成功、`certutil` 成功、证�
 
 ### 收尾
 
-两种客户端都一样，四关都过之后，下载这次抓到的视频，确认文件能播放，视频是 H.264，音频是 AAC。
+两种客户端都在四关通过后下载这次抓到的视频。把示例中的 `0` 换成目标视频的序号。
 
-```bash
-wx-dlh download --from-capture --index 0     # 直连下载 + 解密
-ffprobe <file>                               # 核对视频和音频编码
+```sh
+wx-dlh download --from-capture --index 0
 ```
+
+Windows 上，[Gyan 的 FFmpeg Essentials Build](https://www.gyan.dev/ffmpeg/builds/) 包含 `ffprobe`。在 PowerShell 中运行 `ffprobe -version`，能看到版本号就跳过安装。若找不到 `ffprobe` 且已有 WinGet，运行下面的命令。
+
+```powershell
+winget install "FFmpeg (Essentials Build)"
+```
+
+安装后重新打开 PowerShell，运行 `ffprobe -version`，确认能看到版本号。
+
+在 Windows 和 macOS 上都用 `ffprobe` 检查下载的文件。把示例路径换成实际文件的完整路径，路径含空格时保留引号。
+
+```sh
+ffprobe "downloads/示例 视频.mp4"
+```
+
+核对输出中的视频编码为 H.264（`h264`）、音频编码为 AAC（`aac`），再用播放器打开同一个文件，确认能正常播放。
 
 ### 四条判定纪律
 

@@ -165,14 +165,20 @@ class WxDlhAddon:
         self.echo(f"!! error {getattr(flow.request, 'pretty_host', '?')}: {message}")
 
     def tls_failed_client(self, data: Any) -> None:
-        """The client refused our certificate - i.e. the CA is not trusted (yet)."""
+        """Log each failed handshake by host so later flows can show recovery."""
         self.stats.errors += 1
         conn = getattr(data, "conn", None)
-        address = getattr(getattr(data, "context", None), "server", None)
-        host = getattr(address, "address", None) or getattr(conn, "sni", None) or "?"
+        server = getattr(getattr(data, "context", None), "server", None)
+        address = getattr(server, "address", None)
+        if isinstance(address, tuple) and address:
+            address = address[0]
+        host = str(address or getattr(conn, "sni", None) or "?")
         message = getattr(conn, "error", "") or "client rejected the TLS handshake"
-        self._record("tls_failed_client", {"at": _now(), "host": str(host), "error": message})
-        self.echo(f"!! TLS refused by the client for {host}: {message} (CA not trusted?)")
+        self._record("tls_failed_client", {"at": _now(), "host": host, "error": message})
+        self.echo(
+            f"!! TLS refused by the client for {host}: {message} "
+            "(Ignore only if the same host later recovers. If failures persist, check CA trust.)"
+        )
 
     def done(self) -> None:
         self.echo("\n" + self.stats.summary())

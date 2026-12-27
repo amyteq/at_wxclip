@@ -7,6 +7,7 @@ names mitmproxy hands them.
 import gzip
 import json
 import re
+from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
@@ -271,16 +272,36 @@ def test_a_flow_error_is_recorded(addon):
     assert addon.stats.errors == 1
 
 
-def test_a_client_rejecting_our_certificate_is_recorded(addon):
+@pytest.mark.parametrize(
+    ("address", "sni", "host"),
+    [
+        (("res.wx.qq.com", 443), "channels.weixin.qq.com", "res.wx.qq.com"),
+        ("channels.weixin.qq.com", "res.wx.qq.com", "channels.weixin.qq.com"),
+        (None, "res.wx.qq.com", "res.wx.qq.com"),
+        (None, None, "?"),
+    ],
+)
+def test_each_client_handshake_failure_is_logged_and_reported_by_host(addon, address, sni, host):
     lines = []
     addon.echo = lines.append
-    data = SimpleNamespace(
-        conn=SimpleNamespace(error="unknown ca", sni="channels.weixin.qq.com"),
-        context=SimpleNamespace(server=SimpleNamespace(address=("channels.weixin.qq.com", 443))),
+    context = SimpleNamespace(server=SimpleNamespace(address=address))
+    errors = (
+        ("connection reset", "connection reset"),
+        (None, "client rejected the TLS handshake"),
     )
-    addon.tls_failed_client(data)
-    assert any("CA not trusted" in line for line in lines)
-    assert addon.stats.errors == 1
+    for count, (error, expected_error) in enumerate(errors, start=1):
+        conn = SimpleNamespace(error=error, sni=sni)
+        addon.tls_failed_client(SimpleNamespace(conn=conn, context=context))
+
+        rows = addon.traffic_log.path.read_text(encoding="utf-8").splitlines()
+        assert addon.stats.errors == count
+        assert len(rows) == len(lines) == count
+        record = json.loads(rows[-1])
+        assert datetime.fromisoformat(record.pop("at")).tzinfo is not None
+        assert record == {"kind": "tls_failed_client", "host": host, "error": expected_error}
+        assert lines[-1].startswith(f"!! TLS refused by the client for {host}: {expected_error}")
+        assert "Ignore only if the same host later recovers" in lines[-1]
+        assert "If failures persist, check CA trust" in lines[-1]
 
 
 @pytest.mark.parametrize(
