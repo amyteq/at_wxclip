@@ -24,7 +24,7 @@ wx-dlh summarize --text evals/summarize/m0-mac-duo/text.txt --out temp/eval
 | 样本 | 输入 | 考的是什么 |
 |------|------|-----------|
 | `m0-mac-duo/` | M0 实测片子的真实 OCR 结果（21 行，含误识别） | 能不能从脏文本里还原出正确的一段话 |
-| `no-text/` | 空转写 | 没有信息时会不会编 |
+| `no-text/` | 空转写 | 没有信息时是否在本地报错，不去问模型 |
 
 ### m0-mac-duo
 
@@ -41,9 +41,9 @@ wx-dlh summarize --text evals/summarize/m0-mac-duo/text.txt --out temp/eval
 
 ### no-text
 
-空文件。`build_content` 会写「没有识别到文字」，模型手上什么都没有。合格的输出是**明说无法总结**，长度一两句；出现任何具体内容都算不合格。
+空文件，也没有截图。合格的结果是**不加 `--dry-run` 运行时在本地报错**：输出 `nothing to summarize: no text was extracted and no stills exist`，以非零状态退出，不发出模型请求，也不写 `summary.md`。
 
-目前 `--dry-run` 能构造这份请求。实际调用时，`summarize` 会在文字和截图都为空时抛出 `SummarizeError`，请求不会发出。
+`--dry-run` 仍能构造这份请求，只用来检查格式。这个样本没有模型回复，所以不记 `genuine`。
 
 ## 历次运行
 
@@ -52,3 +52,4 @@ wx-dlh summarize --text evals/summarize/m0-mac-duo/text.txt --out temp/eval
 | 2026-09-11 | `dry-run` | 未记录 | M0 本机视频（7.48 秒） | M3 阶段仅检查请求体，不适用评分标准 |
 | 2026-12-27 | `dry-run` | `claude-opus-5` / `medium` | `m0-mac-duo` | 仅用文字构造请求，未调用模型，不适用评分标准 |
 | 2026-12-27 | `dry-run` | `claude-opus-5` / `medium` | `no-text` | 仅用文字构造请求（空文本提示），未调用模型，不适用评分标准 |
+| 2026-12-28 | `genuine` | `claude-opus-5` / `medium` | `m0-mac-duo` | **不合格，差一项**：一句话概要没有写出 `iPhone Duo`（内容要点里有）。其余事实都保住了，没有抄入错字，没有编造，也没有把 15999 元说成软件售价。请求由 `wx-dlh summarize` 构造，经 Claude Code CLI 发出，未经过 `post_messages` 的 HTTP 调用 |
