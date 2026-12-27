@@ -26,7 +26,7 @@
    解密 Worker 的钩子从 CUT 消息里取单个视频的链接、decode_key 和文件大小
         │
         ▼
-④ 回传给 wx-dlh：POST 同源的 /__wx-dlh/capture，代理拦下，不转发上游
+④ 网页同源 POST 到 /__wx-dlh/capture，解密 Worker 跨源 POST 到 https://res.wx.qq.com/__wx-dlh/capture，两种请求都由代理拦截，不转发给上游。
    （参考实现用哨兵域名 aaaa.com 做这件事）
         │
         ▼
@@ -50,9 +50,9 @@
 
 - **Python**：MITM 代理（注入 + 抓取 `decode_key`）、keystream、直连下载、XOR 解密、以及提供管理与下载面板的 web server。运行时**只有一个第三方依赖** `mitmproxy`（代理与 CA），其余都是标准库：下载走 `urllib`，面板走 `http.server`
 - **JavaScript**：注入到视频号页面里的 hook 脚本 `web/inject.js`，和加在微信解密脚本前面的 `web/worker-hook.js`
-- **假设 WeChat 运行在同一台 Linux 机器上** —— 注意参考实现只支持 Win/Mac（代理设置走 Windows 注册表或 macOS `networksetup`，没有 Linux 分支），Linux 侧是自己打通的，见 `docs/project-background.md`
+- [1.0.0 的目标平台](https://github.com/amyteq/at_wxclip/issues/11#issuecomment-8113179232)包括 Linux、Windows 和 macOS。目前 **Linux 原生安装已验证**，Windows 和 macOS 均未验证。
 
-只有**路由**（怎么让 WeChat 的流量到代理）和**信任**（怎么让它接受这张 CA）是平台相关的，其余部分换机器不用动。这两件事目前只在 Linux 上实测过；Windows / macOS 上 `wx-dlh` 会明说没验证过 —— 信任交给 `wx-dlh ca --install`（本机没装 wx-dlh 就用 `scripts/trust-ca.sh`，见下面那张表），路由还没有代码 —— 而不是照着 Linux 猜一遍（`wx_dlh/platforms.py`）。**在 WSL 里报的也是 Windows**：`sys.platform` 是 linux，但 WeChat 跑在宿主机上，要路由、要装证书的都是那台机器，所以平台边界和信任库取的是同一个答案（和 `wx-dlh ca` 装进宿主证书库一致），`wx-dlh proxy` / `capture` 在 WSL 里一样会提示没验证过。要去那两个平台上打通的人，清单在 `docs/cross-platform-verification.md`，跟踪在 issue #11。
+每个平台都要确认微信是否使用代理、是否信任本地 CA。在 WSL 里运行 `wx-dlh` 时，微信在 Windows 宿主机上，`wx-dlh ca` 默认使用 Windows 的证书库。`wx-dlh proxy` 和 `wx-dlh capture` 也会提示 Windows 未验证。各平台的验证进度见 [#11](https://github.com/amyteq/at_wxclip/issues/11)。
 
 **keystream 不再需要 Node。** 参考实现把它交给 `decrypt.js`（5.2 MB 的 Emscripten 产物，wasm 以 base64 内嵌，导出 `getDecryptionArray(seedString)`）；M1 把它认出来是标准 ISAAC64，用 `decode_key` 作种子填进结果数组第 0 槽，每个 64 位字按**大端**吐出 131072 字节。`wx_dlh/keystream.py` 就是这个算法的 Python 实现，和 `decrypt.js` 的输出**逐字节一致**——`evals/README.md` 的黄金样本表由 `decrypt.js` 生成，`tests/test_keystream.py` 每次都比对，`tools/keystream-golden.mjs` 可以重新生成这张表并顺手校验移植版。
 
@@ -84,7 +84,7 @@ python -m wx_dlh --help
 
 公开展示时，仓库 CI 只保留维护者手动触发，不因 push、PR、issue、评论或提及自动运行；本地检查仍用 `make lint test`。GitHub App、仓库互动入口和 Actions 开关是独立设置，不能仅靠 workflow 文件关闭，公开前按 [公开检查清单](docs/public-release.md) 分别核实。源码公开不代表 PyPI 已发布，也不扩大下文记录的跨平台或模型验证范围。
 
-准备工作两步，细节和判定方法见 `docs/M0-runbook.md`：
+在 [Windows](docs/cross-platform-verification.md#windows) 或 [macOS](docs/cross-platform-verification.md#macos) 上逐关验证时，请按手册启动代理，在微信内设置代理并重启微信。检查路由后，安装 CA 并再次重启微信。下面是日常抓取的步骤，Linux 详见 `docs/M0-runbook.md`。
 
 ```bash
 .venv/bin/python -m wx_dlh ca             # 生成本地 CA，打印指纹，列出这台机器有哪些信任库
@@ -97,30 +97,36 @@ python -m wx_dlh --help
 
 `scripts/trust-ca.sh` 是同一套逻辑的 shell 版，参数完全一样（`scripts/trust-ca.sh --install --system` ≡ `wx-dlh ca --install --system`），留给本机没装 wx-dlh 的情况，比如 wx-dlh 跑在 Docker 里、宿主机只需要信任 CA。**它要有 openssl**：证书先用 openssl 解析过才会进信任库，查库、删库也都按它算出来的指纹；没有 openssl 就直接报错退出，不会把一个没读过的文件装进信任库。`wx-dlh ca` 不需要 openssl。
 
-| 系统 | 默认（不要 sudo） | `--system` | 状态 |
+| 系统 | 默认（不要 sudo） | `--system` | 端到端验证 |
 |------|------------------|-----------|------|
 | Linux | Flatpak 沙箱 NSS + `~/.pki/nssdb` | 发行版的信任锚目录：Arch、Fedora/RHEL（`update-ca-trust`）、Debian/Ubuntu、openSUSE（`update-ca-certificates`） | 已实测（M0） |
-| macOS | 登录钥匙串，仅当前用户信任（会弹密码框） | 系统钥匙串，admin 域信任（sudo；参考实现用的就是它） | **未在真实 WeChat 上验证**（#11） |
+| macOS | 登录钥匙串，仅当前用户信任（会弹密码框） | 系统钥匙串，admin 域信任（sudo；参考实现用的就是它） | **未验证**（#11） |
 | Windows | `CurrentUser\Root`（certutil，会弹确认框） | `LocalMachine\Root`（要「以管理员身份」开的 shell） | **未验证**（#11） |
 
 Windows 上用 Windows 自己的 Python 跑就行，不需要 Git Bash（shell 版才要 Git Bash / MSYS2 / Cygwin）；**在 WSL 里跑也是装进 Windows 宿主的证书库**，因为 WeChat 跑在宿主上，WSL 发行版自己的信任库它根本不看（`--os linux` 可以改回去）。查找证书按指纹，不按名字（所有 mitmproxy CA 都叫 `mitmproxy`）；指纹由 Python 自己算，不需要 openssl（shell 版要）。
 
-然后一条命令从播放到可播放文件（默认抓到第一个就停，文件落在 `downloads/`）：
+装好 CA 后，运行 `wx-dlh capture` 即可启动代理，无需另开 `wx-dlh proxy`。默认下载并解密第一个文件后，`capture` 会自动停止代理，文件保存在 `downloads/`。
 
 ```bash
 .venv/bin/python -m wx_dlh capture           # 起代理 → 注入 → 抓 key → 下载 → 解密
 .venv/bin/python -m wx_dlh capture --count 3 --max-size 200m --wait 120
 ```
 
+在 Windows 和 macOS 上原生安装时，等代理启动后，在**微信的网络设置**中手动填写 HTTP 代理 `127.0.0.1:8899`。Windows 从系统托盘退出微信，macOS 按 ⌘Q 完全退出微信。重新打开微信，在视频号播放一条视频。代理停止后，在微信里关闭网络代理。无需更改系统代理，1.0.0 不提供自动配置。
+
 拆开来用也行：
 
 ```bash
 wx-dlh proxy                                 # 只抓，不下载；事件写进 captures/
-wx-dlh download --list                       # 看最近一次抓到了哪些 media
+wx-dlh download --list                       # 查看最近写入的日志中的视频、编号和抓取时间
 wx-dlh download --from-capture --index 2     # 按序号下载并解密
 wx-dlh download <url> --key <decode_key>     # 手工给地址和 key
 wx-dlh decrypt <file> --key <decode_key>     # 只对已下载的密文重跑解密
 ```
+
+`download --list` 每行末尾的 `captured 2026-01-02 03:04:05 UTC` 表示代理收到抓取事件的时间。同一事件里的视频共用这个时间。时间缺失或无效时显示 `capture time unknown`。微信可能会预加载视频，单凭抓取时间无法判断你点开了哪一条。
+
+`--list` 和 `--from-capture` 每次都读取最近写入的一份日志，按记录顺序从 0 给可下载的条目编号，重复出现的视频也各占一个编号。只要这份日志没变，就可以用 `--index` 选择列表中对应的条目。日志更新或切换后，请重新运行 `--list` 核对编号。
 
 **媒体下载默认直连 CDN。** 手动下载（`download`）、自动下载（`capture`）和面板下载（`serve`）共用这条规则。WeChat 使用的抓取代理负责获取 URL 和 `decode_key`，下载器不会自动使用它。进程环境里的 `WX_DLH_OUTBOUND_PROXY` 未设置或为空时，下载器忽略系统代理和 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`（含小写形式）。
 
@@ -134,7 +140,7 @@ wx-dlh decrypt <file> --key <decode_key>     # 只对已下载的密文重跑解
 
 ### 面板（浏览器里挑）
 
-网页一次 capture 会带回整屏 feed（实测 8 条），用命令行得靠 `--index` 猜编号。面板上可以看完再点要下载的那条。
+网页一次抓取可能带回一整屏视频（实测 8 条）。在面板上可以对照抓取时间和说明，点选要下载的视频。
 
 ```bash
 .venv/bin/python -m wx_dlh serve            # 默认 http://127.0.0.1:8080
@@ -143,7 +149,9 @@ wx-dlh decrypt <file> --key <decode_key>     # 只对已下载的密文重跑解
 
 它和 `wx-dlh proxy` 是两个进程：面板只探一下代理端口通不通，并把该跑的命令显示出来。典型用法是两个终端，一个跑 `wx-dlh proxy`，一个跑 `wx-dlh serve`，然后在 WeChat 里播视频、在浏览器里点下载。面板每次请求都重读 `captures/`，所以不用重启它。
 
-面板上有：代理状态、捕获列表（说明、大小、`decode_key`、是否已下载）、下载进度、以及下载目录里的文件（可以直接播或另存为；`/files/` 支持 Range，所以拖进度条也没问题）。
+面板显示代理状态、捕获列表、下载进度和下载目录里的文件。文件可以直接播放或另存为，`/files/` 支持 Range，可以拖动播放进度条。
+
+捕获列表的「抓取时间」是代理收到事件的时间（UTC），缺失或无效时显示「未知」。同一链接只列一次，时间取自最新记录。来自 liteapp 的视频如果仍没有标题，「说明」栏会提示「来自 liteapp，可能是微信预加载的视频」。抓到记录并不表示你点开过这条视频。列表还会显示大小、`decode_key` 和下载状态。
 
 **面板不接受 URL**，只接受它刚展示过的那条记录的裸 `url`，不在抓取记录里的一概拒绝 —— 否则浏览器里的任意页面都能驱使这个进程去抓任意地址并写进下载目录。同理，`decode_key` 出去是 JSON 字符串，页面只把它当文本显示：裸数字一经 `JSON.parse` 就会静默丢精度。
 
@@ -154,6 +162,8 @@ wx-dlh decrypt <file> --key <decode_key>     # 只对已下载的密文重跑解
 同源的 `/__wx-dlh/*` 比参考实现的 `res.wx.qq.com` + 哨兵域名 `aaaa.com` 少一层 CSP 与跨域风险，代价是页面必须是 HTML 响应。M0 已经确认 Linux 客户端走的就是 `channels.weixin.qq.com` 的 H5 页面，注入路线成立。
 
 ### 用 Docker 跑
+
+宿主机上的微信连接 Docker 容器内的 `wx-dlh` 代理，这种用法在 macOS 和 Windows 上均未测试，不在 1.0.0 的支持范围内。详见 [Docker 指南](docs/docker.md#验证过什么)。
 
 Python 环境、mitmproxy、代理、面板和 `capture` 也可以都放进容器（`python:3.12.12-slim-trixie`）：
 
@@ -198,7 +208,7 @@ wx-dlh summarize <视频|目录>           # 只总结
 wx-dlh summarize <目录> --dry-run      # 把请求体打出来看，不发请求
 ```
 
-**截屏**时，`wx-dlh shots` 默认先截取第 0、1、2 秒的画面，跳过超出画面范围的时刻（片长未知时片头只截第 0 秒），再按 ffmpeg 的场景分数挑选后续变化最大的画面。检测结果（含首帧）少于 `--min-shots` 时，剩余名额用于在最后一张片头截图之后均匀取帧。指定 `--every` 则只按固定间隔截屏。音频可能比画面长，因此程序会用 ffprobe 探测视频末帧，把截图时间限制在末帧及以前。`shots.json` 仍记录文件总时长。若视频流时长未知、探测失败、超时或读满 512 个包，就沿用原来的片长规则。此时仍可能截不到画面，命令会报错退出。
+**截屏**时，`wx-dlh shots` 默认在第 0、1、2 秒各截一张，跳过超出画面范围的时刻（片长未知时片头只截第 0 秒）。片头截图计入 `--max-shots` 上限（默认 12 张）。接着按 ffmpeg 的场景分数挑选后续变化最大的画面，检测结果（含首帧）少于 `--min-shots` 时则在片头之后均匀取帧。如果只选到了片头，第 2 秒之后还有可截的画面且张数未达上限，程序会再截一张。优先选场景切换处，没有合适的切换点就取剩余画面的中点。指定 `--every` 则只按固定间隔截屏，不受张数上限限制。音频可能比画面长，因此程序会用 ffprobe 探测视频末帧，把截图时间限制在末帧及以前。`shots.json` 仍记录文件总时长。若视频流时长未知、探测失败、超时或读满 512 个包，就沿用原来的片长规则。此时仍可能截不到画面，命令会报错退出。
 
 **文字提取先走 OCR 这条路**：视频号下载下来没有字幕流（字幕是烧进画面的），而实测样本本身就是一张文字卡片 —— 内容全在画面上，没有旁白。截屏已经有了，OCR 只是每张多调一次 `tesseract`，不下模型、不加 Python 依赖。同一张卡片跨帧重复的行会按相似度合并，但**数字不同就不算重复**（宁可留一条近似重复，也不能把金额、版本号删掉）。语音转写是记在册上的下一条路，`text.json` 里的 `source` 字段就是留给它区分的。
 

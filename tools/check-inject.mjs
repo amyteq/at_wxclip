@@ -177,6 +177,9 @@ const [cutPost] = worker.captures();
 assert.equal(cutPost.url, `https://res.wx.qq.com${CAPTURE_PATH}`);
 assert.equal(cutPost.init.headers["Content-Type"], "text/plain;charset=UTF-8");
 assert.equal(cutPost.init.credentials, "omit");
+assert.equal(cutPost.body.page_url, "worker:blob:");
+assert.equal(cutPost.body.user_agent, "worker UA");
+assert.equal(cutPost.body.wx_dlh_version, "test");
 assert.equal(cutPost.body.api, "decrypt-worker:CUT");
 assert.deepEqual(cutPost.body.media, [
   {
@@ -192,6 +195,7 @@ assert.deepEqual(cutPost.body.media, [
 
 worker.post({ ...cut, url: `${CLIP}&token=two&taskid=pc-2` });
 assert.equal(worker.captures().length, 1, "a seek reported the same clip again");
+assert.equal(worker.sent.length, 2, "a seek counted as a skip");
 
 const ignored = [
   new ArrayBuffer(8),
@@ -213,6 +217,67 @@ assert.deepEqual(
 );
 assert.equal(worker.scope.received.length, 3 + ignored.length, "the worker lost a message");
 console.log("ok  worker hook reported each clip once, the worker received every message");
+
+// 7. Each new worker reports the first skip, without the CUT or the usual client fields.
+const badSeed = { ...cut, seed: "undefined", extra: "private-message" };
+const disabled = { ...badSeed, disableDecrypt: 1 };
+for (const [message, reason] of [
+  [{ cmd: "CUT", url: cut.url }, "invalid_seed"],
+  [{ ...cut, seed: Number(KEY) }, "invalid_seed"],
+  [{ ...cut, seed: "" }, "invalid_seed"],
+  [badSeed, "invalid_seed"],
+  [{ ...cut, seed: KEY + "0" }, "invalid_seed"],
+  [{ ...cut, disableDecrypt: true }, "unencrypted"],
+  [disabled, "unencrypted"],
+  [{ cmd: "CUT", disableDecrypt: true }, "unencrypted"],
+]) {
+  const fresh = startWorker();
+  fresh.post(message);
+  assert.equal(fresh.sent.length, 2);
+  const { url, init, body } = fresh.sent[1];
+  assert.equal(url, `https://res.wx.qq.com${CAPTURE_PATH}`);
+  assert.equal(init.method, "POST");
+  assert.equal(init.headers["Content-Type"], "text/plain;charset=UTF-8");
+  assert.equal(init.credentials, "omit");
+  assert.deepEqual(body, { kind: "worker_skip", reason, count: 1 });
+  fresh.post(cut);
+  assert.equal(fresh.captures().length, 1, "a skipped CUT reserved the address");
+  assert.deepEqual(fresh.scope.received, [message, cut]);
+}
+
+const interleaved = startWorker();
+interleaved.post({ ...disabled, cmd: "PAUSE" });
+interleaved.post({ cmd: "CUT" });
+interleaved.post({ cmd: "CUT", url: 42 });
+assert.equal(interleaved.sent.length, 1, "reported a non-CUT or a message with no address");
+
+for (let i = 1; i <= 9; i++) {
+  interleaved.post(badSeed);
+  if (i <= 3) interleaved.post(disabled);
+}
+assert.deepEqual(interleaved.sent.slice(1).map((p) => p.body), [
+  { kind: "worker_skip", reason: "invalid_seed", count: 1 },
+  { kind: "worker_skip", reason: "unencrypted", count: 1 },
+  { kind: "worker_skip", reason: "invalid_seed", count: 2 },
+  { kind: "worker_skip", reason: "unencrypted", count: 2 },
+  { kind: "worker_skip", reason: "invalid_seed", count: 4 },
+  { kind: "worker_skip", reason: "invalid_seed", count: 8 },
+]);
+assert.equal(interleaved.scope.received.length, 15);
+console.log("ok  worker skips report only per-reason snapshots at powers of two");
+
+// 8. Failed diagnostics must neither retry nor interrupt the worker's own listener.
+const failing = startWorker();
+const attempts = [];
+failing.scope.fetch = (url, init) => {
+  attempts.push(JSON.parse(init.body).count);
+  if (attempts.length === 1) throw new Error("offline");
+  return Promise.reject(new Error("offline"));
+};
+for (let i = 0; i < 3; i++) failing.post(badSeed);
+await new Promise(setImmediate);
+assert.deepEqual(attempts, [1, 2]);
+assert.deepEqual(failing.scope.received, [badSeed, badSeed, badSeed]);
 
 for (const broken of [{ fetch: undefined }, { addEventListener: undefined }]) {
   const { scope, post } = startWorker(broken);

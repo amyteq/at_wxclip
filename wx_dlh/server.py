@@ -34,7 +34,7 @@ import socket
 import threading
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -186,7 +186,7 @@ class Dashboard:
 
     # -- what was captured ---------------------------------------------------------------
 
-    def media(self) -> list[Media]:
+    def _media_rows(self) -> list[pipeline.CaptureRow]:
         """Captured media, newest capture first, one entry per bare `url` including the host.
 
         Each capture gets a fresh `url_token` and older tokens can expire, so we read
@@ -198,18 +198,10 @@ class Dashboard:
 
         The decrypt worker knows no titles, so its entry takes them from the page's one.
         """
-        out: dict[str, Media] = {}
-        for log in pipeline.capture_logs(self.settings.capture_dir):
-            for record in reversed(pipeline.read_capture_log(log)):
-                for media in pipeline.media_from_log([record], only_valid=False):
-                    if not media.url:
-                        continue
-                    newest = out.setdefault(media.url, media)
-                    if not (newest.description or newest.nickname):
-                        out[media.url] = replace(
-                            newest, description=media.description, nickname=media.nickname
-                        )
-        return list(out.values())
+        return pipeline.latest_rows(self.settings.capture_dir)
+
+    def media(self) -> list[Media]:
+        return [row.media for row in self._media_rows()]
 
     def find(self, url: str) -> Media | None:
         """The captured entry for a bare `url`, which is all the panel is allowed to ask
@@ -300,7 +292,11 @@ class Dashboard:
             "capture_dir": str(self.settings.capture_dir),
             "download_dir": str(self.settings.download_dir),
             "logs": [str(p) for p in pipeline.capture_logs(self.settings.capture_dir)],
-            "media": [self.media_json(m) for m in self.media()],
+            "media": [
+                self.media_json(row.media)
+                | {"capture_time": row.capture_time, "liteapp": row.liteapp}
+                for row in self._media_rows()
+            ],
             "downloads": self.downloads(),
             "jobs": [job.as_json() for job in self.jobs()],
         }
@@ -334,10 +330,10 @@ class Dashboard:
             self._job_for_url[media.url] = job.id
 
         if dest.is_file() and not overwrite:
-            job.state = JOB_SKIPPED
             job.path = str(dest)
             job.downloaded = dest.stat().st_size
             job.finished_at = _now()
+            job.state = JOB_SKIPPED
             return job
 
         self._pool.submit(self._fetch, job, media, dest, overwrite)
@@ -364,19 +360,19 @@ class Dashboard:
                 on_progress=on_progress,
             )
         except Exception as exc:  # one failed clip must not take the panel down
-            job.state = JOB_FAILED
             job.error = str(exc)
             job.finished_at = _now()
+            job.state = JOB_FAILED
             self.echo(f"!! download failed: {exc}")
             return
 
-        job.state = JOB_DONE
         job.path = str(result.path)
         job.name = Path(result.path).name
         job.downloaded = result.size
         job.total = result.size
         job.looks_like_mp4 = result.looks_like_mp4
         job.finished_at = _now()
+        job.state = JOB_DONE
         self.echo(f"<- {result.summary()}")
         if not result.looks_like_mp4:
             self.echo("!! the decrypted head is not an mp4 box - the decode_key looks wrong")

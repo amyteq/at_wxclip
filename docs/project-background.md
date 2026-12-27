@@ -83,27 +83,45 @@
 
 顺带记下两件事：WeChat **不在磁盘上留视频缓存**（播完一段后在 `~/xwechat_files`、`~/.xwechat` 里找不到任何近期写入的大文件），所以没有「直接读缓存文件」这条捷径；`--remote-debugging-port` 在二进制里也存在，同一个 LD_PRELOAD 机制可以打开它，届时能用 CDP 直接注入、完全不需要 MITM，但那会开一个调试端口，非必要不开。
 
-## Windows 客户端（未实测）
+## Windows 客户端
 
-**这一节还没有结论**，位置先开在这里，等有机器实测时填。已经知道的只有参考实现在 Windows 上怎么做 —— 那是**它的**做法，不是这台机器上验过的事实：
+**Windows 是 1.0.0 的目标平台，目前还不能标为已验证。** 2026-12-27 的实测抓到了视频，下载和播放也都成功，但 TLS 信任一项按现有判据不算通过，判据由 [#57](https://github.com/amyteq/at_wxclip/issues/57) 修改。原生安装请参阅 [Windows 代理设置与验证步骤](cross-platform-verification.md#windows)。
+
+- **报告：** [#11 的 Windows 实测](https://github.com/amyteq/at_wxclip/issues/11#issuecomment-8122830172)只覆盖一台 Windows 11（x64）电脑和一个微信版本（4.1.15.12）。所测版本 `f6aa298` 的代理、注入脚本和下载代码与合并后的 `cc7a722` 相同。代理只在微信内设置，系统代理保持关闭。
+- **客户端类型：** 视频号使用微信自带的本地包（liteapp），与 macOS 微信 4.2.1 相同。
+- **通过的检查：** 路由、注入、抓取（3 条）、下载与解密，视频是 H.264，音频是 AAC。
+- **TLS 信任：** 解密脚本 7 次都成功加载并改写。`res.wx.qq.com` 另有 2 次握手由微信中断，约 1 秒后恢复正常。
+- **本地播放：** 机主确认下载的视频有画面、有声音。
+- **已知问题：** 抓到的 3 条视频都没有标题，见 [#56](https://github.com/amyteq/at_wxclip/issues/56)。另有 4 条视频经过代理但没有抓到，原因不明，见 [#55](https://github.com/amyteq/at_wxclip/issues/55)。
+
+### Windows 参考实现的历史做法
+
+以下是参考实现的源码记录。使用 wx-dlh 无需修改系统代理。
 
 - **代理设置**：写注册表 `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings` 的 `ProxyServer`（`REG_SZ`，`host:port`）与 `ProxyEnable`（`REG_DWORD` 1），即 WinINET 那一套。撤销只把 `ProxyEnable` 写 0，`ProxyServer` 留着；也不发 `INTERNET_OPTION_SETTINGS_CHANGED` 通知已经跑着的进程。
 - **CA 安装**：`public/w_c.exe -c -add <cert> -s root`（`certmgr.exe` 的参数形状），装进**当前用户**的 Root 存储，不需要管理员；判定是 stdout 里有 `Succeeded`。
 
-最关键的未知是 **webview**：Linux 上视频号跑在自带的 Chromium 122（`WeChatAppEx`）里，它既不吃应用内代理设置、也不查任何系统信任库。参考实现在 Windows 上能成，**暗示**那里的内核会查系统证书库 —— 但这是推断。Linux 那一轮的全部代价就花在「看起来该成立的推断」上，所以这一条必须实测，不能假定。
+## macOS 客户端
 
-问题清单与判定标准见 `docs/cross-platform-verification.md`。
+**macOS 是 1.0.0 的目标平台，目前未验证。** [#46 的修复](https://github.com/amyteq/at_wxclip/issues/46#issuecomment-8122180566)已通过 [PR #50](https://github.com/amyteq/at_wxclip/pull/50) 合并。待机主在同一台 Mac 上按 [macOS 验证步骤](cross-platform-verification.md#macos)复测合并后的版本。
 
-## macOS 客户端（未实测）
+- 复测日期和 [#11](https://github.com/amyteq/at_wxclip/issues/11) 报告链接待补，`wx-dlh` 构建版本待补。
+- 路由、TLS 信任、注入、抓取、下载与解密、`ffprobe` 编码检查（H.264 和 AAC）的逐项结果待补。
+- 本地播放结果待补，需机主确认本次下载并解密的同一文件有画面、有声音。
 
-同上，位置先开着。参考实现的做法：
+### macOS 早期实测与原型
 
-- **代理设置**：`networksetup -listallnetworkservices` 列出网络服务，筛出有 IP 的，逐个 `networksetup -setsecurewebproxy "<服务>" <host> <port>`；撤销用 `-setsecurewebproxystate "<服务>" off`。**只设了 HTTPS 代理，没设 HTTP 代理。** 它筛网络服务的那一行 `networksetup getinfo "<服务>" | grep "^IP address:\s\d"` 有**两类**毛病：一是 `getinfo` 少了连字符（`networksetup(8)` 的子命令写作 `-getinfo`），二是那个正则里 `\s` 和 `\d` **两个转义都不是 POSIX BRE**（GNU grep 认 `\s` 不认 `\d`，都是扩展；按 Apple 公开的 grep 源码，认不出来的转义当字面字符处理，所以 macOS 上 `\s` 多半只匹配字母 `s` —— 待实测确认）；任一处都会让这条管道判成「这个服务没有 IP」，筛空后 `setProxy` 直接抛 `no network`。还没人在 Mac 上跑过，上机第一件事就是把两类原因拆开验（命令与判定见 `docs/cross-platform-verification.md` 的 macOS 一节），别照抄；真要修也别只换 `\d`，照对照组那一行写成 `-getinfo` + `grep -E '^IP address: [0-9]'`，两个转义一起消掉。
-- **CA 安装**：**它不自动装**。把 `sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain <cert>` 复制到剪贴板，弹窗让人自己粘到终端跑。
+[#11 的早期记录](https://github.com/amyteq/at_wxclip/issues/11#issuecomment-8121573693)区分了两次运行，均不计入合并后的复测。
 
-未知同 Windows：webview 走不走系统代理、查不查系统钥匙串。另外参考实现的注释说 macOS 的 `err_msg` 是 `finderH5ExtTransfer:ok`，而 Linux 实测是「api 名同 macOS、`err_msg` 同 Windows」的混血，所以这一条在 macOS 上也要实测确认，不要照搬注释。
+- **`ccc2141` 抓取失败。** 2026-12-27，在 macOS 26.4.1（arm64）和微信 4.2.1 上，请求到达了代理，TLS 验证通过。视频号使用微信自带的本地包（liteapp），没有页面 HTML 经过代理，导致页面注入失败。该次未测试播放。
+- **原型单独测试成功。** 机主确认回放时有声音。
 
-问题清单与判定标准见 `docs/cross-platform-verification.md`。
+### macOS 参考实现的历史做法
+
+以下是参考实现的源码记录。使用 wx-dlh 无需修改系统代理。
+
+- 参考实现用 `networksetup -setsecurewebproxy` 设置系统 HTTPS 代理。`getinfo` 缺少连字符，且筛选 IP 地址的正则表达式使用了非标准转义，可能导致它找不到网络服务。详见[源码分析](cross-platform-verification.md#macos-参考实现的历史做法)。
+- 参考实现把 `sudo security add-trusted-cert` 命令复制到剪贴板，提示用户手动将 CA 装入系统钥匙串。
 
 ## 待确认的前提
 

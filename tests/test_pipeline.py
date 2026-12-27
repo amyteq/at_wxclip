@@ -2,6 +2,7 @@
 
 import json
 import threading
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -10,6 +11,7 @@ from wx_dlh.capture import Media, parse_event
 from wx_dlh.downloader import DownloadResult
 from wx_dlh.pipeline import (
     CaptureRunner,
+    capture_rows,
     media_from_log,
     newest_capture_log,
     read_capture_log,
@@ -18,7 +20,7 @@ from wx_dlh.pipeline import (
 KEY = "1234567890"
 
 
-def media_payload(n: int, *, key: str = KEY, size: int = 4_000_000) -> dict:
+def media_payload(n: int, *, key: str = KEY, size: int | None = 4_000_000) -> dict:
     return {
         "url": f"https://finder.video.qq.com/251/clip{n}",
         "url_token": f"?token={n}",
@@ -39,6 +41,12 @@ def capture_event(count: int = 8, **kw):
                 "media": [media_payload(n, **kw) for n in range(count)],
             }
         )
+    )
+
+
+def worker_event(media: dict):
+    return parse_event(
+        json.dumps({"kind": "capture", "api": "decrypt-worker:CUT", "media": [media]})
     )
 
 
@@ -164,6 +172,76 @@ def test_a_clip_over_max_size_is_skipped(tmp_path):
     assert recorder.calls == []
 
 
+@pytest.mark.parametrize("missing", [True, False], ids=["missing", "null"])
+def test_unknown_size_leaves_the_download_slot_open(tmp_path, missing):
+    first = media_payload(0, size=None)
+    if missing:
+        del first["file_size"]
+    recorder = Recorder()
+    said = []
+    runner = CaptureRunner(
+        tmp_path, max_size=200 << 20, stop_after=1, echo=said.append, download=recorder
+    )
+    with closing(runner):
+        runner.on_event(worker_event(first))
+        assert not runner._seen
+        assert not runner.results and not runner.failures and not runner.wait(0)
+        [notice] = said
+        assert "skipping" in notice and "unknown size" in notice and "--max-size" in notice
+        assert first["url"] not in notice and KEY not in notice
+        runner.on_event(worker_event(media_payload(1, size=100 << 20)))
+
+    [call] = recorder.calls
+    assert call["url"].endswith("clip1?token=1")
+    assert len(runner.results) == 1 and not runner.failures
+    assert runner.wait(0)
+
+
+def test_size_at_the_limit_after_unknown_is_downloaded_once(tmp_path):
+    url = "https://first.example/clip?id=1"
+    unknown = media_payload(0, size=None) | {"url": url, "url_token": "&token=old"}
+    known = media_payload(0, key="987654321", size=200 << 20) | {
+        "url": url,
+        "url_token": "&token=new",
+    }
+    other = known | {"url": "https://other.example/clip?id=1", "url_token": "&token=other"}
+    recorder = Recorder()
+    runner = CaptureRunner(tmp_path, max_size=200 << 20, stop_after=0, download=recorder)
+    with closing(runner):
+        for payload in (unknown, known, other):
+            runner.on_event(worker_event(payload))
+
+    [call] = recorder.calls
+    assert call["url"] == url + "&token=new"
+    assert call["decode_key"] == "987654321"
+    assert call["expected_size"] == 200 << 20
+    assert len(runner.results) == 1 and not runner.failures
+    assert not runner.wait(0)
+
+
+def test_oversized_then_unknown_reports_both_skips(tmp_path):
+    recorder = Recorder()
+    said = []
+    runner = CaptureRunner(tmp_path, max_size=200 << 20, echo=said.append, download=recorder)
+    with closing(runner):
+        runner.on_event(worker_event(media_payload(0, size=585 << 20)))
+        runner.on_event(worker_event(media_payload(0, size=None)))
+
+    assert not recorder.calls and not runner._seen
+    assert not runner.results and not runner.failures and not runner.wait(0)
+    over, unknown = said
+    assert "over --max-size" in over and "unknown size" in unknown
+    assert all("skipping" in line and "https://" not in line and KEY not in line for line in said)
+
+
+@pytest.mark.parametrize(("size", "limit"), [(None, None), (0, 200 << 20)])
+def test_unlimited_unknown_and_known_zero_are_downloaded(tmp_path, size, limit):
+    runner, recorder = run_once(tmp_path, capture_event(count=1, size=size), max_size=limit)
+    [call] = recorder.calls
+    assert call["expected_size"] == size
+    assert len(runner.results) == 1 and not runner.failures and runner.wait(0)
+
+
 def test_a_key_that_lost_precision_is_refused_before_anything_downloads(tmp_path):
     said = []
     runner = CaptureRunner(tmp_path, echo=said.append, download=Recorder())
@@ -262,6 +340,22 @@ def test_media_from_log_keeps_only_entries_that_can_be_downloaded(tmp_path):
     entries = media_from_log(records)
     assert [e.url for e in entries] == ["https://finder.video.qq.com/251/clip0"]
     assert len(media_from_log(records, only_valid=False)) == 3
+
+
+@pytest.mark.parametrize(
+    ("received_at", "expected"),
+    [
+        ("2026-01-02T11:04:05+08:00", "2026-01-02 03:04:05 UTC"),
+        ("2026-01-02T03:04:05Z", "2026-01-02 03:04:05 UTC"),
+        ("2026-01-02T03:04:05", None),  # No time zone to convert from.
+        ("2026-02-30T03:04:05+00:00", None),
+        (123, None),
+    ],
+)
+def test_capture_time_requires_a_valid_timestamp_with_a_zone(received_at, expected):
+    record = {"received_at": received_at, "media": [media_payload(0)]}
+    [row] = capture_rows([record])
+    assert row.capture_time == expected
 
 
 @pytest.mark.parametrize("count", [1, 8])

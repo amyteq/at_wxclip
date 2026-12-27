@@ -8,17 +8,25 @@ that tries to climb out of the download directory. The downloader itself is a st
 
 import json
 import os
+import re
+import shutil
+import subprocess
 import threading
 import time
 import urllib.error
 import urllib.request
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 
+from wx_dlh import downloader
+from wx_dlh.__main__ import main
+from wx_dlh.capture import CaptureLog
 from wx_dlh.config import Settings
-from wx_dlh.downloader import DownloadResult
-from wx_dlh.server import Dashboard, make_server, parse_byte_range
+from wx_dlh.downloader import DownloadResult, suggest_filename
+from wx_dlh.inject import asset_source
+from wx_dlh.server import Dashboard, Job, make_server, parse_byte_range
 
 KEY = "1234567890"
 #: The key from the background notes: 20 digits, and a float rounds it to
@@ -167,6 +175,146 @@ def panel(settings: Settings):
 # -- what the panel shows ----------------------------------------------------------------
 
 
+PAGE_EVENT = {
+    "kind": "capture",
+    "api": "finderH5ExtTransfer",
+    "received_at": "2026-01-02T03:04:05+00:00",
+}
+WORKER_EVENT = {
+    "kind": "capture",
+    "api": "decrypt-worker:CUT",
+    "received_at": "2026-01-02T03:04:06+00:00",
+}
+
+
+@pytest.fixture
+def dashboard(settings, monkeypatch):
+    monkeypatch.setattr("wx_dlh.server.port_open", lambda host, port: False)
+    with closing(Dashboard(settings, download=Recorder(), echo=lambda line: None)) as dashboard:
+        yield dashboard
+
+
+@pytest.fixture
+def capture_feed(captures, dashboard):
+    log = CaptureLog(captures)
+    log.append({"media": [media_payload(5)]})
+    log.append(
+        {"received_at": "bad", "api": "decrypt-worker:CUT-extra", "media": [media_payload(4)]}
+    )
+    page = media_payload(0, token="?old") | {"description": "a clip", "nickname": "someone"}
+    # A newer nickname alone already prevents the older title from being copied.
+    other = media_payload(1) | {"description": "older title"}
+    log.append(PAGE_EVENT | {"media": [page, other]})
+    log.append(PAGE_EVENT | {"media": [media_payload(2, key=BIG_KEY), media_payload(3, key="bad")]})
+    log.append(WORKER_EVENT | {"media": [media_payload(1) | {"nickname": "作者"}]})
+    log.append(WORKER_EVENT | {"media": [media_payload(0, token="?new")]})
+    return dashboard.state()["media"]
+
+
+def test_capture_time_and_source_follow_each_event(capture_feed):
+    assert [(row["url"], row["capture_time"], row["liteapp"]) for row in capture_feed] == [
+        (media_payload(0)["url"], "2026-01-02 03:04:06 UTC", True),
+        (media_payload(1)["url"], "2026-01-02 03:04:06 UTC", True),
+        (media_payload(2)["url"], "2026-01-02 03:04:05 UTC", False),
+        (media_payload(3)["url"], "2026-01-02 03:04:05 UTC", False),
+        (media_payload(4)["url"], None, False),
+        (media_payload(5)["url"], None, False),
+    ]
+    assert capture_feed[3]["decode_key_ok"] is False
+
+
+def test_capture_time_and_token_survive_title_fallback(dashboard, capture_feed):
+    row = capture_feed[0]
+    assert row["capture_time"] == "2026-01-02 03:04:06 UTC"
+    assert row["liteapp"] is True
+    assert (row["description"], row["nickname"]) == ("a clip", "someone")
+    assert row["name"] == suggest_filename(row["url"], description="a clip")
+    assert dashboard.find(row["url"]).url_token == "?new"
+
+
+def test_capture_time_and_preload_hint_render_in_their_columns(capture_feed):
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is needed to render the dashboard")
+    # Keep the initial poll pending. Drive renderMedia directly with the real state rows.
+    script = """
+        const fs = require("fs");
+        class Element {
+          children = [];
+          textContent = "";
+          appendChild(node) { this.children.push(node); }
+          append(...nodes) { this.children.push(...nodes); }
+          addEventListener() {}
+        }
+        const body = new Element();
+        const document = {
+          getElementById: id => id === "media" ? body : new Element(),
+          createElement: () => new Element(),
+        };
+        const page = {
+          document, fetch: () => new Promise(() => {}), setTimeout() {}, clearTimeout() {},
+        };
+        require("vm").runInNewContext(fs.readFileSync(process.argv[1], "utf8"), page);
+        page.renderMedia(JSON.parse(fs.readFileSync(0, "utf8")));
+        function text(node) {
+          if (typeof node === "string") return node;
+          return [node.textContent, ...node.children.map(text)].filter(Boolean).join(" ");
+        }
+        console.log(JSON.stringify(body.children.map(row => row.children.map(text))));
+    """
+    result = subprocess.run(
+        [node, "-e", script, str(asset_source("dashboard.js"))],
+        input=json.dumps(capture_feed),
+        capture_output=True,
+        encoding="utf-8",
+        check=True,
+    )
+    rows = json.loads(result.stdout)
+    html = asset_source("dashboard.html").read_text(encoding="utf-8")
+    header = html.split('<tbody id="media">')[0].rsplit("<thead>", 1)[1]
+    columns = re.findall(r"<th\b[^>]*>(.*?)</th>", header)
+    assert columns == ["#", "抓取时间", "说明", "大小", "decode_key", "url", ""]
+    assert all(len(row) == len(columns) for row in rows)
+    assert [row[1:3] for row in rows] == [
+        ["2026-01-02 03:04:06 UTC", "a clip someone"],
+        ["2026-01-02 03:04:06 UTC", "来自 liteapp，可能是微信预加载的视频 作者"],
+        ["2026-01-02 03:04:05 UTC", "(无说明)"],
+        ["2026-01-02 03:04:05 UTC", "(无说明)"],
+        ["未知", "(无说明)"],
+        ["未知", "(无说明)"],
+    ]
+    assert rows[2][4] == BIG_KEY
+
+
+def test_capture_time_refreshes_after_append_and_keeps_existing_file(
+    dashboard, captures, downloads
+):
+    log = CaptureLog(captures)
+    page = media_payload(0, token="?old")
+    worker = media_payload(0, token="?new")
+    log.append(PAGE_EVENT | {"media": [page]})
+    [before] = dashboard.state()["media"]
+    assert before["capture_time"] == "2026-01-02 03:04:05 UTC"
+    assert before["liteapp"] is False
+    assert before["downloaded"] is False
+
+    downloads.mkdir()
+    name = suggest_filename(page["url"])
+    (downloads / name).write_bytes(MP4_HEAD)
+    log.append(WORKER_EVENT | {"media": [worker]})
+    [after] = dashboard.state()["media"]
+    assert after["capture_time"] == "2026-01-02 03:04:06 UTC"
+    assert after["liteapp"] is True
+    assert after["description"] == after["nickname"] == ""
+    assert after["name"] == before["name"] == name
+    assert name.startswith("video-")
+    assert after["downloaded"] is True
+    assert dashboard.find(page["url"]).url_token == "?new"
+    job = dashboard.start_download(page["url"])
+    assert job.state == "skipped"
+    assert job.path == str(downloads / name)
+
+
 def test_state_lists_the_whole_captured_feed(panel, captures):
     write_log(captures, "captures-20260911-120000.jsonl", [media_payload(n) for n in range(8)])
     state = panel().state()
@@ -242,6 +390,123 @@ def test_a_worker_capture_keeps_the_title_the_page_reported(panel, captures):
     assert live.recorder.calls[0]["url"].endswith("&token=new")
 
 
+# -- CLI downloads seen by the in-process dashboard --------------------------------------
+
+
+@pytest.fixture
+def cli_recorder(settings, monkeypatch):
+    recorder = Recorder()
+    monkeypatch.setattr(downloader, "download", recorder)
+    monkeypatch.setenv("WX_DLH_CAPTURE_DIR", str(settings.capture_dir))
+    monkeypatch.setenv("WX_DLH_DOWNLOAD_DIR", str(settings.download_dir))
+    return recorder
+
+
+def append_capture(log, media):
+    with log.open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps({"kind": "capture", "media": [media]}) + "\n")
+
+
+@pytest.mark.parametrize("title_first", [True, False], ids=["title-first", "title-last"])
+@pytest.mark.parametrize("index", [0, 1])
+def test_cli_and_dashboard_share_capture_title(settings, cli_recorder, title_first, index):
+    page = media_payload(0, key=BIG_KEY, size=100, token="?page") | {
+        "description": "a clip",
+        "nickname": "author",
+    }
+    worker = media_payload(0, size=200, token="?worker")
+    rows = [page, worker] if title_first else [worker, page]
+    log = write_log(settings.capture_dir, "captures-1.jsonl", [rows[0]])
+    append_capture(log, rows[1])
+
+    assert main(["download", "--from-capture", "--index", str(index)]) == 0
+    [call] = cli_recorder.calls
+    selected = rows[index]
+    assert call["url"] == selected["url"] + selected["url_token"]
+    assert call["decode_key"] == selected["decode_key"]
+    assert call["expected_size"] == selected["file_size"]
+    assert call["dest"] == settings.download_dir / "a-clip-9d3e780a4d.mp4"
+
+    with closing(Dashboard(settings)) as dashboard:
+        [latest] = dashboard.media()
+        assert latest.download_url == rows[1]["url"] + rows[1]["url_token"]
+        assert latest.decode_key == rows[1]["decode_key"]
+        assert latest.file_size == rows[1]["file_size"]
+        assert (latest.description, latest.nickname) == ("a clip", "author")
+        entry = dashboard.media_json(latest)
+        assert entry["name"] == call["dest"].name
+        assert entry["downloaded"] is True
+
+
+def test_cli_borrows_an_older_title_without_adding_indices(settings, cli_recorder, capsys):
+    # Even a row with an unusable key can supply a title. Keep feed order within the event.
+    first = media_payload(0, key="bad") | {"nickname": "author"}
+    second = media_payload(0) | {"description": "later in feed"}
+    write_log(settings.capture_dir, "captures-2.jsonl", [first, second], mtime=1)
+    write_log(settings.capture_dir, "captures-1.jsonl", [media_payload(0, key=BIG_KEY)], mtime=2)
+
+    assert main(["download", "--from-capture", "--index", "1"]) == 1
+    assert "holds 1 entries" in capsys.readouterr().err
+    assert main(["download", "--from-capture", "--index", "0"]) == 0
+    [call] = cli_recorder.calls
+    assert call["decode_key"] == BIG_KEY
+    assert call["dest"].name == "author-9d3e780a4d.mp4"
+    with closing(Dashboard(settings)) as dashboard:
+        [latest] = dashboard.media()
+        assert (latest.description, latest.nickname) == ("", "author")
+        assert dashboard.media_json(latest)["downloaded"] is True
+
+
+def test_cli_does_not_borrow_a_title_across_hosts(settings, cli_recorder):
+    other = media_payload(0) | {"url": "https://other.example/251/clip0", "description": "other"}
+    write_log(settings.capture_dir, "captures-1.jsonl", [media_payload(0), other])
+    assert main(["download", "--from-capture"]) == 0
+    [call] = cli_recorder.calls
+    assert call["dest"].name == "video-9d3e780a4d.mp4"
+    with closing(Dashboard(settings)) as dashboard:
+        first, second = dashboard.media()
+        assert dashboard.media_json(first)["downloaded"] is True
+        assert dashboard.media_json(second)["downloaded"] is False
+
+
+def test_late_title_preserves_the_old_file(settings, cli_recorder):
+    log = write_log(settings.capture_dir, "captures-1.jsonl", [media_payload(0)])
+    old = settings.download_dir / "video-9d3e780a4d.mp4"
+    old.parent.mkdir()
+    old.write_bytes(b"original")
+    with closing(Dashboard(settings)) as dashboard:
+        [initial] = dashboard.media()
+        assert dashboard.media_json(initial)["downloaded"] is True
+
+        append_capture(log, media_payload(0) | {"description": "new title"})
+        [latest] = dashboard.media()
+        entry = dashboard.media_json(latest)
+        assert entry["name"] == "new-title-9d3e780a4d.mp4"
+        assert entry["downloaded"] is False
+        assert [file["name"] for file in dashboard.downloads()] == [old.name]
+
+        assert main(["download", "--from-capture", "--index", "0"]) == 0
+        [latest] = dashboard.media()
+        assert dashboard.media_json(latest)["downloaded"] is True
+        assert {file["name"] for file in dashboard.downloads()} == {old.name, entry["name"]}
+        assert old.read_bytes() == b"original"
+
+
+def test_cli_keeps_the_selected_title_and_explicit_output(settings, cli_recorder):
+    selected = media_payload(0) | {"nickname": "selected"}
+    log = write_log(settings.capture_dir, "captures-1.jsonl", [selected])
+    append_capture(log, media_payload(0) | {"description": "recent"})
+    append_capture(log, media_payload(0))
+    explicit = settings.download_dir / "named.mp4"
+    assert main(["download", "--from-capture", "--index", "0"]) == 0
+    assert main(["download", "--from-capture", "--index", "2", "--out", str(explicit)]) == 0
+    assert main(["download", selected["url"], "--key", KEY]) == 0
+    titled, named, direct = cli_recorder.calls
+    assert titled["dest"].name == "selected-9d3e780a4d.mp4"
+    assert named["dest"] == explicit
+    assert direct["dest"].name == "video-9d3e780a4d.mp4"
+
+
 def test_the_page_and_its_script_are_served_with_a_charset(panel):
     live = panel()
     status, headers, body = live.get("/")
@@ -262,6 +527,56 @@ def test_an_unknown_path_is_a_json_404(panel):
 
 
 # -- starting a download -----------------------------------------------------------------
+
+
+def _terminal_snapshot(settings, monkeypatch, *, fail=False, existing=False):
+    """Capture what a poll could see at the first terminal write, before the worker continues."""
+    snapshots = []
+    original_setattr = Job.__setattr__
+
+    def observe(job, name, value):
+        original_setattr(job, name, value)
+        if name == "state" and value in ("done", "failed", "skipped"):
+            snapshots.append(job.as_json())
+
+    monkeypatch.setattr(Job, "__setattr__", observe)
+    write_log(settings.capture_dir, "captures-20260911-120000.jsonl", [media_payload(0)])
+    dashboard = Dashboard(settings, download=Recorder(fail=fail), echo=lambda line: None)
+    with closing(dashboard):
+        media = dashboard.media()[0]
+        dest = dashboard.destination(media)
+        if existing:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(b"already downloaded")
+        dashboard.start_download(media.url, overwrite=False)
+
+    assert snapshots
+    return snapshots[0], dest
+
+
+def test_done_terminal_state_includes_download_result(settings, monkeypatch):
+    done, dest = _terminal_snapshot(settings, monkeypatch)
+    assert done["state"] == "done"
+    assert done["path"] == str(dest)
+    assert done["name"] == dest.name
+    assert done["downloaded"] == done["total"] == len(MP4_HEAD)
+    assert done["looks_like_mp4"] is True
+    assert done["finished_at"]
+
+
+def test_failed_terminal_state_includes_error(settings, monkeypatch):
+    failed, _ = _terminal_snapshot(settings, monkeypatch, fail=True)
+    assert failed["state"] == "failed"
+    assert failed["error"] == "the CDN said no"
+    assert failed["finished_at"]
+
+
+def test_skipped_terminal_state_includes_existing_file(settings, monkeypatch):
+    skipped, dest = _terminal_snapshot(settings, monkeypatch, existing=True)
+    assert skipped["state"] == "skipped"
+    assert skipped["path"] == str(dest)
+    assert skipped["downloaded"] == dest.stat().st_size
+    assert skipped["finished_at"]
 
 
 def test_a_download_runs_and_lands_a_file(panel, captures, downloads):

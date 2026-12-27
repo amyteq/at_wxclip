@@ -16,8 +16,10 @@ from __future__ import annotations
 
 import json
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from pathlib import Path
 
 from wx_dlh import downloader
@@ -96,12 +98,16 @@ class CaptureRunner:
             if not media.decode_key_ok:
                 self.echo(f"!! skipping {media.url[:80]}: decode_key {media.decode_key!r} is bad")
                 continue
-            if self.max_size is not None and (media.file_size or 0) > self.max_size:
-                self.echo(
-                    f"-- skipping {human_size(media.file_size or 0)} clip "
-                    f"(over --max-size {human_size(self.max_size)})"
-                )
-                continue
+            if self.max_size is not None:
+                if media.file_size is None:
+                    self.echo("-- skipping clip with unknown size (--max-size is set)")
+                    continue
+                if media.file_size > self.max_size:
+                    self.echo(
+                        f"-- skipping {human_size(media.file_size)} clip "
+                        f"(over --max-size {human_size(self.max_size)})"
+                    )
+                    continue
             with self._lock:
                 if media.clip in self._seen:
                     continue
@@ -180,8 +186,7 @@ class CaptureRunner:
 def capture_logs(capture_dir: Path, name: str = "captures") -> list[Path]:
     """Every `captures/<name>-*.jsonl`, most recently written first.
 
-    The CLI wants only the newest one; the dashboard lists them all, which is why the
-    glob lives here rather than in either caller.
+    The CLI numbers only the newest log. Titles can come from any log.
     """
     return sorted(
         Path(capture_dir).glob(f"{name}-*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True
@@ -225,3 +230,73 @@ def media_from_log(records: Sequence[dict], *, only_valid: bool = True) -> list[
                 continue
             out.append(media)
     return out
+
+
+@dataclass
+class CaptureRow:
+    """A media entry and the display details of the event that supplied it."""
+
+    media: Media
+    capture_time: str | None
+    liteapp: bool
+
+
+def _capture_time(received_at: object) -> str | None:
+    """Display the proxy's receipt time without assuming the reader's local time zone."""
+    if not isinstance(received_at, str):
+        return None
+    try:
+        timestamp = datetime.fromisoformat(received_at)
+        if timestamp.tzinfo is None:
+            return None
+        return timestamp.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+    except (ValueError, OverflowError):
+        return None
+
+
+def capture_rows(records: Iterable[dict], *, only_valid: bool = True) -> Iterator[CaptureRow]:
+    """Keep repeated URLs paired with their own event in the caller's record order."""
+    for record in records:
+        entries = media_from_log([record], only_valid=only_valid)
+        if not entries:
+            continue
+        capture_time = _capture_time(record.get("received_at"))
+        liteapp = record.get("api") == "decrypt-worker:CUT"
+        for media in entries:
+            yield CaptureRow(media, capture_time, liteapp)
+
+
+def _recent_rows(capture_dir: Path) -> Iterator[CaptureRow]:
+    """Newest logs and events first, preserving feed order inside each event."""
+    for log in capture_logs(capture_dir):
+        for row in capture_rows(reversed(read_capture_log(log)), only_valid=False):
+            if row.media.url:
+                yield row
+
+
+def _borrow_title(media: Media, source: Media) -> Media:
+    """Keep the first nonempty description/nickname pair together."""
+    if media.description or media.nickname or not (source.description or source.nickname):
+        return media
+    return replace(media, description=source.description, nickname=source.nickname)
+
+
+def latest_rows(capture_dir: Path) -> list[CaptureRow]:
+    """Keep the newest row per bare URL (including host), borrowing only missing titles."""
+    by_url: dict[str, CaptureRow] = {}
+    for row in _recent_rows(capture_dir):
+        newest = by_url.setdefault(row.media.url, row)
+        newest.media = _borrow_title(newest.media, row.media)
+    return list(by_url.values())
+
+
+def with_capture_title(media: Media, capture_dir: Path) -> Media:
+    """Fill a selected CLI row's missing title without changing its download details."""
+    if media.description or media.nickname:
+        return media
+    for row in _recent_rows(capture_dir):
+        if row.media.url == media.url:
+            media = _borrow_title(media, row.media)
+            if media.description or media.nickname:
+                break
+    return media

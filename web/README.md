@@ -10,6 +10,10 @@
 
    **`worker-hook.js`** 管没有 HTML 可注入的客户端（macOS 微信 4.2.1 的视频号页面是微信自带的本地包，见 issue #46）：代理把它加在 `res.wx.qq.com` 上 `decrypt-video-core/<版本号>/worker_release.js` 的前面，从页面发给解密 Worker 的 `CUT` 消息里取链接、`seed`（就是 `decode_key`）和文件大小，回传格式和 `inject.js` 相同。它和微信自己的脚本拼在一个文件里，所以必须是 ASCII、不能抛异常，也不能给 `self.onmessage` 赋值（会被后面的脚本覆盖）。
 
+   Worker 跳过两类 `CUT` 消息时会发出 `worker_skip` 诊断。`disableDecrypt` 为真值时只记 `unencrypted`，即使 `seed` 也无效。否则，消息有字符串地址，但 `seed` 缺失或不符合 1 至 20 位十进制数字字符串的要求时，记 `invalid_seed`。诊断正文只含事件类型、原因和累计次数，不含地址、令牌、密钥、原消息或客户端信息。
+
+   每个 Worker 按原因分别计数，只在累计次数达到 2 的幂（1、2、4、8 等）时回传，发送失败不重试。终端显示 `[worker_skip] reason=invalid_seed count=2`，表示某个 Worker 已因该原因跳过两条消息。最后一次回传的计数可能低于实际次数。各次快照不能相加，也不能当作视频数或用来认定哪条视频漏抓。单凭没有诊断回传，无法判断脚本是否运行、消息是否到达或回传是否成功。
+
 2. ~~**keystream 模块**~~ —— **M1 已经移到 Python**，`web/` 这边不再有它的位置。参考实现的 [`decrypt.js`](https://github.com/harrysun2006/WeChatVideoDownloader/blob/master/electron/decrypt.js)（5.2 MB Emscripten 产物，导出 `getDecryptionArray(seedString)` → 131072 字节 ISAAC64 keystream）里的算法就是标准 ISAAC64，已实现为 `wx_dlh/keystream.py`，输出逐字节一致。它现在只剩一个角色：`evals/README.md` 黄金样本表的来源，用 `tools/keystream-golden.mjs` 生成与比对。
 
 3. **dashboard** —— `dashboard.html` + `dashboard.js`，由 `wx-dlh serve` 提供的管理与下载面板（`wx_dlh/server.py`）。原生 DOM，一个页面加一个脚本，没有框架、没有 CDN、没有构建步骤：它从 localhost 发出来、列的是隔壁目录里的文件，断网也该照样能用。
