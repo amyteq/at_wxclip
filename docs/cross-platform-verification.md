@@ -9,13 +9,13 @@
 | 路由 | 怎么让本机 WeChat 的流量到达我们的代理 | 应用内代理设置（主进程）+ `flatpak override --env=http_proxy=…`（webview） |
 | 信任 | 怎么让它接受我们这张 CA | NSS 库（主进程）+ `--ignore-certificate-errors-spki-list`（webview，装 CA 无效） |
 
-这份文档不是「Windows/macOS 怎么做」的说明书 —— 那份说明书还不存在，因为没人在那两个平台上跑过。它是**去跑的人手里那张清单**：先验什么、后验什么、每一步什么算过、以及哪几步会「命令全成功但其实没生效」。
+原生安装请看 [Windows](#windows) 或 [macOS](#macos) 的操作步骤。两个平台都在微信内手动设置代理，无需修改系统代理。1.0.0 不提供自动设置代理的功能。设置完成后，按下面的清单逐项验证。
 
 ## 为什么是清单先于代码
 
 M0 在 Linux 上的教训：`update-ca-trust` 成功、`certutil` 成功、证书确实躺在那个路径上，客户端照样报 `tls alert certificate unknown`。真正的原因要到进程的 `/proc/<pid>/maps` 里才照得出来（Flatpak 沙箱不挂载 `$HOME/.pki`；webview 的根证书编译在 `WeChatAppEx` 二进制里）。
 
-**每一条命令的退出码都是 0，而整件事是坏的。** 照着参考实现抄一份 Windows/macOS adapter 出来，得到的就是这种东西：能跑、不报错、没用，而且下一个人会以为它是对的、从它开始往下查。所以 adapter 等实测，清单先写 —— 清单里每一条的判定都落在**客户端侧的证据**上，不落在命令的退出码上。
+即使每条命令的退出码都是 0，也要看**客户端侧的证据**，才能确认微信是否使用了代理、是否信任本地 CA。
 
 ## 四道关，按顺序验，不要合并
 
@@ -70,9 +70,27 @@ ffprobe <file>                               # 核对视频和音频编码
 
 ## Windows
 
-### 参考实现做什么（2026-09-13 逐行核对）
+### 在 Windows 版微信中手动设置代理
 
-读的是 `harrysun2006/WeChatVideoDownloader` master 分支的 `electron/{setProxy,cert,const,proxyServer}.js`。
+逐关验证时先运行下面两条命令。已装好 CA 并启动 `capture` 的用户直接从第 1 步开始。
+
+```powershell
+python -m wx_dlh ca            # 生成 CA，打印路径与指纹
+python -m wx_dlh proxy         # 另开一个终端，让它一直跑
+```
+
+1. 等代理启动后，在微信中打开「设置 → 通用设置 → 网络代理」（菜单名以客户端为准），选择 HTTP 代理，手动填写 `127.0.0.1:8899`（地址 `127.0.0.1`，端口 `8899`）。无需修改 Windows 系统代理。
+2. 右键单击系统托盘中的微信图标，选择「退出」，然后重新打开微信。若尚未安装 CA，先进入视频号检查第 1 关，再运行 `wx-dlh ca --install`（默认装入 `CurrentUser\Root`），按同样的方式重启微信。
+3. 进入视频号，按上面的清单检查第 1、2 关。播放一条视频，再检查第 3、4 关。
+4. 代理停止后，在微信里关闭网络代理。
+
+可以在 PowerShell、cmd 或 WSL 中安装证书。本机没装 wx-dlh 时，可在 Git Bash、MSYS2、Cygwin 或 WSL 中用 `scripts/trust-ca.sh`，参数相同。
+
+**在 WSL 里跑的也算 Windows。** 微信的网络设置和证书库都在 Windows 宿主机上。`wx-dlh proxy` 和 `capture` 会显示 `Windows host (from WSL)` 并提示未验证。四道关的证据仍看 WSL 里代理写出的 `captures/`。
+
+### Windows 参考实现的历史做法
+
+以下记录来自 2026-09-13 对 `harrysun2006/WeChatVideoDownloader` master 分支 `electron/{setProxy,cert,const,proxyServer}.js` 的核对。使用 wx-dlh 无需写注册表。
 
 **代理设置**（`setProxy.js`）—— 通过 npm 包 `regedit`（走 VBS，`REGEDIT_VBS_PATH`）写注册表：
 
@@ -90,31 +108,38 @@ HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings
 
 **另外**：`proxyServer.js` 在 `win32` 上把 `OPENSSL_BIN` / `OPENSSL_CONF` 指向自带的 `public/openssl/openssl.exe`。那是 `hoxy` 现生成 CA 用的，我们用 mitmproxy 自己管 CA，这条不需要。
 
-### 待回答的问题
+### Windows 复测问题
 
-按这个顺序问，因为后面的问题只有前面答了才有意义：
+[Windows 实测记录](project-background.md#windows-客户端)显示，在那台 Windows 11 电脑上，只在微信 4.1.15.12 内设置代理，视频号请求就经过了代理。
 
-1. **WeChat 主进程走不走 WinINET？** 写了那两个注册表值之后，主进程的请求到没到代理（第 1 关）。如果 WeChat 用的是 WinHTTP 或自己的网络栈，`ProxyEnable` 对它就是个摆设。
-2. **不重启客户端生效吗？** 参考实现不发 `INTERNET_OPTION_SETTINGS_CHANGED`，已经缓存了设置的进程可能要重启才认。先试不重启，不行再重启 —— 结论直接决定 adapter 要不要发这个通知。
-3. **视频号 webview 是什么内核、走不走系统代理？** Linux 上它是自带的 Chromium 122，**应用内代理设置管不到它**，只能靠环境变量。Windows 上是 XWeb / RadiumWMPF 还是系统 WebView2，它吃不吃 WinINET 设置 —— 这是整件事最可能卡住的地方。
+1. **应用内代理对微信主进程生效吗？** 从托盘退出并重新打开微信后，主进程的请求有没有到达代理？
+2. **换机器或微信版本后，视频号的请求仍经过代理吗？** 只看到主进程的请求还不够，按第 1 关检查视频号的流量。
+3. **视频号 webview 是什么内核？** Windows 上用的是 XWeb / RadiumWMPF 还是系统 WebView2？
 4. **webview 查不查系统信任库？** Linux 上**不查**（根证书编译在二进制里），所以只能用 `--ignore-certificate-errors-spki-list`。参考实现在 Windows 上能成，说明那里的内核大概率查系统库 ——**但这是推断，不是实测，必须在机器上确认**。不成立的话就要找 Windows 上等价的「给 webview 加 Chromium switch」的办法，LD_PRELOAD 那招在 Windows 上不存在。
 5. **mmtls 的 host 是哪一半？** Linux 上是 `*.wechat.com`，参考实现按的是 `*.weixin.qq.com`。代理默认不 MITM `(long|short|minorshort|dns).(wechat.com|weixin.qq.com)`，两边都盖住了，但 `captures/traffic-*.jsonl` 里 host 异常稀少的话要回头看这条（`--ignore-host` 可改）。
 6. **`err_msg` 与 `decode_key` 的形态。** 参考实现的注释说 Windows 是 `H5ExtTransfer:ok`；Linux 实测是「api 名同 macOS（`finderH5ExtTransfer`）、`err_msg` 同 Windows」的混血。`decode_key` 在 Linux 上是**带引号、8–10 位**，参考实现样本里是 20 位。两样都记下来，脱敏后进 `evals/`。
 
-### 步骤
+## macOS
 
-```powershell
+### 在 macOS 版微信中手动设置代理
+
+逐关验证时先运行下面两条命令。已装好 CA 并启动 `capture` 的用户直接从第 1 步开始。
+
+```bash
 python -m wx_dlh ca            # 生成 CA，打印路径与指纹
 python -m wx_dlh proxy         # 另开一个终端，让它一直跑
 ```
 
-然后按上面「四道关」逐关推进：设注册表 → 看第 1 关 → 装证书（`wx-dlh ca --install`，在 PowerShell / cmd 或 WSL 里跑都行，默认进 `CurrentUser\Root`；本机没装 wx-dlh 就在 Git Bash / MSYS2 / Cygwin 或 WSL 里跑 `scripts/trust-ca.sh`，参数相同）+ 重启 WeChat → 看第 2 关 → 播一个视频号视频 → 看第 3、4 关。每一关的结论填进本文末尾的登记表。
+1. 等代理启动后，在微信中打开「设置 → 通用设置 → 网络代理」（菜单名以客户端为准），选择 HTTP 代理，手动填写 `127.0.0.1:8899`（地址 `127.0.0.1`，端口 `8899`）。无需修改 macOS 系统代理。
+2. 按 ⌘Q 完全退出微信，然后重新打开。若尚未安装 CA，先进入视频号检查第 1 关，再运行 `wx-dlh ca --install`（默认装入登录钥匙串），按同样的方式重启微信。
+3. 进入视频号，按上面的清单检查第 1、2 关。播放一条视频，再检查第 3、4 关。
+4. 代理停止后，在微信里关闭网络代理。
 
-**在 WSL 里跑的也算 Windows。** `sys.platform` 是 linux，但 WeChat、要写的注册表、要装的证书库都在宿主机上，所以 `platforms.current()` 直接取 `trust.detect_os()` 的答案（`wx_dlh/platforms.py`）：状态行写 `Windows host (from WSL)`，`wx-dlh proxy` / `capture` 一样提示没验证过。四道关的证据仍然看 WSL 里代理写出来的 `captures/`，但每一关要动的东西都在宿主机那边。
+本机没装 wx-dlh 时，可用 `scripts/trust-ca.sh`，参数相同。`--system` 选项对应系统钥匙串。
 
-## macOS
+### macOS 参考实现的历史做法
 
-### 参考实现做什么（同日核对）
+以下记录来自 2026-09-13 对参考实现源码的核对。使用 wx-dlh 无需运行 `networksetup`。
 
 **代理设置**（`setProxy.js`）：
 
@@ -130,7 +155,7 @@ python -m wx_dlh proxy         # 另开一个终端，让它一直跑
 - **`getinfo` 少了连字符。** `networksetup(8)` 的子命令写法是 `-getinfo`，Apple 自己的示例也是 `networksetup -getinfo "Wi-Fi"`；不带连字符的 `getinfo` 不是子命令，按手册的说法 `networksetup` 只会吐用法说明，`IP address:` 那几行根本不会出现。
 - **那条 `grep` 里 `\s` 和 `\d` 两个转义都不是 POSIX BRE。** POSIX BRE 两个都没定义；GNU grep 把 `\s` 当扩展认（等于 `[[:space:]]`），`\d` 不认（告 `stray \ before d`，按字面 `d` 匹配，那是 PCRE 的写法，要 `-P`）。macOS 自带的 grep 认不认 `\s` 要上机确认：按 Apple 公开的 grep 源码（`apple-oss-distributions/grep` 的 `dfa.c`）只特判 `\w`/`\W` 一类，认不出来的转义落到字面字符那条路上，照这个读法 `\s` 在那里只匹配字母 `s`，筛子照样空。**所以修的时候别只换 `\d`** —— 按下面对照组那一行写（`-getinfo` + `grep -E '^IP address: [0-9]'`，字面空格 + 字符类），两个转义一起消掉。
 
-后两处的后果是同一个，而且参考实现自己分不开：那是一条管道，退出码取自 `grep`，所以「`getinfo` 吐用法说明」和「`grep` 语法不对」在它眼里都是「这个服务没有 IP」→ 筛选结果为空 → `networks.length === 0` → `setProxy` 直接 `throw 'no network'`。**上机第一件事就是把这两个原因拆开验**（还没人在 Mac 上跑过，下面是按手册推出来的说法，以机器上的实际输出为准）：
+这条管道取 `grep` 的退出码。上述两种错误都可能让参考实现筛不出网络服务，导致 `setProxy` 报 `no network`。下面的对照示例只用于分析参考实现，微信内设置代理时无需执行。
 
 ```bash
 networksetup -listallnetworkservices                                             # 先确认服务名真叫 Wi-Fi
@@ -138,11 +163,7 @@ networksetup getinfo "Wi-Fi" | grep "^IP address:\s\d"      ; echo "upstream=$?"
 networksetup -getinfo "Wi-Fi" | grep -E '^IP address: [0-9]' ; echo "control=$?" # 对照组：带连字符 + ERE
 ```
 
-- `upstream` 非 0、`control` 为 0 → 参考实现那个筛子在这台机器上就是空的，照抄必坏；往下走用对照组那种写法（`-getinfo` + `grep -E`），adapter 也照这个写。
-- 两条都非 0 → 坏的不是筛子，是服务名或这台机器的网络：拿第一条命令列出来的名字逐个试（服务名不一定叫 `Wi-Fi`），确认那个服务真的有 IP，再回来判这一条。
-- `upstream` 为 0 → 和手册对不上，把 macOS 版本和 `networksetup` 的实际输出记下来，这一条的结论要改。
-
-别把这一条的失败记成第 1 关失败：这时候代理还没设上，它只回答「参考实现那个筛子在这台机器上选不选得出网络服务」。第 1 关要等 `-setsecurewebproxy` 真设上之后，看 `captures/traffic-*.jsonl`。
+如果 `upstream` 非 0 而 `control` 为 0，说明参考实现漏掉了这个网络服务。两者都非 0 时，还可能是服务名不匹配或该服务没有 IP。这些结果都不能用来判断微信内的代理设置是否生效。
 
 **证书安装**（`cert.js`）—— **它不装**。macOS 分支把一条命令写进剪贴板、弹个窗让人自己粘到终端跑，然后函数 `reject()`：
 
@@ -153,22 +174,18 @@ sudo security add-trusted-cert -d -r trustRoot \
 
 `-d` 加到 admin domain、`-k` 指系统钥匙串、`-r trustRoot` 作为根证书信任，要 sudo。参考实现选择让人手动跑，多半就是因为这一步要密码 —— 我们要落地的话也别想着替用户输密码，把命令打出来、装完回查一次更诚实。
 
-### 待回答的问题
+#### 当时针对系统代理提出的问题
 
 1. **系统代理对 WeChat 主进程生效吗？**（第 1 关）macOS 的 `networksetup` 设的是系统级 HTTP 代理，一般 CFNetwork 的应用都认，但 WeChat 自己的网络栈认不认要实测。
 2. **视频号走不走系统代理？** 只看到主进程的流量还不够。第 1 关看有没有 `channels.weixin.qq.com` 的条目，liteapp 也可以看 `res.wx.qq.com`。这两个主机的 `tls_failed_client` 都算请求到了代理。
+
+### macOS 复测问题
+
+1. **只在微信内设置代理后，微信主进程的请求到达代理了吗？**
+2. **视频号的请求也到达代理了吗？** 按第 1 关检查视频号的流量。
 3. **webview 查不查系统钥匙串？** 同 Windows 第 4 问。查 → `add-trusted-cert` 就够了；不查 → 要找 macOS 上给 webview 加 Chromium switch 的办法。
-4. **`err_msg` 与 `decode_key` 的形态。** 参考实现的注释说 macOS 是 `finderH5ExtTransfer:ok`。实测确认，脱敏样本进 `evals/`。
+4. **`err_msg` 与 `decode_key` 的形态。** 参考实现的注释说 macOS 的 `err_msg` 是 `finderH5ExtTransfer:ok`。复测时确认，把脱敏样本放进 `evals/`。
 5. **Apple Silicon / Intel 有没有差别**，以及 WeChat 版本号 —— 一并记下来，这类结论会随版本漂。
-
-### 步骤
-
-```bash
-python -m wx_dlh ca
-python -m wx_dlh proxy
-```
-
-同样按四道关推进：`networksetup -setsecurewebproxy` → 第 1 关 → `wx-dlh ca --install`（默认登录钥匙串；`--system` 是参考实现用的系统钥匙串；本机没装 wx-dlh 就用 `scripts/trust-ca.sh`，参数相同）+ 重启 WeChat → 第 2 关 → 播视频 → 第 3、4 关。
 
 ## 验完之后往代码里落什么
 
@@ -176,10 +193,7 @@ python -m wx_dlh proxy
 
 1. **`docs/project-background.md`** —— 把结论写进对应平台那一节（已经开好位置，和 Linux 那节并列）。这是最重要的一步：协议与客户端行为的结论是这个项目最贵的资产，代码是它的附属品。
 2. **`wx_dlh/platforms.py`** —— 把该平台的 `HostSupport` 改成 `verified=True`，`routing` / `trust` 换成**实测到的**做法（现在 `routing` 写的是参考实现的做法，措辞明确标着「never run for this project」；`trust` 指向 `wx-dlh ca --install`，标着「never watched against a real WeChat」）。
-3. **adapter 本身** —— 到这一步才写，而且照着实测出来的路径写，不是照着参考实现写。信任那一半已经是 `wx_dlh/trust.py`（`wx-dlh ca --install`）和它的 shell 版 `scripts/trust-ca.sh`，实测不对就两边一起改，不另起一份；还没有的是路由。三条约束：
-   - **可撤销**：设了代理就要有 `--unset`，而且要把值真的清干净（参考实现留着 `ProxyServer` 只清 `ProxyEnable`，算半个撤销）。
-   - **装完回查**：不要学 `installed.lock`。装完去真库里查一次，查不到就报错。
-   - **不静默**：每一步打印它实际执行的命令和结果，因为下一个在别的版本上踩坑的人只有这些输出可看。
+3. **代理设置**沿用微信内的手动步骤，1.0.0 不提供自动配置。今后若支持自动设置，必须做到**可撤销**（用 `--unset` 清除所设的全部代理值）和**不静默**（每一步都打印实际执行的命令和结果）。
 4. **`docs/M0-runbook.md` 的同级文档** —— 该平台的操作步骤，按实际跑通的顺序写。
 5. **本文件** —— 把该平台从「待验」挪到「已验」，问题清单换成结论。
 
