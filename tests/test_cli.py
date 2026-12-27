@@ -1,10 +1,15 @@
 """CLI surface: what is wired up, what is still a placeholder."""
 
+import http.client
 import io
 import json
 import os
+import socket
+import ssl
 import subprocess
 import sys
+import urllib.error
+import urllib.request
 from functools import partial
 from pathlib import Path
 
@@ -867,3 +872,169 @@ def test_summarize_writes_where_out_says(tmp_path, monkeypatch):
     assert main(["summarize", "--text", str(transcript), "--out", str(out)]) == 0
     assert (out / "summary.md").is_file()
     assert not (tmp_path / "summary.md").exists()
+
+
+@pytest.mark.parametrize(
+    "mode", ["direct", "bad", "raw", "saved-raw", "override", "working-override", "transport"]
+)
+def test_preload_recovery_controls(tmp_path, monkeypatch, capsys, mode):
+    media = {
+        "url": "https://cdn.invalid/a?encfilekey=private-query",
+        "url_token": "&token=private-token",
+        "decode_key": "13835058055282163713",
+    }
+    url = media["url"] + media["url_token"]
+    (tmp_path / "captures-1.jsonl").write_text(json.dumps({"media": [media]}) + "\n")
+    original = MP4_HEAD if mode != "bad" else b"missing signature"
+    body = encrypted(original)
+    dest = tmp_path / "clip.mp4"
+    requests = []
+    lookups = []
+    glob = Path.glob
+
+    def track(path, pattern):
+        if pattern.startswith("traffic-"):
+            lookups.append(path)
+        return glob(path, pattern)
+
+    def serve(opener, request, timeout):
+        requests.append((request.full_url, request.get_header("Range")))
+        if mode == "transport":
+            raise TimeoutError(f"{url} {media['decode_key']}")
+        response = io.BytesIO(body)
+        response.headers = {"content-length": str(len(body))}
+        response.status = 200
+        return response
+
+    monkeypatch.setattr(Path, "glob", track)
+    monkeypatch.setattr(urllib.request.OpenerDirector, "open", serve)
+    args = ["download", "--out", str(dest), "--capture-dir", str(tmp_path)]
+    args += [url] if mode in ("direct", "bad", "raw") else ["--from-capture"]
+    if mode in ("raw", "saved-raw"):
+        args += ["--no-decrypt"]
+    elif mode != "transport":
+        args += ["--key", "42" if mode == "override" else KEY]
+
+    assert main(args) == (1 if mode in ("bad", "override", "transport") else 0)
+    assert requests == [(url, None)] and not lookups
+    if mode in ("override", "transport"):
+        assert not dest.exists()
+    else:
+        assert dest.read_bytes() == (body if mode in ("raw", "saved-raw") else original)
+    out, err = capsys.readouterr()
+    if mode == "bad":
+        assert "MP4" in err and "supplied" in err and "key" in err
+        assert str(dest) in err
+    if mode in ("override", "transport"):
+        assert "not downloaded" in err
+        assert ("Try playing" in err) == (mode == "override")
+    assert all(
+        secret not in out + err
+        for secret in ("private-query", "private-token", media["decode_key"])
+    )
+
+
+@pytest.mark.parametrize("saved", [False, True])
+@pytest.mark.parametrize(
+    ("kind", "proxied", "reason"),
+    [
+        ("tunnel-407", True, "outbound proxy tunnel failed (HTTP 407)"),
+        ("tunnel-403", True, "outbound proxy tunnel failed (HTTP 403)"),
+        ("tunnel-502", True, "outbound proxy tunnel failed (HTTP 502)"),
+        ("tunnel-504", True, "outbound proxy tunnel failed (HTTP 504)"),
+        ("auth", True, "outbound proxy"),
+        ("refused", True, "outbound proxy refused"),
+        pytest.param("refused", False, "could not reach the media server", id="direct-refused"),
+        ("dns", True, "resolve the outbound proxy name. Check WX_DLH_OUTBOUND_PROXY"),
+        ("dns", False, "resolve the server name. Check DNS"),
+        ("cert", True, "certificate"),
+        ("timeout", True, "timed out"),
+        ("reset", True, "Network transfer interrupted"),
+        ("incomplete", True, "Network transfer interrupted"),
+        ("eof", True, "Network transfer interrupted"),
+    ],
+)
+def test_preload_recovery_transport_advice(
+    tmp_path, monkeypatch, capsys, saved, kind, proxied, reason
+):
+    media = Media(
+        url="https://private.invalid/media?encfilekey=secret-query",
+        url_token="&token=secret-token",
+        decode_key=KEY,
+    )
+    CaptureLog(tmp_path).append_event(Event(kind="capture", media=(media,)))
+    dest = tmp_path / "clip.mp4"
+    part = tmp_path / "clip.mp4.part"
+    raw = f"exception-secret {media.download_url} {KEY}"
+    interrupted = kind in ("reset", "incomplete", "eof")
+    plain = MP4_HEAD + bytes(400)
+
+    class Interrupted(io.BytesIO):
+        status = code = 200
+        msg = "OK"
+        headers = {"content-length": str(len(plain) + 1)}
+
+        def info(self):
+            return self.headers
+
+        def read(self, size):
+            chunk = super().read(size)
+            if not chunk and kind == "reset":
+                raise ConnectionResetError(raw)
+            if not chunk and kind == "incomplete":
+                raise http.client.IncompleteRead(raw.encode())
+            return chunk
+
+    def serve(handler, http_class, request, **kwargs):
+        assert request.host == ("proxy.invalid:8080" if proxied else "private.invalid")
+        if interrupted:
+            return Interrupted(encrypted(plain))
+        if kind == "auth":
+            raise urllib.error.HTTPError(request.full_url, 407, raw, {}, None)
+        if kind.startswith("tunnel-"):
+            status = kind.removeprefix("tunnel-")
+            raise urllib.error.URLError(OSError(f"Tunnel connection failed: {status} {raw}"))
+        raise urllib.error.URLError(
+            {
+                "refused": ConnectionRefusedError(raw),
+                "dns": socket.gaierror(raw),
+                "cert": ssl.SSLCertVerificationError(raw),
+                "timeout": TimeoutError(raw),
+            }[kind]
+        )
+
+    if proxied:
+        monkeypatch.setenv("WX_DLH_OUTBOUND_PROXY", "http://proxy.invalid:8080")
+    else:
+        monkeypatch.delenv("WX_DLH_OUTBOUND_PROXY", raising=False)
+    monkeypatch.setattr(urllib.request, "proxy_bypass", lambda host: False)
+    monkeypatch.setattr(urllib.request.AbstractHTTPHandler, "do_open", serve)
+    monkeypatch.setattr(pipeline, "_history_links", lambda *_: pytest.fail("unexpected lookup"))
+    source = (
+        ["--from-capture", "--capture-dir", str(tmp_path)]
+        if saved
+        else [media.download_url, "--key", KEY]
+    )
+    assert main(["download", *source, "--out", str(dest)]) == 1
+    out, err = capsys.readouterr()
+    assert reason in err and "Try playing" not in err and "expired" not in err
+    if not proxied:
+        assert "proxy" not in err.lower()
+    if kind.startswith("tunnel-"):
+        assert "refused" not in err
+        assert ("could not reach the media server" in err) == (kind in ("tunnel-502", "tunnel-504"))
+    for secret in (
+        "https://",
+        "private.invalid",
+        "secret-query",
+        "secret-token",
+        KEY,
+        "exception-secret",
+        "proxy.invalid",
+    ):
+        assert secret not in out + err
+    assert not dest.exists() and part.exists() == interrupted
+    if interrupted:
+        assert part.read_bytes() == plain
+        assert "The .part file was kept." in err
+        assert "same command" not in err and "--no-resume" not in err

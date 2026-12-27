@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import sys
@@ -748,24 +749,43 @@ def cmd_download(args: argparse.Namespace) -> int:
         dest = args.dir / name
 
     printer = ProgressPrinter()
+    options = dict(
+        resume=not args.no_resume,
+        overwrite=args.force,
+        user_agent=args.user_agent,
+        timeout=args.timeout,
+        on_progress=printer,
+    )
     try:
-        result = downloader.download(
-            url,
-            dest,
-            decode_key=None if args.no_decrypt else key,
-            expected_size=media.file_size if media else None,
-            resume=not args.no_resume,
-            overwrite=args.force,
-            user_agent=args.user_agent,
-            timeout=args.timeout,
-            on_progress=printer,
-        )
-    except (DownloadError, KeystreamError) as exc:
-        printer.close()
+        if media and not args.no_decrypt:
+            if dest.exists() and not args.force:
+                return _fail(f"{dest} already exists (pass --force to replace it)")
+            try:
+                result = pipeline.download_capture(
+                    media, dest, args.capture_dir, decode_key=key, **options
+                )
+            except Exception as exc:
+                return _fail(pipeline.capture_failure(exc))
+        else:
+            result = downloader.download(
+                url,
+                dest,
+                decode_key=None if args.no_decrypt else key,
+                expected_size=media.file_size if media else None,
+                **options,
+            )
+    except DownloadError as exc:
         return _fail(str(exc))
-    printer.close()
+    except (OSError, ValueError, http.client.HTTPException):
+        return _fail("Download failed. Check the supplied URL, key and output directory.")
+    finally:
+        printer.close()
+    if not media and not args.no_decrypt and not result.looks_like_mp4:
+        return _fail(
+            f"Wrote {result.path}. MP4 header check failed. Check the supplied URL and key."
+        )
     print(result.summary())
-    return 0 if args.no_decrypt or result.looks_like_mp4 else 1
+    return 0
 
 
 def cmd_decrypt(args: argparse.Namespace) -> int:
@@ -806,6 +826,10 @@ def cmd_capture(args: argparse.Namespace) -> int:
 
     runner = pipeline.CaptureRunner(
         args.dir,
+        capture_dir=settings.capture_dir,
+        resume=not args.no_resume,
+        user_agent=args.user_agent,
+        timeout=args.timeout,
         index=args.index,
         all_media=args.all,
         max_size=max_size,

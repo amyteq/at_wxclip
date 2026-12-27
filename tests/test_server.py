@@ -6,6 +6,7 @@ that tries to climb out of the download directory. The downloader itself is a st
 `tests/test_downloader.py` covers the real one.
 """
 
+import io
 import json
 import os
 import re
@@ -26,6 +27,7 @@ from wx_dlh.capture import CaptureLog
 from wx_dlh.config import Settings
 from wx_dlh.downloader import DownloadResult, suggest_filename
 from wx_dlh.inject import asset_source
+from wx_dlh.keystream import keystream
 from wx_dlh.server import Dashboard, Job, make_server, parse_byte_range
 
 KEY = "1234567890"
@@ -604,7 +606,7 @@ def test_an_unknown_path_is_a_json_404(panel):
 # -- starting a download -----------------------------------------------------------------
 
 
-def _terminal_snapshot(settings, monkeypatch, *, fail=False, existing=False):
+def _watch_terminal(monkeypatch):
     """Capture what a poll could see at the first terminal write, before the worker continues."""
     snapshots = []
     original_setattr = Job.__setattr__
@@ -615,6 +617,11 @@ def _terminal_snapshot(settings, monkeypatch, *, fail=False, existing=False):
             snapshots.append(job.as_json())
 
     monkeypatch.setattr(Job, "__setattr__", observe)
+    return snapshots
+
+
+def _terminal_snapshot(settings, monkeypatch, *, fail=False, existing=False):
+    snapshots = _watch_terminal(monkeypatch)
     write_log(settings.capture_dir, "captures-20260911-120000.jsonl", [media_payload(0)])
     dashboard = Dashboard(settings, download=Recorder(fail=fail), echo=lambda line: None)
     with closing(dashboard):
@@ -642,7 +649,8 @@ def test_done_terminal_state_includes_download_result(settings, monkeypatch):
 def test_failed_terminal_state_includes_error(settings, monkeypatch):
     failed, _ = _terminal_snapshot(settings, monkeypatch, fail=True)
     assert failed["state"] == "failed"
-    assert failed["error"] == "the CDN said no"
+    assert "not downloaded" in failed["error"]
+    assert "the CDN said no" not in failed["error"]
     assert failed["finished_at"]
 
 
@@ -709,7 +717,7 @@ def test_a_failed_download_is_reported_and_the_panel_survives(panel, captures):
 
     live.post("/api/download", {"url": entry["url"]})
     failed = live.wait_for("failed")
-    assert "the CDN said no" in failed["error"]
+    assert "not downloaded" in failed["error"]
     assert live.state()["media"][0]["downloaded"] is False  # nothing was left behind
 
 
@@ -854,3 +862,103 @@ def test_the_listing_flags_a_part_file_as_resumable(panel, downloads):
 )
 def test_parse_byte_range(header, size, expected):
     assert parse_byte_range(header, size) == expected
+
+
+@pytest.mark.parametrize("case", ["absent", "expired", "changed", "promotion", "success"])
+def test_preload_recovery_dashboard_first_snapshot_and_concurrent_reads(
+    settings, monkeypatch, case
+):
+    media = media_payload(1, key=BIG_KEY, token="&token=current-secret", size=len(MP4_HEAD))
+    media["url"] += "?encfilekey=private-query"
+    write_log(settings.capture_dir, "captures-1.jsonl", [media])
+    old = "old-secret"
+    if case != "absent":
+        CaptureLog(settings.capture_dir, "traffic").append(
+            {
+                "kind": "flow",
+                "method": "GET",
+                "status": 206,
+                "host": "finder.video.qq.com",
+                "path": f"/251/clip1?encfilekey=private-query&token={old}",
+            }
+        )
+    snapshots = _watch_terminal(monkeypatch)
+    messages, requests = [], []
+    probing, release = threading.Event(), threading.Event()
+    good = bytes(a ^ b for a, b in zip(MP4_HEAD, keystream(BIG_KEY, len(MP4_HEAD)), strict=True))
+
+    def respond(opener, request, timeout):
+        probe = bool(request.get_header("Range"))
+        requests.append(request.full_url)
+        if probe:
+            probing.set()
+            assert release.wait(timeout=5)
+            if case == "expired":
+                raise TimeoutError(f"{request.full_url} {BIG_KEY}")
+        body = good if probe or (old in request.full_url and case != "changed") else MP4_HEAD
+        response = io.BytesIO(body)
+        response.status = 206 if probe else 200
+        response.headers = {"content-length": str(len(body))}
+        if probe:
+            response.headers["content-range"] = "bytes 0-11/12"
+        return response
+
+    def refuse(path, target):
+        raise PermissionError(f"{media['url']} {BIG_KEY}")
+
+    monkeypatch.setattr(urllib.request.OpenerDirector, "open", respond)
+    monkeypatch.setattr("wx_dlh.server.port_open", lambda *args: False)
+    if case == "promotion":
+        monkeypatch.setattr(Path, "replace", refuse)
+    with closing(Dashboard(settings, echo=messages.append)) as panel:
+        selected = panel.media()[0]
+        dest = panel.destination(selected)
+        if case != "absent":
+            dest.parent.mkdir()
+            dest.write_bytes(MP4_HEAD + b"original")
+        job = panel.start_download(selected.url, overwrite=True)
+        if case != "absent":
+            try:
+                assert probing.wait(5)
+                assert panel.start_download(selected.url, overwrite=True) is job
+                assert panel.state()["jobs"][0]["state"] == "running"
+                assert panel.file_path(dest.name).read_bytes() == MP4_HEAD + b"original"
+            finally:
+                release.set()
+
+    [terminal] = snapshots
+    assert terminal["finished_at"]
+    if case == "success":
+        assert terminal["state"] == "done" and terminal["path"] == str(dest)
+        assert dest.read_bytes() == MP4_HEAD
+        assert len(requests) == 3
+    else:
+        assert terminal["state"] == "failed" and not terminal["path"]
+        for text in (terminal["error"], "\n".join(messages)):
+            assert "not downloaded" in text
+            assert ("Try playing" in text) == (case != "promotion")
+            for private in ("https://", "private-query", old, "current-secret", BIG_KEY):
+                assert private not in text
+        if case == "absent":
+            assert not dest.exists() and not panel.downloads()
+            assert not panel.media_json(selected)["downloaded"]
+        else:
+            assert dest.read_bytes() == MP4_HEAD + b"original"
+
+
+def test_preload_recovery_partial_moved_during_dashboard_listing(dashboard, downloads, monkeypatch):
+    downloads.mkdir()
+    part = downloads / "clip.mp4.part"
+    part.write_bytes(b"partial")
+    isolated = downloads / ".failed-1"
+    isolated.mkdir()
+    is_file = Path.is_file
+
+    def move_during_poll(path):
+        present = is_file(path)
+        if path == part and present:
+            part.rename(isolated / part.name)
+        return present
+
+    monkeypatch.setattr(Path, "is_file", move_during_poll)
+    assert dashboard.downloads() == []
