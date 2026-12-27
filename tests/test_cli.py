@@ -142,6 +142,7 @@ def host(monkeypatch):
             return os_name
 
         monkeypatch.setattr(trust, "detect_os", detect_os)
+        monkeypatch.setattr(trust, "is_wsl", lambda: False)
 
     return pretend
 
@@ -152,7 +153,11 @@ def test_ca_on_windows_lists_the_store_and_says_it_is_verified(tmp_path, capsys,
     assert main(["ca", "--ca-dir", str(tmp_path / "ca")]) == 0
     out = capsys.readouterr().out
     assert "Trust stores on this machine (windows)" in out
-    assert "platform: Windows - verified end to end" in out
+    status = out.splitlines()[0]
+    assert "platform: Windows - verified end to end" in status
+    assert r"with LocalMachine\Root (--system)" in status
+    assert r"default CurrentUser\Root untested" in status
+    assert "WSL" not in status
     assert platforms.ISSUE not in out
 
 

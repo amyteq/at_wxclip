@@ -56,7 +56,7 @@ M0 在 Linux 上的教训：`update-ca-trust` 成功、`certutil` 成功、证�
 
 看这些记录时注意：
 
-- 微信会预加载，没点开的视频也会被抓到。有的预加载只请求视频开头，没有 `capture` 事件，点开后才有；记录里没有标题和作者，文件名是 `video-<摘要>.mp4`。要拿画面核对是哪一条，别默认第 0 条。
+- 微信会预加载，没点开的视频也会被抓到；记录里没有标题和作者，文件名是 `video-<摘要>.mp4`。要拿画面核对是哪一条，别默认第 0 条。
 - 每次打开视频号会起好几个 Worker，各发一条 `probe`，条数多不是问题。
 - 重启 `wx-dlh proxy` 或 `wx-dlh capture` 后，关掉视频号再打开。每个 Worker 只在启动时发一次 `probe`，同一个视频也只报一次。
 - 每条 `capture` 只有一个视频，所以 `wx-dlh capture --index` 大于 0 时抓不到它们；`wx-dlh download --from-capture --index` 数的是整份日志，不受影响。
@@ -105,7 +105,7 @@ python -m wx_dlh proxy         # 另开一个终端，让它一直跑
 ```
 
 1. 等代理启动后，在微信中打开「设置 → 通用设置 → 网络代理」（菜单名以客户端为准），选择 HTTP 代理，手动填写 `127.0.0.1:8899`（地址 `127.0.0.1`，端口 `8899`）。无需修改 Windows 系统代理。
-2. 右键单击系统托盘中的微信图标，选择「退出」，然后重新打开微信。若尚未安装 CA，先进入视频号检查第 1 关，再运行 `wx-dlh ca --install`（默认装入 `CurrentUser\Root`），按同样的方式重启微信。
+2. 右键单击系统托盘中的微信图标，选择「退出」，然后重新打开微信。若尚未安装 CA，先进入视频号检查第 1 关，再安装 CA 并按同样的方式重启微信。`wx-dlh ca --install` 默认装入 `CurrentUser\Root`，这个位置未测过。实测用的是 `LocalMachine\Root`（在管理员终端运行 `wx-dlh ca --install --system`）。
 3. 进入视频号，按上面的清单检查第 1、2 关。播放一条视频，再检查第 3、4 关。
 4. 代理停止后，在微信里关闭网络代理。
 
@@ -140,9 +140,9 @@ HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings
 1. **应用内代理对微信主进程生效吗？** 从托盘退出并重新打开微信后，主进程的请求有没有到达代理？
 2. **换机器或微信版本后，视频号的请求仍经过代理吗？** 只看到主进程的请求还不够，按第 1 关检查视频号的流量。
 3. **视频号 webview 是什么内核？** Windows 上用的是 XWeb / RadiumWMPF 还是系统 WebView2？
-4. **webview 查不查系统信任库？** Linux 上**不查**（根证书编译在二进制里），所以只能用 `--ignore-certificate-errors-spki-list`。Windows 上**查**：2026-12-27 的实测把证书装进 `LocalMachine\Root`，没加任何启动参数，视频号的 HTTPS 请求就能解密。只装进默认的 `CurrentUser\Root` 是否够用，还没有测过。
+4. **webview 查不查系统信任库？** 这次 Windows 实测将证书装入 `LocalMachine\Root` 后，代理能解密视频号的 HTTPS 请求。未核对 webview 是否直接查询系统信任库，也没测过只装入默认的 `CurrentUser\Root` 是否够用。
 5. **mmtls 的 host 是哪一半？** Linux 上是 `*.wechat.com`，参考实现按的是 `*.weixin.qq.com`。代理默认不 MITM `(long|short|minorshort|dns).(wechat.com|weixin.qq.com)`，两边都盖住了，但 `captures/traffic-*.jsonl` 里 host 异常稀少的话要回头看这条（`--ignore-host` 可改）。
-6. **`err_msg` 与 `decode_key` 的形态。** 参考实现的注释说 Windows 是 `H5ExtTransfer:ok`；Linux 实测是「api 名同 macOS（`finderH5ExtTransfer`）、`err_msg` 同 Windows」的混血。`decode_key` 在 Linux 上是**带引号、8–10 位**，参考实现样本里是 20 位。两样都记下来，脱敏后进 `evals/`。
+6. **回传字段有变化吗？** 这次 liteapp 抓取的 `err_msg` 为空，`decode_key` 是 9–10 位十进制字符串。[实测版本的脚本](https://github.com/amyteq/at_wxclip/blob/f6aa298b77850d08a046f54f649581a25aa808be/web/worker-hook.js)把 `probe` 的 `worker` 固定为 `true`，把 `capture` 的 api 名固定为 `decrypt-worker:CUT`。复测时核对这些字段，把脱敏样本放进 `evals/`。
 
 ## macOS
 
@@ -217,7 +217,7 @@ sudo security add-trusted-cert -d -r trustRoot \
 顺序是**先改事实，再写代码**：
 
 1. **`docs/project-background.md`** —— 把结论写进对应平台那一节（已经开好位置，和 Linux 那节并列）。这是最重要的一步：协议与客户端行为的结论是这个项目最贵的资产，代码是它的附属品。
-2. **`wx_dlh/platforms.py`** —— 把该平台的 `HostSupport` 改成 `verified=True`，`routing` / `trust` 换成**实测到的**做法（现在 `routing` 写的是参考实现的做法，措辞明确标着「never run for this project」；`trust` 指向 `wx-dlh ca --install`，标着「never watched against a real WeChat」）。
+2. **`wx_dlh/platforms.py`** —— 把该平台的 `HostSupport` 改成 `verified=True`，`routing` / `trust` 换成**实测到的**做法。目前只有 macOS 的 `routing` 仍写着参考实现的做法，`trust` 仍注明有待实测。
 3. **代理设置**沿用微信内的手动步骤，1.0.0 不提供自动配置。今后若支持自动设置，必须做到**可撤销**（用 `--unset` 清除所设的全部代理值）和**不静默**（每一步都打印实际执行的命令和结果）。
 4. **`docs/M0-runbook.md` 的同级文档** —— 该平台的操作步骤，按实际跑通的顺序写。
 5. **本文件** —— 把该平台从「待验」挪到「已验」，问题清单换成结论。
@@ -231,18 +231,18 @@ sudo security add-trusted-cert -d -r trustRoot \
 | 验证日期 / 验证人 | 2026-12-27，机主操作微信 | |
 | WeChat 版本 | 4.1.15.12 | |
 | OS 版本（含架构） | Windows 11 Pro 10.0.26100，x64 | |
-| 1 路由：主进程 | ✅ | |
+| 1 路由：主进程 | 未核对 | |
 | 1 路由：webview | ✅ 只在微信里设代理 | |
-| 2 信任：主进程 | 未单独核对 | |
+| 2 信任：主进程 | 未核对 | |
 | 2 信任：webview | ✅ 证书在 `LocalMachine\Root` | |
 | 视频号页面：网页还是 liteapp | liteapp | |
-| 3 注入：`hook` 事件的 `has_invoke`，liteapp 看 `probe` 的 `worker` | ✅ `worker` 为 `true` | |
+| 3 注入：`hook` 事件的 `has_invoke`，liteapp 看 `probe` 的 `worker` | ✅ 改写后的脚本回传 6 条 `probe`，`worker` 字段未核对 | |
 | 4 `decode_key` 到手 | ✅ 3 条 | |
 | 端到端可播放文件 | ✅ H.264 和 AAC，机主确认有画面和声音 | |
-| webview 内核与版本 | `WeChatAppEx`，版本未记录 | |
-| webview 查不查系统信任库 | 查 | |
+| webview 内核与版本 | 未核对 | |
+| webview 查不查系统信任库 | 未核对 | |
 | mmtls host 是哪一半 | 未核对 | |
-| api 名 / `err_msg` | `decrypt-worker:CUT`，`err_msg` 为空 | |
+| api 名 / `err_msg` | api 名未核对，`err_msg` 为空 | |
 | `decode_key` 位数 / 带不带引号 | 9–10 位，字符串 | |
 
 ## 参考

@@ -128,9 +128,8 @@ SUPPORT: dict[str, HostSupport] = {
         name="Windows",
         verified=True,  # natively; `is_verified` keeps WSL apart
         routing="in-app proxy settings only; the Windows system proxy stays off",
-        trust=r"`wx-dlh ca --install --system` (or `scripts/trust-ca.sh`) into "
-        r"`LocalMachine\Root`; the default `CurrentUser\Root` has not been watched against a "
-        "real WeChat",
+        trust="`wx-dlh ca --install --system` (or `scripts/trust-ca.sh --system`) into "
+        r"`LocalMachine\Root`. The default `CurrentUser\Root` is untested.",
         doc=PLAYBOOK,
     ),
 }
@@ -146,10 +145,7 @@ def support(platform: str | None = None) -> HostSupport | None:
 
 
 def is_verified(platform: str | None = None) -> bool:
-    """Has a real WeChat client on this platform been driven through the proxy.
-
-    From WSL the answer stays no: the Windows run had wx-dlh on Windows itself.
-    """
+    """Was this setup verified end to end? Native Windows and WSL count separately."""
     known = support(platform)
     return known is not None and known.verified and not _asked_from_wsl(platform, known.platform)
 
@@ -191,7 +187,10 @@ def status_line(platform: str | None = None) -> str:
     # meant: the host, because that is where WeChat and its certificate store are.
     label = known.name + (" host (from WSL)" if _asked_from_wsl(platform, name) else "")
     if is_verified(platform):
-        return f"platform: {label} - verified end to end, steps in {known.doc}"
+        status = "verified end to end"
+        if name == WINDOWS:
+            status += r" with LocalMachine\Root (--system), default CurrentUser\Root untested"
+        return f"platform: {label} - {status}, steps in {known.doc}"
     return (
         f"platform: {label} - NOT verified; routing is unimplemented and CA trust "
         f"({TRUST_COMMAND}) is untested against a real WeChat (issue #11)"

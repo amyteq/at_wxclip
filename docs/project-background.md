@@ -92,7 +92,7 @@
 - **通过的检查：** 路由、注入、抓取（3 条）、下载与解密，视频是 H.264，音频是 AAC。
 - **TLS 信任：** 解密脚本 7 次都成功加载并改写。`res.wx.qq.com` 另有 2 次握手由微信中断，约 1 秒后恢复正常。
 - **本地播放：** 机主确认下载的视频有画面、有声音。
-- **已知问题：** 抓到的 3 条视频都没有标题，见 [#56](https://github.com/amyteq/at_wxclip/issues/56)。另有 4 条视频经过代理但没有抓到，每条只有开头的 2 次请求，应是预加载，见 [#55](https://github.com/amyteq/at_wxclip/issues/55)。
+- **已知问题：** 抓到的 3 条视频都没有标题，见 [#56](https://github.com/amyteq/at_wxclip/issues/56)。另有 4 条视频经过代理但没有抓到，原因不明，见 [#55](https://github.com/amyteq/at_wxclip/issues/55)。
 
 ### Windows 参考实现的历史做法
 

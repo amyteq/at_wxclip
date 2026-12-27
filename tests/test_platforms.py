@@ -71,7 +71,9 @@ def test_wsl_is_the_windows_host_it_routes_to(wsl):
     line = platforms.status_line()
     assert "NOT verified" in line
     assert "WSL" in line  # "Windows" from a Linux shell, unexplained, looks like a bug
-    assert "not verified on Windows from WSL" in platforms.unsupported_note()
+    note = platforms.unsupported_note()
+    assert "not verified on Windows from WSL" in note
+    assert "scripts/trust-ca.sh --system" in note
 
 
 def test_an_explicit_platform_is_still_taken_at_face_value_under_wsl(wsl):
