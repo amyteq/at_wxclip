@@ -72,14 +72,17 @@ ffprobe <file>                               # 核对视频和音频编码
 
 ### 在 Windows 版微信中手动设置代理
 
+逐关验证时先运行下面两条命令。已装好 CA 并启动 `capture` 的用户直接从第 1 步开始。
+
 ```powershell
 python -m wx_dlh ca            # 生成 CA，打印路径与指纹
 python -m wx_dlh proxy         # 另开一个终端，让它一直跑
 ```
 
-1. 在微信内打开网络设置，选择 HTTP 代理，手动填写 `127.0.0.1:8899`（地址 `127.0.0.1`，端口 `8899`）。无需修改 Windows 系统代理。
-2. 右键单击系统托盘中的微信图标，选择「退出」。重新打开微信，进入视频号，检查第 1 关。
-3. 运行 `wx-dlh ca --install`，默认装入 `CurrentUser\Root`。再次从系统托盘退出微信并重新打开，按上面的清单逐关验证。
+1. 等代理启动后，在微信中打开「设置 → 通用设置 → 网络代理」（菜单名以客户端为准），选择 HTTP 代理，手动填写 `127.0.0.1:8899`（地址 `127.0.0.1`，端口 `8899`）。无需修改 Windows 系统代理。
+2. 右键单击系统托盘中的微信图标，选择「退出」，然后重新打开微信。若尚未安装 CA，先进入视频号检查第 1 关，再运行 `wx-dlh ca --install`（默认装入 `CurrentUser\Root`），按同样的方式重启微信。
+3. 进入视频号，按上面的清单检查第 1、2 关。播放一条视频，再检查第 3、4 关。
+4. 代理停止后，在微信里关闭网络代理。
 
 可以在 PowerShell、cmd 或 WSL 中安装证书。本机没装 wx-dlh 时，可在 Git Bash、MSYS2、Cygwin 或 WSL 中用 `scripts/trust-ca.sh`，参数相同。
 
@@ -105,13 +108,13 @@ HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings
 
 **另外**：`proxyServer.js` 在 `win32` 上把 `OPENSSL_BIN` / `OPENSSL_CONF` 指向自带的 `public/openssl/openssl.exe`。那是 `hoxy` 现生成 CA 用的，我们用 mitmproxy 自己管 CA，这条不需要。
 
-### 待回答的问题
+### Windows 复测问题
 
-按这个顺序问，因为后面的问题只有前面答了才有意义：
+[Windows 实测记录](project-background.md#windows-客户端)显示，在那台 Windows 11 电脑上，只在微信 4.1.15.12 内设置代理，视频号请求就经过了代理。
 
 1. **应用内代理对微信主进程生效吗？** 从托盘退出并重新打开微信后，主进程的请求有没有到达代理？
-2. **视频号的请求也经过代理吗？** 只看到主进程的请求还不够，按第 1 关检查视频号的流量。
-3. **视频号 webview 是什么内核？** Windows 上用的是 XWeb / RadiumWMPF 还是系统 WebView2？Linux 上应用内代理设置只对主进程生效，Windows 上的行为需要单独确认。
+2. **换机器或微信版本后，视频号的请求仍经过代理吗？** 只看到主进程的请求还不够，按第 1 关检查视频号的流量。
+3. **视频号 webview 是什么内核？** Windows 上用的是 XWeb / RadiumWMPF 还是系统 WebView2？
 4. **webview 查不查系统信任库？** Linux 上**不查**（根证书编译在二进制里），所以只能用 `--ignore-certificate-errors-spki-list`。参考实现在 Windows 上能成，说明那里的内核大概率查系统库 ——**但这是推断，不是实测，必须在机器上确认**。不成立的话就要找 Windows 上等价的「给 webview 加 Chromium switch」的办法，LD_PRELOAD 那招在 Windows 上不存在。
 5. **mmtls 的 host 是哪一半？** Linux 上是 `*.wechat.com`，参考实现按的是 `*.weixin.qq.com`。代理默认不 MITM `(long|short|minorshort|dns).(wechat.com|weixin.qq.com)`，两边都盖住了，但 `captures/traffic-*.jsonl` 里 host 异常稀少的话要回头看这条（`--ignore-host` 可改）。
 6. **`err_msg` 与 `decode_key` 的形态。** 参考实现的注释说 Windows 是 `H5ExtTransfer:ok`；Linux 实测是「api 名同 macOS（`finderH5ExtTransfer`）、`err_msg` 同 Windows」的混血。`decode_key` 在 Linux 上是**带引号、8–10 位**，参考实现样本里是 20 位。两样都记下来，脱敏后进 `evals/`。
@@ -120,14 +123,17 @@ HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings
 
 ### 在 macOS 版微信中手动设置代理
 
+逐关验证时先运行下面两条命令。已装好 CA 并启动 `capture` 的用户直接从第 1 步开始。
+
 ```bash
 python -m wx_dlh ca            # 生成 CA，打印路径与指纹
 python -m wx_dlh proxy         # 另开一个终端，让它一直跑
 ```
 
-1. 在微信内打开网络设置，选择 HTTP 代理，手动填写 `127.0.0.1:8899`（地址 `127.0.0.1`，端口 `8899`）。无需修改 macOS 系统代理。
-2. 按 ⌘Q 完全退出微信。重新打开微信，进入视频号，检查第 1 关。
-3. 运行 `wx-dlh ca --install`，默认装入登录钥匙串。再次按 ⌘Q 完全退出微信并重新打开，按上面的清单逐关验证。
+1. 等代理启动后，在微信中打开「设置 → 通用设置 → 网络代理」（菜单名以客户端为准），选择 HTTP 代理，手动填写 `127.0.0.1:8899`（地址 `127.0.0.1`，端口 `8899`）。无需修改 macOS 系统代理。
+2. 按 ⌘Q 完全退出微信，然后重新打开。若尚未安装 CA，先进入视频号检查第 1 关，再运行 `wx-dlh ca --install`（默认装入登录钥匙串），按同样的方式重启微信。
+3. 进入视频号，按上面的清单检查第 1、2 关。播放一条视频，再检查第 3、4 关。
+4. 代理停止后，在微信里关闭网络代理。
 
 本机没装 wx-dlh 时，可用 `scripts/trust-ca.sh`，参数相同。`--system` 选项对应系统钥匙串。
 
@@ -170,12 +176,15 @@ sudo security add-trusted-cert -d -r trustRoot \
 
 #### 当时针对系统代理提出的问题
 
-前两问中的系统代理仅指参考实现的做法。验证 wx-dlh 1.0.0 时，按上面的手动设置步骤检查微信主进程和视频号的请求是否到达代理。
-
 1. **系统代理对 WeChat 主进程生效吗？**（第 1 关）macOS 的 `networksetup` 设的是系统级 HTTP 代理，一般 CFNetwork 的应用都认，但 WeChat 自己的网络栈认不认要实测。
 2. **视频号走不走系统代理？** 只看到主进程的流量还不够。第 1 关看有没有 `channels.weixin.qq.com` 的条目，liteapp 也可以看 `res.wx.qq.com`。这两个主机的 `tls_failed_client` 都算请求到了代理。
+
+### macOS 复测问题
+
+1. **只在微信内设置代理后，微信主进程的请求到达代理了吗？**
+2. **视频号的请求也到达代理了吗？** 按第 1 关检查视频号的流量。
 3. **webview 查不查系统钥匙串？** 同 Windows 第 4 问。查 → `add-trusted-cert` 就够了；不查 → 要找 macOS 上给 webview 加 Chromium switch 的办法。
-4. **`err_msg` 与 `decode_key` 的形态。** 参考实现的注释说 macOS 是 `finderH5ExtTransfer:ok`。实测确认，脱敏样本进 `evals/`。
+4. **`err_msg` 与 `decode_key` 的形态。** 参考实现的注释说 macOS 的 `err_msg` 是 `finderH5ExtTransfer:ok`。复测时确认，把脱敏样本放进 `evals/`。
 5. **Apple Silicon / Intel 有没有差别**，以及 WeChat 版本号 —— 一并记下来，这类结论会随版本漂。
 
 ## 验完之后往代码里落什么
@@ -184,7 +193,7 @@ sudo security add-trusted-cert -d -r trustRoot \
 
 1. **`docs/project-background.md`** —— 把结论写进对应平台那一节（已经开好位置，和 Linux 那节并列）。这是最重要的一步：协议与客户端行为的结论是这个项目最贵的资产，代码是它的附属品。
 2. **`wx_dlh/platforms.py`** —— 把该平台的 `HostSupport` 改成 `verified=True`，`routing` / `trust` 换成**实测到的**做法（现在 `routing` 写的是参考实现的做法，措辞明确标着「never run for this project」；`trust` 指向 `wx-dlh ca --install`，标着「never watched against a real WeChat」）。
-3. **代理设置**沿用微信内的手动步骤。即使验证通过，1.0.0 也不提供自动配置代理的功能。
+3. **代理设置**沿用微信内的手动步骤，1.0.0 不提供自动配置。今后若支持自动设置，必须做到**可撤销**（用 `--unset` 清除所设的全部代理值）和**不静默**（每一步都打印实际执行的命令和结果）。
 4. **`docs/M0-runbook.md` 的同级文档** —— 该平台的操作步骤，按实际跑通的顺序写。
 5. **本文件** —— 把该平台从「待验」挪到「已验」，问题清单换成结论。
 

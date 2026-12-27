@@ -87,12 +87,12 @@
 
 **Windows 是 1.0.0 的目标平台，目前还不能标为已验证。** 2026-12-27 的实测抓到了视频，下载和播放也都成功，但 TLS 信任一项按现有判据不算通过，判据由 [#57](https://github.com/amyteq/at_wxclip/issues/57) 修改。原生安装请参阅 [Windows 代理设置与验证步骤](cross-platform-verification.md#windows)。
 
-- **报告：** [#11 的 Windows 实测结果](https://github.com/amyteq/at_wxclip/issues/11#issuecomment-8122830172)。Windows 11（x64），微信 4.1.15.12，`wx-dlh` 构建版本 `f6aa298`。代理只在微信内设置，系统代理保持关闭。
+- **报告：** [#11 的 Windows 实测](https://github.com/amyteq/at_wxclip/issues/11#issuecomment-8122830172)只覆盖一台 Windows 11（x64）电脑和一个微信版本（4.1.15.12）。所测版本 `f6aa298` 的代理、注入脚本和下载代码与合并后的 `cc7a722` 相同。代理只在微信内设置，系统代理保持关闭。
 - **客户端类型：** 视频号使用微信自带的本地包（liteapp），与 macOS 微信 4.2.1 相同。
 - **通过的检查：** 路由、注入、抓取（3 条）、下载与解密，视频是 H.264，音频是 AAC。
 - **TLS 信任：** 解密脚本 7 次都成功加载并改写。`res.wx.qq.com` 另有 2 次握手由微信中断，约 1 秒后恢复正常。
 - **本地播放：** 机主确认下载的视频有画面、有声音。
-- **已知问题：** 另有 4 条视频经过代理但没有抓到，原因不明，见 [#55](https://github.com/amyteq/at_wxclip/issues/55)。
+- **已知问题：** 抓到的 3 条视频都没有标题，见 [#56](https://github.com/amyteq/at_wxclip/issues/56)。另有 4 条视频经过代理但没有抓到，原因不明，见 [#55](https://github.com/amyteq/at_wxclip/issues/55)。
 
 ### Windows 参考实现的历史做法
 

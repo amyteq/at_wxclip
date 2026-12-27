@@ -84,7 +84,7 @@ python -m wx_dlh --help
 
 公开展示时，仓库 CI 只保留维护者手动触发，不因 push、PR、issue、评论或提及自动运行；本地检查仍用 `make lint test`。GitHub App、仓库互动入口和 Actions 开关是独立设置，不能仅靠 workflow 文件关闭，公开前按 [公开检查清单](docs/public-release.md) 分别核实。源码公开不代表 PyPI 已发布，也不扩大下文记录的跨平台或模型验证范围。
 
-准备工作两步，细节和判定方法见 `docs/M0-runbook.md`：
+在 [Windows](docs/cross-platform-verification.md#windows) 或 [macOS](docs/cross-platform-verification.md#macos) 上逐关验证时，请按手册启动代理，在微信内设置代理并重启微信。检查路由后，安装 CA 并再次重启微信。下面是日常抓取的步骤，Linux 详见 `docs/M0-runbook.md`。
 
 ```bash
 .venv/bin/python -m wx_dlh ca             # 生成本地 CA，打印指纹，列出这台机器有哪些信任库
@@ -105,14 +105,14 @@ python -m wx_dlh --help
 
 Windows 上用 Windows 自己的 Python 跑就行，不需要 Git Bash（shell 版才要 Git Bash / MSYS2 / Cygwin）；**在 WSL 里跑也是装进 Windows 宿主的证书库**，因为 WeChat 跑在宿主上，WSL 发行版自己的信任库它根本不看（`--os linux` 可以改回去）。查找证书按指纹，不按名字（所有 mitmproxy CA 都叫 `mitmproxy`）；指纹由 Python 自己算，不需要 openssl（shell 版要）。
 
-在 [Windows](docs/cross-platform-verification.md#windows) 和 [macOS](docs/cross-platform-verification.md#macos) 上原生安装时，请在**微信的网络设置**中手动填写 HTTP 代理 `127.0.0.1:8899`。在 Windows 上从系统托盘退出微信，在 macOS 上按 ⌘Q 完全退出微信，然后重新打开微信。无需更改系统代理，1.0.0 不提供自动配置。
-
-然后一条命令从播放到可播放文件（默认抓到第一个就停，文件落在 `downloads/`）：
+装好 CA 后，运行 `wx-dlh capture` 即可启动代理，无需另开 `wx-dlh proxy`。默认下载并解密第一个文件后，`capture` 会自动停止代理，文件保存在 `downloads/`。
 
 ```bash
 .venv/bin/python -m wx_dlh capture           # 起代理 → 注入 → 抓 key → 下载 → 解密
 .venv/bin/python -m wx_dlh capture --count 3 --max-size 200m --wait 120
 ```
+
+在 Windows 和 macOS 上原生安装时，等代理启动后，在**微信的网络设置**中手动填写 HTTP 代理 `127.0.0.1:8899`。Windows 从系统托盘退出微信，macOS 按 ⌘Q 完全退出微信。重新打开微信，在视频号播放一条视频。代理停止后，在微信里关闭网络代理。无需更改系统代理，1.0.0 不提供自动配置。
 
 拆开来用也行：
 
