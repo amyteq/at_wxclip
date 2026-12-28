@@ -6,27 +6,38 @@
 
 ## 1. 在 Mac 新建专用虚拟机
 
-准备原环境用过的 [Lima](https://github.com/lima-vm/lima) 2.1.1、Android SDK 的 Platform-Tools 和 Build Tools（`adb`、`aapt`、`apksigner`）及 [scrcpy](https://github.com/Genymobile/scrcpy)。在仓库根目录打开 Bash，后续都用同一个会话。`m5vm` 把命令送进虚拟机，`tablet_adb` 只选本机的这台平板。
+在 Mac 上准备 [Lima](https://github.com/lima-vm/lima) 2.1.1、Android SDK Platform-Tools（`adb`）和 [scrcpy](https://github.com/Genymobile/scrcpy)。在仓库根目录打开 Bash，第 1 至 7 步用同一个会话。`m5vm` 把命令送进虚拟机，`tablet_adb` 只选本机的这台平板。
+
+```bash
+vm=redroid-m5-rebuild
+tablet=redroid-wechat-galaxy
+serial=127.0.0.1:15557
+m5vm() {
+  if [ -t 0 ]; then
+    limactl shell --workdir=/tmp "$vm" "$@" </dev/null
+  else
+    limactl shell --workdir=/tmp "$vm" "$@"
+  fi
+}
+tablet_adb() { adb -s "$serial" "$@" </dev/null; }
+```
+
+整段粘贴时，`</dev/null` 防止命令读走后面的行，`m5vm` 仍能接收重定向传入的脚本和 APK。
 
 ```bash
 cd scripts/redroid-m5
 work=$(mktemp -d /tmp/redroid-m5.XXXXXX)
 printf '%s\n' "$work"
-vm=redroid-m5-rebuild
-tablet=redroid-wechat-galaxy
-serial=127.0.0.1:15557
-m5vm() { limactl shell --workdir=/tmp "$vm" "$@"; }
-tablet_adb() { adb -s "$serial" "$@"; }
-limactl --version
-limactl list
+limactl --version </dev/null
+limactl list </dev/null
 lsof -nP -iTCP:15557 -sTCP:LISTEN
 ```
 
 确认列表没有 `redroid-m5-rebuild`，`lsof` 没有监听者（无匹配时返回 1）。旧配置将虚拟机 5555 转到 Mac 15555，另用 SSH 把 5557 转到 15557。新配置只设一条静态转发，从 Mac `127.0.0.1:15557` 到虚拟机 `127.0.0.1:5557`，忽略其他端口。不要叠加旧隧道或改用其他端口。
 
 ```bash
-limactl create --tty=false --name="$vm" ./redroid-m5.yaml &&
-  limactl start --tty=false "$vm"
+limactl create --tty=false --name="$vm" ./redroid-m5.yaml </dev/null &&
+  limactl start --tty=false "$vm" </dev/null
 m5vm uname -mr
 m5vm getconf PAGESIZE
 m5vm modinfo -n binder_linux
@@ -65,7 +76,7 @@ Mac 应显示 `OK`。没有原库或校验失败就停，不能从已修复的�
 ```bash
 zip="$work/android-ndk-r30-darwin.zip"
 printf '%s  %s\n' d125634de97b26deb1e1bb1a562f9d839aa5803d1784a1e414485f5ccbe6739f "$zip" |
-  shasum -a 256 -c - && unzip -q "$zip" -d "$work"
+  shasum -a 256 -c - && unzip -q "$zip" -d "$work" </dev/null
 ndk="$work/android-ndk-r30"
 cat "$ndk/source.properties"
 sh build-native.sh "$ndk" "$work"
@@ -101,7 +112,7 @@ lsof -nP -iTCP:15557 -sTCP:LISTEN
 核对镜像 ID、`running` 和 `unless-stopped`。容器以 `--privileged` 运行 Android 13 ARM64，使用 memfd 和 guest GPU。只允许 `5555/tcp -> 127.0.0.1:5557`，Mac 上 15557 也应只有 Lima 的本机回环监听。若转发归属不清或暴露到其他地址，立即停机。
 
 ```bash
-adb connect 127.0.0.1:15557
+adb connect "$serial" </dev/null
 tablet_adb shell getprop sys.boot_completed
 tablet_adb shell getprop ro.build.version.release
 tablet_adb shell getprop ro.product.cpu.abi
@@ -113,25 +124,42 @@ tablet_adb shell wm density
 
 首次启动可稍等后重查 `sys.boot_completed`。若一直不是 `1` 或容器反复重启就停。确认版本 `13`、`arm64-v8a`、`tablet`、`SM-X800`、物理尺寸 `1752x2800`、密度 `340`，没有显示覆盖值。容器配置为 30 fps。
 
-## 6. 机主在 Mac 核验和安装微信，在平板上登录
+## 6. 机主在 Mac 核对摘要，在虚拟机验签，再安装微信并登录
 
-仅用机主从[微信官网](https://weixin.qq.com/)取得的原版 ARM64 微信 8.0.79（3200），将 APK 放到 `$work/weixin.apk`。缺少相符的官方包就停。
+机主从[微信官网](https://weixin.qq.com/)取得原版 ARM64 微信 8.0.79（3200），将 APK 放到 `$work/weixin.apk`。缺少相符的官方包就停。
+
+在 Mac 执行以下命令。只有 SHA-256 匹配才把 APK 传入虚拟机。虚拟机复核摘要，再用已安装的 `apksigner` 和 `aapt` 检查签名和包信息，退出时只删除本次临时副本。
 
 ```bash
 apk="$work/weixin.apk"
-printf '%s  %s\n' f2a725bc04302ad218a563533ae79356e66b64aa711b275bc919a8d432f7e15d "$apk" |
-  shasum -a 256 -c -
-apksigner verify --verbose --print-certs "$apk"
-aapt dump badging "$apk" | grep -E '^(package|native-code):'
+apk_sha=f2a725bc04302ad218a563533ae79356e66b64aa711b275bc919a8d432f7e15d
+checked_apk=
+if printf '%s  %s\n' "$apk_sha" "$apk" | shasum -a 256 -c - &&
+  m5vm bash -c '
+    set -euo pipefail
+    copy=$(mktemp --suffix=.apk)
+    cleanup() { rm -- "$copy"; }
+    trap cleanup EXIT
+    cat > "$copy"
+    printf "%s  %s\n" "$1" "$copy" | sha256sum -c -
+    apksigner verify --verbose --print-certs "$copy"
+    aapt dump badging "$copy" | grep -E "^(package|native-code):"
+  ' verify "$apk_sha" < "$apk"
+then
+  checked_apk="$apk"
+else
+  echo 'APK verification failed. Stop here.' >&2
+  false
+fi
 ```
 
-机主确认摘要、签名及来源、包名 `com.tencent.mm`、版本号和 `arm64-v8a`，任一不符都不安装。安装应返回 `Success`。
+两次摘要检查都应显示 `OK`。机主核对来源、签名、包名 `com.tencent.mm`、版本 `8.0.79`（`3200`）和 `arm64-v8a`。传输或检查报错、信息缺失或不符就停。全部确认后，从 Mac 安装刚核对过的文件，应返回 `Success`。
 
 ```bash
-tablet_adb install "$apk" && scrcpy -s "$serial"
+tablet_adb install "${checked_apk:?Verify the APK first}" && scrcpy -s "$serial"
 ```
 
-由机主看清画面后打开微信、扫码并确认登录。Redroid 与实体平板占同一设备位，预计实体平板会下线。若无法确认设备或画面异常，停在登录前。关闭投屏窗口后可继续用终端。不代登录，不修改或注入微信，不读取聊天数据库或账号文件。
+机主看清投屏画面后，在平板上打开微信、扫码并确认登录。Redroid 与实体平板占同一设备位，预计实体平板会下线。若无法确认设备或画面异常，停在登录前。关闭投屏窗口后可继续用终端。不代登录，不修改或注入微信，不读取聊天数据库或账号文件。
 
 ## 7. 在新 Android 中设置显示并检查
 
@@ -171,6 +199,8 @@ scrcpy -s "$serial"
 
 ## 8. 按已完成的步骤撤销
 
+如果换了终端，先在 Mac 上打开 Bash。只需重跑第 1 步的第一个代码块，恢复 `vm`、`tablet`、`serial` 三个变量和 `m5vm`、`tablet_adb` 两个函数，无需新建工作目录。
+
 1. **停用构建产物。** 尚未创建平板时直接停在构建步骤，保留外部工作目录和本地镜像，不再传递 `built`。若已创建，按下面的顺序停机，不替换旧实例的库或数据盘。
 2. **还原显示。** 仅在本轮调整过的平板上执行以下命令，确认读回只剩物理值。
 
@@ -199,7 +229,7 @@ m5vm sudo docker exec -u 0 "$tablet" /system/bin/sh -c '
 4. **退出和停机。** 已登录时由机主在 `scrcpy -s "$serial"` 窗口内退出微信并关闭投屏。Mac 只断开本次 ADB，随后只停止本次新建的容器和虚拟机。跳过未创建的资源，尤其不要停止造成重名冲突的旧实例。保留数据盘。
 
 ```bash
-adb disconnect 127.0.0.1:15557
+adb disconnect "$serial" </dev/null
 m5vm sudo docker stop "$tablet"
 limactl stop "$vm"
 ```
