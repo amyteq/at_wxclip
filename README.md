@@ -184,7 +184,7 @@ wx-dlh decrypt <file> --key <decode_key>     # 只对已下载的密文重跑解
 
 ### 用 Docker 跑
 
-宿主机上的微信连接 Docker 容器内的 `wx-dlh` 代理时，macOS 在所测配置下通过了一轮测试，Windows 未验证（未跑）。1.0.0 在这两个平台上均不声明支持这种用法。详见 [Docker 指南](docs/docker.md#验证过什么)。
+宿主机上的微信连接 Docker 容器内的 `wx-dlh` 代理时，macOS 和 Windows 在所测配置下各通过了一轮测试。1.0.0 在这两个平台上均不声明支持这种用法。详见 [Docker 指南](docs/docker.md#验证过什么)。
 
 Python 环境、mitmproxy、代理、面板和 `capture` 也可以都放进容器（`python:3.12.12-slim-trixie`）：
 
