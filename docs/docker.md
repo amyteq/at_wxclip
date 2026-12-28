@@ -147,8 +147,19 @@ docker compose run --rm cli --help
 没有验证的：
 
 - Linux 上尚未用宿主机的真实微信客户端通过容器代理播放视频。上面的测试用的是 curl 和模拟回传。
-- 宿主机上的微信连接 Docker 容器内的 `wx-dlh` 代理，这种用法在 macOS 和 Windows 上均未测试，不在 1.0.0 的支持范围内。两个平台的 Docker Desktop 也都未测试，进度见 [#53](https://github.com/amyteq/at_wxclip/issues/53)。
-- arm64（Apple Silicon、ARM Linux）：本机没有 QEMU 没法构建，但所有依赖都确认有 `manylinux aarch64` 的 cp312 wheel，构建不需要编译器。
+- ARM Linux 上的构建仍未验证。上述 Linux（amd64）环境没有 QEMU，未能构建 arm64 镜像。已确认所有依赖都有 `manylinux aarch64` 的 cp312 wheel，构建不需要编译器。
+
+### 宿主机微信连接 Docker 代理（macOS 和 Windows）
+
+2026-12-28（UTC），**macOS 在下列配置下通过了一轮测试**，见 [#53 的实测记录](https://github.com/amyteq/at_wxclip/issues/53#issuecomment-8142270741)。**Windows 未验证（未跑）。** 1.0.0 在这两个平台上均不声明支持这种用法。
+
+- **环境**　宿主机运行 macOS 26.4.1（arm64）和微信 4.2.1（270627）。wx-dlh 1.0.0（[`d596cf6`](https://github.com/amyteq/at_wxclip/commit/d596cf6bbec97d5637eaa0075cb50cf71fcb78d9)）的镜像在这台 Mac 上构建成功。代理和面板在 Docker Desktop 4.103.0（Engine 29.10.2，Compose 5.8.1）的容器中运行。
+- **路由与信任**　机主在微信登录窗口点击设置齿轮，手动设置应用内代理，未用系统代理。视频号请求到达容器代理。安装证书前，微信拒绝 TLS 握手，视频号打不开。机主只在登录钥匙串中安装并信任本轮容器专用 CA 的公有证书，重启微信后视频号恢复正常。
+- **注入与抓取**　代理收到 6 次探针回传，抓到 3 条记录，每条都有对应视频的链接和字符串形式的 `decode_key`。微信可能预加载未点开的视频，不能据此判断机主点播了几条。
+- **下载与播放**　协调人负责启停容器、核对抓取记录和下载结果。3 条都通过面板下载成功，文件大小与各自的记录一致。`ffprobe` 确认 3 个文件的视频编码均为 `h264`，音频编码均为 `aac`。完整解码无错误。机主确认微信内播放正常，下载的文件在本地播放时画面和声音也正常。
+- **收尾**　机主关闭应用内代理，重启微信后恢复直连。测试证书和容器已移除，测试目录已清理。按机主决定保留 Docker Desktop。
+
+本轮未测断点续传和链接过期后的处理。结果仅限上述配置，不能推及 Intel Mac、其他架构或其他版本。
 
 ## 单机网关试验
 

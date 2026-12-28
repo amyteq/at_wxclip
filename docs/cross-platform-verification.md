@@ -231,7 +231,7 @@ sudo security add-trusted-cert -d -r trustRoot \
 
 ## 结论登记
 
-下表记录原生安装的结果，详见 [Windows 实测](project-background.md#windows-客户端)和 [macOS 复测](project-background.md#macos-客户端)。macOS 的结果不涵盖 [#68 的旧链接自动恢复](https://github.com/amyteq/at_wxclip/issues/68)或 [#53 的容器代理](https://github.com/amyteq/at_wxclip/issues/53)。
+下表记录原生安装的结果，详见 [Windows 实测](project-background.md#windows-客户端)和 [macOS 复测](project-background.md#macos-客户端)。这次 macOS 原生复测未覆盖 [#68 的旧链接自动恢复](https://github.com/amyteq/at_wxclip/issues/68)或 [#53 的容器代理](https://github.com/amyteq/at_wxclip/issues/53)。
 
 | | Windows | macOS |
 |---|---|---|
@@ -251,6 +251,23 @@ sudo security add-trusted-cert -d -r trustRoot \
 | mmtls host 是哪一半 | 未核对 | 未核对 |
 | api 名 / `err_msg` | api 名未核对，`err_msg` 为空 | `decrypt-worker:CUT`，`err_msg` 为空 |
 | `decode_key` 位数 / 带不带引号 | 9–10 位，字符串 | 8–10 位，十进制字符串 |
+
+### 宿主机微信连接 Docker 代理（macOS 和 Windows）
+
+**macOS 在下列配置下通过了一轮测试，Windows 未验证（未跑）。** 1.0.0 在这两个平台上均不声明支持这种用法。
+
+| 项目 | [#53 的 macOS 实测记录](https://github.com/amyteq/at_wxclip/issues/53#issuecomment-8142270741) |
+|---|---|
+| 日期与分工 | 2026-12-28（UTC），机主操作微信、设置代理、安装和移除证书并确认播放效果。协调人启停容器、核对抓取记录和下载结果。 |
+| 宿主机 | macOS 26.4.1（arm64），微信 4.2.1（270627）。 |
+| 容器 | wx-dlh 1.0.0（[`d596cf6`](https://github.com/amyteq/at_wxclip/commit/d596cf6bbec97d5637eaa0075cb50cf71fcb78d9)）的镜像在这台 Mac 上构建成功。代理和面板在 Docker Desktop 4.103.0（Engine 29.10.2，Compose 5.8.1）的容器中运行。 |
+| 1 路由 | 机主在微信登录窗口点击设置齿轮，手动设置应用内代理，未用系统代理。视频号请求到达容器代理。 |
+| 2 信任 | 安装证书前，微信拒绝 TLS 握手，视频号打不开。机主只在登录钥匙串中安装并信任本轮容器专用 CA 的公有证书，重启微信后视频号恢复正常。 |
+| 3 注入 | 代理收到 6 次探针回传。 |
+| 4 抓取 | 抓到 3 条记录，每条都有对应视频的链接和字符串形式的 `decode_key`。微信可能预加载未点开的视频，不能据此判断机主点播了几条。 |
+| 下载与播放 | 3 条都通过面板下载成功，文件大小与各自的记录一致。`ffprobe` 确认 3 个文件的视频编码均为 `h264`，音频编码均为 `aac`。完整解码无错误。机主确认微信内播放正常，下载的文件在本地播放时画面和声音也正常。 |
+| 收尾 | 机主关闭应用内代理，重启微信后恢复直连。测试证书和容器已移除，测试目录已清理。按机主决定保留 Docker Desktop。 |
+| 验证范围 | 本轮未测断点续传和链接过期后的处理。结果仅限上述配置，不能推及 Intel Mac、其他架构或其他版本。 |
 
 ## 参考
 
