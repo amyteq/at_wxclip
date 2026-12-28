@@ -1,0 +1,48 @@
+minimumLimaVersion: 2.0.0
+vmType: vz
+arch: aarch64
+cpus: 4
+memory: 6GiB
+disk: 40GiB
+images:
+  - location: https://cloud-images.ubuntu.com/releases/noble/release-20260926/ubuntu-24.04-server-cloudimg-arm64.img
+    arch: aarch64
+    digest: sha256:1d6bffe64b848468ac97f821d369a4846d983de1800ccf6b5ec8853e85cefc55
+mounts: []
+containerd:
+  system: false
+  user: false
+ssh:
+  forwardAgent: false
+portForwards:
+  - guestIP: 127.0.0.1
+    guestPort: 5557
+    hostIP: 127.0.0.1
+    hostPort: 15557
+    static: true
+  - guestIP: 0.0.0.0
+    guestPortRange: [1, 65535]
+    proto: any
+    ignore: true
+provision:
+  - mode: system
+    script: |
+      #!/bin/bash
+      set -euxo pipefail
+      test "$(getconf PAGESIZE)" = 4096
+      export DEBIAN_FRONTEND=noninteractive
+      apt-get update
+      # Cover both future generic kernels and the kernel already running.
+      apt-get install -y docker.io linux-image-generic "linux-modules-extra-$(uname -r)" apksigner aapt
+      printf '%s\n' 'options binder_linux devices=binder,hwbinder,vndbinder' > /etc/modprobe.d/redroid.conf
+      printf '%s\n' binder_linux > /etc/modules-load.d/redroid.conf
+      modprobe binder_linux devices=binder,hwbinder,vndbinder
+      systemctl enable --now docker
+probes:
+  - script: |
+      #!/bin/bash
+      set -eu
+      test "$(getconf PAGESIZE)" = 4096
+      grep -q -w binder /proc/filesystems
+      sudo docker info >/dev/null
+    hint: Check /var/log/cloud-init-output.log for package or kernel errors.

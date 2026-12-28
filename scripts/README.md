@@ -7,6 +7,10 @@
 - `run-wechat-proxied.sh` —— 带 `http_proxy` 环境变量启动 WeChat Flatpak，让**webview** 也走代理（应用内那个设置只管主进程，见 `docs/M0-runbook.md`）；同时装上下面那个 shim，并把我们 CA 的 SPKI 传给它。`--persist` 写成 flatpak override，托盘/桌面图标启动也生效
 - `build-appex-preload.sh` + `appex-flags-preload.c` —— LD_PRELOAD shim，在 exec 的那一刻给 webview（`WeChatAppEx`）追加 `--ignore-certificate-errors-spki-list=<我们的 CA>`。**webview 的根证书编译在它自己的二进制里，装 CA 对它无效**，这是唯一的入口；只放行我们这一个公钥，不是整体关掉证书校验（见 `docs/project-background.md`）
 
+## M5 Mac 上的 Redroid 平板
+
+`redroid-m5/` 只供新建独立环境，按 [M5 重建指南](../docs/redroid-m5.md)取原库、编译、构建和检查。仓库采用 MIT 许可，其中 [gralloc_abi.h](redroid-m5/gralloc_abi.h) 保留 AOSP 声明，采用 [Apache-2.0](redroid-m5/LICENSE-APACHE-2.0) 许可。
+
 ## 单机网关试验
 
 只供 [`compose.gateway.yaml`](../compose.gateway.yaml) 使用。准备、机主操作、验证顺序和停止方法见[单机网关试验](../docs/docker.md#单机网关试验)。`gateway.sh` 在宿主机上运行，以下容器入口不要在宿主机直接运行。
