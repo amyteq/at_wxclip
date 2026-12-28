@@ -567,6 +567,11 @@ def test_only_fixed_bindings(stack, override, monkeypatch, tmp_path):
     assert settings["dashboard"].proxy_port == 8899
 
 
+DESKTOP_KEY = "a" * 32
+EXACT_AUTH = f"desktop/unix:8  MIT-MAGIC-COOKIE-1  {DESKTOP_KEY}"
+WILDCARD_AUTH = f"other/unix:  MIT-MAGIC-COOKIE-1  {DESKTOP_KEY}"
+
+
 @pytest.fixture
 def gateway(tmp_path):
     """Closed PATH. Only the Bash file-type test sees synthetic socket readiness."""
@@ -648,18 +653,7 @@ fi""",
         "xauth",
         r"""
 case "$*" in
-    *"list :8")
-        [ "$FAIL" != auth ] || exit 0
-        key=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-        [ "$FAIL" != malformed ] || key=invalid
-        echo "desktop/unix:8  MIT-MAGIC-COOKIE-1  $key"
-        case "$FAIL" in
-            duplicate) echo "other/unix:8  MIT-MAGIC-COOKIE-1  $key" ;;
-            ambiguous) echo "other/unix:8  MIT-MAGIC-COOKIE-1  cccccccccccccccccccccccccccccccc" ;;
-            other-display) echo "other/unix:9  MIT-MAGIC-COOKIE-1  $key" ;;
-            other-protocol) echo "other/unix:8  invalid  $key" ;;
-            extra-field) echo "other/unix:8  MIT-MAGIC-COOKIE-1  $key  extra" ;;
-        esac ;;
+    "-i -n list :8") printf '%s\n' "$AUTH_RECORDS" ;;
     "-q -f "*)
         [ "$FAIL" != empty ] || exit 0
         cat > "$3" ;;
@@ -745,8 +739,16 @@ case " $* " in
             [ "$(stat -c '%a' "$auth")" = 600 ] || exit 1
             cat "$auth" >> "$PATH/calls"
         done
-        [ "$FAIL" != unhealthy ] || exit 1
+        case "$FAIL" in unhealthy|unhealthy-down) exit 1 ;; esac
         [ "$FAIL" = no-socket ] || : > "$PATH/display-ready" ;;
+    *" logs "*)
+        case "$LOGS" in
+            readable) echo "Xephyr: cannot open display" ;;
+            interrupt) kill -TERM "$GATEWAY_PID" ;;
+            error) echo "partial output"; exit 17 ;;
+            empty) : ;;
+            timeout) trap '' TERM; exec /bin/sleep 8 ;;
+        esac ;;
     *" up "*)
         # Like the Docker CLI on a terminal, leave signal handling to the plugin.
         trap '' TERM
@@ -757,7 +759,7 @@ case " $* " in
         echo "stopping containers" >&2 || exit 1
         echo "removing network" || exit 1
         case "$FAIL" in
-            down|no-log-error) exit 1 ;;
+            down|no-log-error|unhealthy-down) exit 1 ;;
             ctrl-c|ctrl-c-down|down-timeout) exec "$PYTHON" "$PATH/plugin.py" down ;;
         esac
         : > "$PATH/down-finished" ;;
@@ -775,6 +777,7 @@ esac""",
                 "PYTHON": sys.executable,
                 "PATH": str(tools),
                 "DISPLAY": ":8.0",
+                "AUTH_RECORDS": EXACT_AUTH,
                 "XDG_RUNTIME_DIR": str(runtime),
                 "COMPOSE_PROJECT_NAME": "offline-trial",
                 "WECHAT_DEB_URL": URL,
@@ -797,18 +800,32 @@ esac""",
     return run, tools, runtime
 
 
-@pytest.mark.parametrize("records", ["", "duplicate"])
+@pytest.mark.parametrize(
+    "records",
+    [
+        pytest.param(EXACT_AUTH, id="exact"),
+        pytest.param(WILDCARD_AUTH, id="wildcard"),
+        pytest.param(
+            f"{EXACT_AUTH}\nother/unix:8 MIT-MAGIC-COOKIE-1 {DESKTOP_KEY}", id="duplicate-exact"
+        ),
+        pytest.param(f"{WILDCARD_AUTH}\n{WILDCARD_AUTH}", id="duplicate-wildcard"),
+        pytest.param(f"{EXACT_AUTH}\n{WILDCARD_AUTH}", id="exact-first"),
+        pytest.param(f"{WILDCARD_AUTH}\n{EXACT_AUTH}", id="wildcard-first"),
+    ],
+)
 def test_gateway_prepares_independent_authorities_and_waits_for_display(gateway, records):
     run, _, _ = gateway
-    result, calls = run(FAIL=records)
+    result, calls = run(AUTH_RECORDS=records)
     assert result.returncode == 0, result.stderr
     assert "gateway: stopping project" in result.stderr
     assert "stopping containers" not in result.stderr
     assert "removing network" not in result.stdout
     assert "gw=( docker compose -p offline-trial -f compose.gateway.yaml )" in result.stdout
     assert URL not in result.stdout
-    assert "add wxclient/unix:8 . " + "a" * 32 in calls
-    assert "add wxclient/unix:90 . " + "b" * 32 in calls
+    assert [line for line in calls if line.startswith("add ")] == [
+        "add wxclient/unix:8 . " + "a" * 32,
+        "add wxclient/unix:90 . " + "b" * 32,
+    ]
     assert [line for line in calls if not line.startswith("add ")] == [
         "compose -p offline-trial -f compose.gateway.yaml " + command
         for command in (
@@ -822,11 +839,47 @@ def test_gateway_prepares_independent_authorities_and_waits_for_display(gateway,
     ]
 
 
+@pytest.mark.parametrize(
+    "records",
+    [
+        pytest.param("", id="missing"),
+        pytest.param(EXACT_AUTH[:-1], id="short"),
+        pytest.param(EXACT_AUTH + "a", id="long"),
+        pytest.param(EXACT_AUTH[:-1] + "g", id="non-hex"),
+        pytest.param(f"{EXACT_AUTH}\nother/unix:9 MIT-MAGIC-COOKIE-1 {DESKTOP_KEY}", id="other"),
+        pytest.param(
+            f"{EXACT_AUTH}\nother/unix:: MIT-MAGIC-COOKIE-1 {DESKTOP_KEY}", id="double-colon"
+        ),
+        pytest.param(f"{EXACT_AUTH}\nother/unix: invalid {DESKTOP_KEY}", id="protocol"),
+        pytest.param(f"{EXACT_AUTH}\nother/unix: MIT-MAGIC-COOKIE-1", id="missing-field"),
+        pytest.param(f"{EXACT_AUTH}\n{WILDCARD_AUTH} extra", id="extra-field"),
+        pytest.param(f"{EXACT_AUTH}\n{WILDCARD_AUTH[:-1]}g", id="bad-wildcard"),
+        pytest.param(f"{EXACT_AUTH}\n{EXACT_AUTH[:-1]}c", id="conflicting-exact"),
+        pytest.param(f"{WILDCARD_AUTH}\n{WILDCARD_AUTH[:-1]}c", id="conflicting-wildcard"),
+        pytest.param(f"{EXACT_AUTH}\n{WILDCARD_AUTH[:-1]}c", id="conflict-exact-first"),
+        pytest.param(f"{WILDCARD_AUTH[:-1]}c\n{EXACT_AUTH}", id="conflict-wildcard-first"),
+        pytest.param(
+            f"{EXACT_AUTH}\nother/unix: MIT-MAGIC-COOKIE-1 {DESKTOP_KEY.upper()}", id="key-case"
+        ),
+    ],
+)
+def test_gateway_rejects_invalid_desktop_auth_before_docker(gateway, records):
+    run, _, _ = gateway
+    result, calls = run(AUTH_RECORDS=records)
+    assert result.returncode == 1
+    assert "gateway: invalid or conflicting desktop auth for DISPLAY" in result.stderr.splitlines()
+    assert not calls
+
+
 @pytest.mark.parametrize("display", ["", "host:8", "8", ":8.1", ":8x", ":90", ":090.0"])
 def test_gateway_rejects_nonlocal_or_conflicting_display(gateway, display):
     run, _, _ = gateway
     result, calls = run(DISPLAY=display)
-    assert result.returncode != 0 and "DISPLAY" in result.stderr and not calls
+    assert result.returncode != 0 and not calls
+    if display in {":90", ":090.0"}:
+        assert "gateway: DISPLAY conflicts with nested :90" in result.stderr.splitlines()
+    else:
+        assert "gateway: expected local DISPLAY=:N or :N.0" in result.stderr.splitlines()
 
 
 @pytest.mark.parametrize(
@@ -847,16 +900,9 @@ def test_gateway_rejects_missing_inputs(gateway, name):
         ("runtime", "XDG_RUNTIME_DIR"),
         ("missing", "socket"),
         ("regular", "socket"),
-        ("auth", "auth"),
-        ("malformed", "auth"),
-        ("ambiguous", "auth"),
-        ("other-display", "auth"),
-        ("other-protocol", "auth"),
-        ("extra-field", "auth"),
         ("reused", "auth"),
         ("empty", "auth"),
         ("occupied", "project"),
-        ("unhealthy", "display"),
         ("no-socket", "X90"),
         ("build", "build"),
     ],
@@ -870,7 +916,8 @@ def test_gateway_refuses_unsafe_inputs_or_unready_display(gateway, failure, reas
     result, calls = run(DISPLAY=":8", FAIL=failure)
     assert result.returncode != 0 and reason in result.stderr
     assert not any("--abort-on-container-exit" in line for line in calls)
-    assert any(line.endswith(" down") for line in calls) == (failure in {"unhealthy", "no-socket"})
+    assert not any(" logs " in line for line in calls)
+    assert any(line.endswith(" down") for line in calls) == (failure == "no-socket")
 
 
 @pytest.mark.parametrize(
@@ -909,18 +956,68 @@ def test_gateway_runs_down_without_log_directory(gateway, failure, code):
     assert "down.log" not in result.stderr
 
 
-def test_gateway_bounds_down_despite_inherited_output(gateway):
-    run, tools, _ = gateway
+def shorten_timeouts(tools):
     (tools / "timeout").unlink()
     stub(
         tools,
         "timeout",
         f"""
-echo "$1 $2 $3" > "$PATH/limits"
+echo "$1 $2 $3" >> "$PATH/limits"
 shift 3
 exec {shutil.which("timeout")} -k 0.1 0.5 "$@"
 """,
     )
+
+
+@pytest.mark.parametrize("args", [(), ("--sound", "speakers")], ids=["silent", "sound"])
+@pytest.mark.parametrize("logs", ["readable", "error", "empty", "timeout"])
+def test_gateway_reports_display_failure_before_shutdown(gateway, args, logs):
+    run, tools, _ = gateway
+    shorten_timeouts(tools)
+    result, calls = run(*args, FAIL="unhealthy", LOGS=logs)
+    assert result.returncode == 1
+    compose = "compose -p offline-trial -f compose.gateway.yaml"
+    if args:
+        compose += " -f compose.gateway.sound.yaml"
+    assert [line for line in calls if line.startswith("compose ")] == [
+        f"{compose} config --quiet",
+        f"{compose} ps -aq",
+        f"{compose} build",
+        f"{compose} up -d --wait --wait-timeout 30 display",
+        f"{compose} logs display",
+        f"{compose} down",
+    ]
+    assert (tools / "limits").read_text().splitlines() == ["-k 1 2", "-k 5 60"]
+    diagnostic = (
+        "Xephyr: cannot open display" if logs == "readable" else "gateway: display logs unavailable"
+    )
+    assert result.stderr.splitlines() == [
+        diagnostic,
+        "gateway: display failed readiness check",
+        "gateway: stopping project",
+    ]
+    assert "gateway:" not in result.stdout
+    assert "Xephyr:" not in result.stdout and "partial output" not in result.stdout
+    assert (tools / "down-finished").exists()
+
+
+def test_gateway_reports_shutdown_failure_when_interrupted_during_display_logs(gateway):
+    run, _, _ = gateway
+    result, calls = run(FAIL="unhealthy-down", LOGS="interrupt")
+    assert result.returncode == 1
+    assert calls[-2].endswith(" logs display")
+    assert sum(line.endswith(" down") for line in calls) == 1
+    assert result.stderr.splitlines() == [
+        "gateway: stopping project",
+        "stopping containers",
+        "removing network",
+        "gateway: project shutdown failed",
+    ]
+
+
+def test_gateway_bounds_down_despite_inherited_output(gateway):
+    run, tools, _ = gateway
+    shorten_timeouts(tools)
     result, _ = run(FAIL="down-timeout")
     assert result.returncode == 1
     assert (tools / "limits").read_text().strip() == "-k 5 60"
@@ -964,6 +1061,7 @@ def sound(gateway):
             tool,
             r"""
 name=${0##*/}
+if [ "${PIPEWIRE_REMOTE+x}" = x ]; then echo "$name inherited PIPEWIRE_REMOTE" >&2; fi
 [ "$XDG_RUNTIME_DIR" = "$HOME" ] && [ "$PIPEWIRE_RUNTIME_DIR" = "$HOME" ] || exit 1
 [ "$PULSE_SERVER" = "unix:$HOME/pulse/native" ] || exit 1
 if [ "$name" = wireplumber ]; then
@@ -1051,6 +1149,7 @@ def test_gateway_sound_is_one_way_and_private(sound):
     run, tools, runtime = sound
     result, calls = run("--sound", "speakers", PULSE_SERVER="unwanted", PIPEWIRE_REMOTE="unwanted")
     assert result.returncode == 0, result.stderr
+    assert "inherited PIPEWIRE_REMOTE" not in result.stderr
     assert "-f compose.gateway.yaml -f compose.gateway.sound.yaml )" in result.stdout
     for feature in ("audio", "bluetooth", "video-capture"):
         assert f"hardware.{feature} = disabled" in "\n".join(calls)
@@ -1059,6 +1158,7 @@ def test_gateway_sound_is_one_way_and_private(sound):
     for line in calls:
         if line.startswith("compose "):
             assert "-f compose.gateway.yaml -f compose.gateway.sound.yaml" in line
+            assert " logs " not in line
     (record,) = [line for line in calls if line.startswith("parec ")]
     assert "/sound/pulse/native" in record and "--device=auto_null.monitor" in record
     (playback,) = [line for line in calls if line.startswith("pacat sample ")]
