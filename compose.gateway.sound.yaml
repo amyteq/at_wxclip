@@ -1,0 +1,12 @@
+# Only used by scripts/gateway.sh --sound after preparing a private Pulse server.
+services:
+  client:
+    environment:
+      PULSE_SERVER: unix:/run/wx-pulse/native
+    volumes:
+      - type: bind
+        source: ${WX_DISPLAY_DIR:?run scripts/gateway.sh}/sound/pulse
+        target: /run/wx-pulse
+        read_only: true
+        bind:
+          create_host_path: false

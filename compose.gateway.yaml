@@ -1,4 +1,4 @@
-# Opt in with -f compose.gateway.yaml. Keep the ordinary host-client project separate.
+# Start with bash scripts/gateway.sh. Keep the ordinary host-client project separate.
 name: wx-dlh-gateway
 
 x-local: &local
@@ -25,7 +25,12 @@ services:
       - private-ca:/data/ca
       - records:/data/captures
       - public-ca:/run/gateway-ca
-      - ./scripts/gateway-ca.py:/opt/gateway-ca.py:ro
+      - type: bind
+        source: ./scripts/gateway-ca.py
+        target: /opt/gateway-ca.py
+        read_only: true
+        bind:
+          create_host_path: false
     healthcheck:
       test: ["CMD", "python", "/opt/gateway-ca.py"]
       interval: 5s
@@ -50,6 +55,54 @@ services:
       - records:/data/captures:ro
       - downloads:/data/downloads
 
+  display:
+    <<: *local
+    build:
+      context: ./scripts
+      dockerfile: Dockerfile.display
+    user: "${WECHAT_UID:?run scripts/gateway.sh}:${WECHAT_UID:?run scripts/gateway.sh}"
+    hostname: wxclient
+    network_mode: none
+    ipc: shareable
+    shm_size: 512m
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      DISPLAY: ":${WX_HOST_DISPLAY_NUM:?run scripts/gateway.sh}"
+      XAUTHORITY: /run/desktop.auth
+    command: ["Xephyr", ":90", "-screen", "1280x900", "-auth", "/run/xephyr.auth",
+              "-nolisten", "tcp", "-noreset", "-title", "WeChat Gateway"]
+    volumes:
+      - type: bind
+        source: ${WX_DISPLAY_DIR:?run scripts/gateway.sh}/x11
+        target: /tmp/.X11-unix
+        read_only: false
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /tmp/.X11-unix/X${WX_HOST_DISPLAY_NUM:?run scripts/gateway.sh}
+        target: /tmp/.X11-unix/X${WX_HOST_DISPLAY_NUM:?run scripts/gateway.sh}
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${WX_DISPLAY_DIR:?run scripts/gateway.sh}/desktop.auth
+        target: /run/desktop.auth
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${WX_DISPLAY_DIR:?run scripts/gateway.sh}/nested.auth
+        target: /run/xephyr.auth
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD-SHELL", "test -S /tmp/.X11-unix/X90 && XAUTHORITY=/run/xephyr.auth xdpyinfo -display :90 >/dev/null"]
+      interval: 1s
+      timeout: 2s
+      retries: 10
+
   client:
     <<: *local
     platform: linux/amd64
@@ -59,20 +112,21 @@ services:
       args:
         WECHAT_DEB_URL: ${WECHAT_DEB_URL:?supply the official HTTPS package URL}
         WECHAT_DEB_SHA256: ${WECHAT_DEB_SHA256:?supply its verified SHA-256 digest}
-        WECHAT_UID: ${WECHAT_UID:-1000}
+        WECHAT_UID: ${WECHAT_UID:?run scripts/gateway.sh}
     depends_on:
       proxy:
         condition: service_healthy
       dashboard:
         condition: service_started
+      display:
+        condition: service_healthy
     hostname: wxclient
     security_opt: ["seccomp:./scripts/wechat-seccomp.json"]
-    shm_size: 512m
+    ipc: "service:display"
     environment:
       WX_DLH_GATEWAY: ${WX_DLH_GATEWAY:-proxy}
       DISPLAY: ":90"
       XAUTHORITY: /run/xephyr.auth
-      QT_X11_NO_MITSHM: "1"
     networks:
       default:
         ipv4_address: 10.213.26.4
@@ -81,13 +135,13 @@ services:
       - public-ca:/opt/gateway-client/ca:ro
       # Just the nested Xephyr display and its dedicated cookie.
       - type: bind
-        source: /tmp/.X11-unix/X90
+        source: ${WX_DISPLAY_DIR:?run scripts/gateway.sh}/x11/X90
         target: /tmp/.X11-unix/X90
         read_only: true
         bind:
           create_host_path: false
       - type: bind
-        source: ${XDG_RUNTIME_DIR:?use a local session}/${COMPOSE_PROJECT_NAME}.auth
+        source: ${WX_DISPLAY_DIR:?run scripts/gateway.sh}/nested.auth
         target: /run/xephyr.auth
         read_only: true
         bind:
