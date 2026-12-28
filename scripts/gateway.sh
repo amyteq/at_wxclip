@@ -41,13 +41,10 @@ prepare_display() {
 
 run_up() {
     local finished status=0
-    previous_pid=${!:-} up_pid=pending
     # With terminal output the Docker CLI may not forward TERM to Compose.
     setsid "${compose[@]}" up "$@" &
-    up_pid=$!
-    wait -n -p finished "$up_pid" "${sound_pids[@]}" || status=$?
-    [[ ${finished:-} == "$up_pid" ]] || fail "private sound process stopped"
-    up_pid=
+    wait -n -p finished "$!" "${sound_pids[@]}" || status=$?
+    [[ ${finished:-} == "$!" ]] || fail "private sound process stopped"
     return "$status"
 }
 
@@ -62,25 +59,29 @@ stop_processes() {
 }
 
 cleanup() {
-    local status=$?
     trap '' INT TERM HUP PIPE
     trap - EXIT
     set +e
-    if [[ $up_pid == pending && ${!:-} != "$previous_pid" ]]; then up_pid=$!; fi
-    if [[ -n $up_pid && $up_pid != pending ]]; then
+    local status=$1 up_pid pid output log="$WX_DISPLAY_DIR/down.log"
+    # %setsid finds up before we read $!, but can also match an already finished job.
+    up_pid=$(jobs -p %setsid 2>/dev/null)
+    for pid in $(jobs -pr); do
+        [[ $pid == "$up_pid" ]] || continue
         # A signal can arrive before setsid has created the group.
-        stop_processes "-$up_pid" || stop_processes "$up_pid"
-        wait "$up_pid" 2>/dev/null
-    fi
+        stop_processes "-$pid" || stop_processes "$pid"
+        wait "$pid" 2>/dev/null
+    done
     if (( started )); then
         echo "gateway: stopping project" >&2
         # Compose aborts on a broken pipe. A file also avoids waiting for inherited pipes.
-        if ! setsid -w timeout -k 5 60 "${compose[@]}" down > "$WX_DISPLAY_DIR/down.log" 2>&1; then
+        { exec {output}> "$log"; } 2>/dev/null || { log=/dev/null; exec {output}> "$log"; }
+        if ! setsid -w timeout -k 5 60 "${compose[@]}" down >&"$output" 2>&1; then
             status=1
-            cat "$WX_DISPLAY_DIR/down.log" >&2
+            cat "$log" >&2
             echo "gateway: project shutdown failed" >&2
         fi
     fi
+    sound_pids=($(jobs -pr))
     if (( ${#sound_pids[@]} )); then
         stop_processes "${sound_pids[@]}"
         wait "${sound_pids[@]}" 2>/dev/null
@@ -115,12 +116,11 @@ desktop_socket="/tmp/.X11-unix/X$WX_HOST_DISPLAY_NUM"
 test -S "$desktop_socket" && [[ ! -L $desktop_socket ]] || fail "invalid desktop X socket"
 
 started=0
-up_pid=
 WX_DISPLAY_DIR=$(mktemp -d "$XDG_RUNTIME_DIR/wx-dlh.XXXXXXXX") || fail "cannot create runtime directory"
-trap cleanup EXIT
-trap 'trap "" INT TERM HUP; exit 130' INT
-trap 'trap "" INT TERM HUP; exit 143' TERM
-trap 'trap "" INT TERM HUP; exit 129' HUP
+trap 'cleanup "$?"' EXIT
+trap 'cleanup 130' INT
+trap 'cleanup 143' TERM
+trap 'cleanup 129' HUP
 export WECHAT_UID WX_HOST_DISPLAY_NUM WX_DISPLAY_DIR
 private_dir "$WX_DISPLAY_DIR" || fail "invalid private display directory"
 prepare_display

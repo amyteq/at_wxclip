@@ -594,6 +594,18 @@ def gateway(tmp_path):
     startup.write_text(
         r"""
 export GATEWAY_PID=$$
+if [[ -n ${STOP_AT:-} ]]; then
+    # Interrupt cleanup on entry, or the launcher before it records a new child.
+    set -T
+    trap 'if [[ $BASHPID == "$$" && ${FUNCNAME[0]:-} == "$STOP_AT" &&
+                ( $STOP_AT == cleanup || ${!:-} != "${last_job:-}" ) ]]; then
+        trap - DEBUG
+        : > "$PATH/signalled"
+        if [[ $STOP_AT != cleanup ]]; then echo "$!" >> "$PATH/pids"; fi
+        kill -TERM "$$"
+    fi
+    last_job=${!:-}' DEBUG
+fi
 if [[ $FAIL == down ]]; then exec 2< "$PATH/calls"; fi
 if [[ $FAIL == pipe-* ]]; then
     exec > >(
@@ -681,7 +693,8 @@ if sys.argv[1] == "down" and failure == "down-timeout":
 elif sys.argv[1] == "down":
     # Compose installs its own handler even if the parent ignores Ctrl-C.
     signal.signal(signal.SIGINT, signal.SIG_DFL)
-    os.killpg(launcher, signal.SIGINT)
+    if not (tools / "down-finished").exists():
+        os.killpg(launcher, signal.SIGINT)
     (tools / "down-finished").touch()
 elif failure in ("startup", "interrupt", "hangup", "ctrl-c", "lost", "stuck", "pipe-up"):
     def stop(*_):
@@ -709,8 +722,9 @@ else:
         r"""
 echo "$*" >> "$PATH/calls"
 [ "$WECHAT_UID" = 1234 ] && [ "$WX_HOST_DISPLAY_NUM" = 8 ] || exit 1
-cd "$WX_DISPLAY_DIR"
 case "$FAIL $*" in
+    "early-up "*" up "*) exec /bin/sleep 1 >/dev/null 2>&1 ;;
+    "early-up "*" down") [ ! -d "/proc/$(cat "$PATH/pids")" ] || exit 1 ;;
     "pipe-up "*" up --no-recreate "*|"pipe-down "*" down")
         : > "$PATH/disconnect"
         while [ ! -e "$PATH/closed" ]; do sleep 0.01; done ;;
@@ -719,6 +733,7 @@ case " $* " in
     *" ps "*) if [ "$FAIL" = occupied ]; then echo old-container; fi ;;
     *" build "*) [ "$FAIL" != build ] ;;
     *" up -d "*)
+        cd "$WX_DISPLAY_DIR"
         if [ "$FAIL" = startup ]; then
             trap '' TERM
             "$PYTHON" "$PATH/plugin.py" up
@@ -736,14 +751,15 @@ case " $* " in
         # Like the Docker CLI on a terminal, leave signal handling to the plugin.
         trap '' TERM
         "$PYTHON" "$PATH/plugin.py" up
+        case "$FAIL" in no-log*) rm -rf -- "$WX_DISPLAY_DIR" ;; esac
         if [ "$FAIL" = stuck ]; then exec /bin/sleep 8; fi ;;
     *" down "*)
         echo "stopping containers" >&2 || exit 1
         echo "removing network" || exit 1
-        [ "$FAIL" != down ] || exit 1
-        if [ "$FAIL" = ctrl-c ] || [ "$FAIL" = down-timeout ]; then
-            exec "$PYTHON" "$PATH/plugin.py" down
-        fi
+        case "$FAIL" in
+            down|no-log-error) exit 1 ;;
+            ctrl-c|ctrl-c-down|down-timeout) exec "$PYTHON" "$PATH/plugin.py" down ;;
+        esac
         : > "$PATH/down-finished" ;;
 esac""",
     )
@@ -882,6 +898,17 @@ def test_gateway_finishes_down_when_pipe_closes(gateway, failure, code):
     assert (tools / "down-finished").exists()
 
 
+@pytest.mark.parametrize("failure,code", [("no-log", 0), ("no-log-error", 1)])
+def test_gateway_runs_down_without_log_directory(gateway, failure, code):
+    run, tools, _ = gateway
+    result, calls = run(FAIL=failure)
+    assert result.returncode == code, result.stderr
+    assert calls[-1].endswith(" down")
+    assert (tools / "down-finished").exists() == (code == 0)
+    assert ("project shutdown failed" in result.stderr) == (code == 1)
+    assert "down.log" not in result.stderr
+
+
 def test_gateway_bounds_down_despite_inherited_output(gateway):
     run, tools, _ = gateway
     (tools / "timeout").unlink()
@@ -993,6 +1020,31 @@ echo "$$" > "$PATH/player"
 exec /bin/sleep 8""",
     )
     return run, tools, runtime
+
+
+def test_gateway_ignores_ctrl_c_during_down_after_normal_exit(sound):
+    run, tools, _ = sound
+    result, calls = run("--sound", "speakers", FAIL="ctrl-c-down")
+    assert result.returncode == 0, result.stderr
+    assert sum(line.endswith(" down") for line in calls) == 1
+    assert (tools / "down-finished").exists()
+
+
+@pytest.mark.parametrize(
+    "point,failure",
+    [("cleanup", "interrupt"), ("run_up", "early-up"), ("cleanup", ""), ("start_sound", "")],
+)
+def test_gateway_handles_term_between_commands(sound, point, failure):
+    run, tools, _ = sound
+    args = ()
+    if point == "start_sound":
+        args = ("--sound", "speakers")
+        stub(tools, "pipewire", "exec /bin/sleep 1 >/dev/null 2>&1")
+    result, calls = run(*args, STOP_AT=point, FAIL=failure)
+    assert (tools / "signalled").exists()
+    assert result.returncode == 143, result.stderr
+    assert sum(line.endswith(" down") for line in calls) == 1
+    assert (tools / "down-finished").exists()
 
 
 def test_gateway_sound_is_one_way_and_private(sound):
