@@ -946,7 +946,7 @@ def test_preload_recovery_controls(tmp_path, monkeypatch, capsys, mode):
 
     assert main(args) == (1 if mode in ("bad", "override", "transport") else 0)
     assert requests == [(url, None)] and not lookups
-    if mode in ("override", "transport"):
+    if mode in ("bad", "override", "transport"):
         assert not dest.exists()
     else:
         assert dest.read_bytes() == (body if mode in ("raw", "saved-raw") else original)
@@ -954,12 +954,13 @@ def test_preload_recovery_controls(tmp_path, monkeypatch, capsys, mode):
     if mode == "bad":
         assert "MP4" in err and "supplied" in err and "key" in err
         assert str(dest) in err
+        assert "Wrote" not in out + err
     if mode in ("override", "transport"):
         assert "not downloaded" in err
         assert ("Try playing" in err) == (mode == "override")
     assert all(
         secret not in out + err
-        for secret in ("private-query", "private-token", media["decode_key"])
+        for secret in ("private-query", "private-token", media["decode_key"], KEY)
     )
 
 

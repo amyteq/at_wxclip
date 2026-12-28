@@ -756,10 +756,12 @@ def cmd_download(args: argparse.Namespace) -> int:
         timeout=args.timeout,
         on_progress=printer,
     )
+    had_target = False
     try:
+        had_target = dest.exists()
+        if had_target and not args.force:
+            return _fail(f"{dest} already exists (pass --force to replace it)")
         if media and not args.no_decrypt:
-            if dest.exists() and not args.force:
-                return _fail(f"{dest} already exists (pass --force to replace it)")
             try:
                 result = pipeline.download_capture(
                     media, dest, args.capture_dir, decode_key=key, **options
@@ -772,18 +774,21 @@ def cmd_download(args: argparse.Namespace) -> int:
                 dest,
                 decode_key=None if args.no_decrypt else key,
                 expected_size=media.file_size if media else None,
+                require_mp4=not args.no_decrypt,
                 **options,
             )
-    except DownloadError as exc:
-        return _fail(str(exc))
-    except (OSError, ValueError, http.client.HTTPException):
-        return _fail("Download failed. Check the supplied URL, key and output directory.")
+    except (DownloadError, OSError, ValueError, http.client.HTTPException) as exc:
+        if isinstance(exc, downloader.HeaderMismatch):
+            reason = "MP4 header check failed. Check the supplied URL and key."
+        elif isinstance(exc, DownloadError):
+            reason = str(exc)
+        else:
+            reason = "Download failed. Check the supplied URL, key and output directory."
+        if had_target:
+            reason += " The original file was kept."
+        return _fail(f"{dest}: {reason}")
     finally:
         printer.close()
-    if not media and not args.no_decrypt and not result.looks_like_mp4:
-        return _fail(
-            f"Wrote {result.path}. MP4 header check failed. Check the supplied URL and key."
-        )
     print(result.summary())
     return 0
 

@@ -7,7 +7,7 @@ Three observations from `evals/jsapi-response-linux-20260911.md` shape the trans
   copied here;
 * the response is one whole file, not a playlist, so a byte range resumes it cleanly;
 * only the first 128 KiB are encrypted. A partial may come from another playback,
-  so capture downloads compare this prefix before resuming.
+  so downloads with MP4 validation compare this prefix before resuming.
 
 Downloads land on a `.part` file and are renamed into place once complete, so an
 interrupted run leaves something resumable and never something that looks finished.
@@ -61,7 +61,7 @@ class DownloadError(RuntimeError):
 
 
 class HeaderMismatch(DownloadError):
-    """A capture-backed transfer failed its MP4 check before publication."""
+    """The transfer failed its MP4 check before publication."""
 
 
 def slugify(text: str, *, limit: int = 60) -> str:
@@ -269,7 +269,12 @@ def _range_size(headers: Any, start: int, part: Path | None, *, probe: bool = Fa
         raise _interrupted("Missing media range.", part)
     first, last, size = map(int, match.groups())
     end = min(HEAD_BYTES, size) if probe else size
-    if first != start or last + 1 != end or _content_length(headers) not in (None, end - start):
+    if (
+        first != start
+        or first > last
+        or last + 1 != end
+        or _content_length(headers) not in (None, end - start)
+    ):
         raise _interrupted("Incomplete media range.", part)
     return size
 
@@ -341,7 +346,7 @@ def download(
 ) -> DownloadResult:
     """Fetch `url` into `dest`, decrypting the head with `decode_key` on the way.
 
-    Capture downloads validate the staged head before publication. A probed link
+    With `require_mp4`, validate the staged head before publication. A probed link
     must deliver the size from its range response without redirecting.
     """
     dest = Path(dest)
@@ -434,6 +439,9 @@ def download(
         total = start_at + length if length is not None else None
         if require_mp4 and status == 206:
             total = _range_size(response.headers, start_at, part)
+        elif require_mp4 and total is not None and total < 0:
+            # A negative Content-Length gives no usable size for a full response.
+            total = None
         if probed_size is not None:
             if total is not None and total != probed_size:
                 raise _interrupted("Media size changed after the header check.", part)

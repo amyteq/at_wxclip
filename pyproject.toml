@@ -74,6 +74,12 @@ include = [
     "/web/dashboard.js",
     "/tests",
     "/scripts",
+    # Root files read by the Docker and gateway tests in the unpacked sdist.
+    "/Dockerfile",
+    "/.dockerignore",
+    "/compose.yaml",
+    "/compose.gateway.yaml",
+    "/compose.gateway.sound.yaml",
     "/tools/check-inject.mjs",
     "/README.md",
     "/LICENSE",
