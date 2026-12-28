@@ -6,7 +6,8 @@
 
 ## 现状（2026-10-12）
 
-- **包已经能发**：`uv build` 产出 wheel 和 sdist，`twine check` 两个都过；wheel 装进全新的 Python 3.11 / 3.12 环境后，`wx-dlh --version` 正常，`wx-dlh proxy --dry-run` 能生成 CA、读到包里自带的注入脚本；从 sdist 装上之后，整套测试也能在解出来的 sdist 目录里跑通。
+- **当时的构建结果**　`uv build` 产出 wheel 和 sdist，两者都通过了 `twine check`。wheel 装进全新的 Python 3.11 / 3.12 环境后，`wx-dlh --version` 正常，`wx-dlh proxy --dry-run` 能生成 CA、读到包里自带的注入脚本。
+- **每次都要复核源码包**　用已装好项目依赖和测试依赖的 Python 3.11+ 在解包目录运行整套测试。没有 Git 或 `.git` 时，`tests/test_docker.py` 中核对 Git 跟踪文件的 `test_the_build_context_takes_the_package_and_nothing_else_below_it` 会跳过，原因为 `needs a Git checkout`。源码包白名单测试仍须通过。单独记录各项跳过原因，跳过不计入通过数。
 - **名字还空着**：PyPI 和 TestPyPI 上都没有 `wx-dlh`（`https://pypi.org/pypi/wx-dlh/json` 返回 404）。PyPI 把 `wx-dlh`、`wx_dlh`、`wx.dlh` 当成同一个名字。**谁先上传谁拥有它**，而且下面要配的 pending publisher **并不占名**（PyPI 文档原话：别人抢先注册了这个名字，你的 pending publisher 就作废）。TestPyPI 与 PyPI 是两套独立的账号和名字。
 - **还没发过，也暂时不发**：等开源，见下一节第 1 条和「开源那天要做的」。
 
@@ -43,7 +44,7 @@ owner 在 [#24 的 review](https://github.com/amyteq/at_wxclip/pull/24#discussio
 | `name = "wx-dlh"`，`[project.scripts] wx-dlh = …` | 装完就有 `wx-dlh` 命令；import 名是 `wx_dlh`（连字符不能出现在 Python 标识符里，同 `yt-dlp` / `yt_dlp`） |
 | `dynamic = ["version"]` + `[tool.hatch.version]` | 版本号只有一处：`wx_dlh/__init__.py` 的 `__version__`，`wx-dlh --version`、面板、包元数据都读它 |
 | `[tool.hatch.build.targets.wheel.force-include]` | 把 `web/inject.js`、`web/worker-hook.js` 和 `dashboard.*` 复制进 `wx_dlh/_web/`，装好的包不依赖仓库目录 |
-| `[tool.hatch.build.targets.sdist] include = […]` | sdist 只装白名单里的文件。**不要删**：hatch 默认把 git 没忽略的文件全打进去，而这个工作目录里有过一个未跟踪的 `~/.claude-*` 目录（Claude Code 的本机配置），默认构建会把它一起打包、一起上传 |
+| `[tool.hatch.build.targets.sdist] include = […]` | 保留显式白名单，避免 Hatch 默认收进 Git 未忽略的本机配置。为让解包后的 Docker 和网关测试能读取配置，只增列根目录的 `Dockerfile`、`.dockerignore`、`compose.yaml`、`compose.gateway.yaml` 和 `compose.gateway.sound.yaml`。wheel 清单和镜像构建上下文保持不变 |
 | `dependencies = ["mitmproxy>=11,<13"]` | 唯一的运行时依赖，装 wx-dlh 就带上它 |
 | `license`、`license-files`、`authors` | MIT 许可证（`LICENSE` 进 wheel 和 sdist）和作者，见上面第 2、3 条 |
 | `readme`、`keywords`、`classifiers`、`[project.urls]` | PyPI 页面上的内容。`classifiers` 只列实测过的 Linux、原生 Windows 和 Python 3.11 / 3.12。macOS 验证通过（#11）后再加。开 donation 时在 `[project.urls]` 加 `Funding` |
@@ -121,12 +122,16 @@ git switch main && git pull && git status       # 工作区要干净
 make lint test
 python -m wx_dlh --version                      # 首次发布应输出 wx-dlh 1.0.0
 rm -rf dist && uv build                         # dist/wx_dlh-<版本>.tar.gz 和 dist/wx_dlh-<版本>-py3-none-any.whl
-tar tzf dist/*.tar.gz                           # 只该有 wx_dlh/ web/ tests/ scripts/ tools/check-inject.mjs README.md LICENSE pyproject.toml PKG-INFO .gitignore
+tar -tzf dist/*.tar.gz                          # 按下文核对源码包的文件清单
 unzip -l dist/*.whl                             # 必须有 wx_dlh/_web/ 下的 inject.js、worker-hook.js、dashboard.* 和 licenses/LICENSE
 uvx twine check dist/*
 ```
 
-再到一个**仓库外面**的空目录里装 wheel 跑一遍（在仓库目录里跑，import 到的是源码，测不出 wheel 缺文件）：
+核对 sdist 中有上表的五个根文件，以及 `wx_dlh/`、`tests/`、`scripts/`（含 `.dockerignore` 和两个网关 Dockerfile）、`tools/check-inject.mjs`、`README.md` 和 `LICENSE`。核对 `web/` 下的四个文件 `inject.js`、`worker-hook.js`、`dashboard.html` 和 `dashboard.js`，以及根目录的 `pyproject.toml`、`PKG-INFO` 和构建工具附带的 `.gitignore`。确认归档中没有本机配置、抓取记录、下载的媒体、证书或私钥。
+
+把这份 sdist 解到仓库外的独立空目录。进入解包后的项目根目录，运行 `python -c "import wx_dlh; print(wx_dlh.__file__)"` 确认加载的是解包的源码，再运行 `python -m pytest -ra`。不要从仓库补文件、初始化 Git 或筛选用例。检查退出码为 0、没有失败或报错，并记录通过数和跳过原因。
+
+回到仓库根目录，再用以下命令进入另一个**仓库外面**的空目录，安装并测试 wheel。在仓库目录里运行会导入源码，测不出 wheel 缺文件。
 
 ```bash
 WHL="$(ls "$PWD"/dist/*.whl)"

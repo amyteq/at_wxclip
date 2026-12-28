@@ -371,8 +371,7 @@ def test_download_callers_share_routing_and_resume(
         assert job.state == JOB_DONE, job.error
 
     expected = "outbound.invalid:8080" if outbound == "explicit" else "cdn.invalid"
-    ranges = ["bytes=5000-"] if caller == "download" else [PROBE_RANGE, "bytes=5000-"]
-    assert transport == [(expected, span) for span in ranges]
+    assert transport == [(expected, PROBE_RANGE), (expected, "bytes=5000-")]
     assert dest.read_bytes() == PLAIN
 
 
@@ -726,6 +725,241 @@ def tail_response(body, start, **kwargs):
     )
 
 
+@pytest.fixture
+def direct_download(tmp_path, monkeypatch, capsys):
+    """Exercise the CLI with scripted HTTP responses and observe real file replacements."""
+    dest = tmp_path / "clip.mp4"
+    part = tmp_path / "clip.mp4.part"
+    replace = Path.replace
+    monkeypatch.setattr(pipeline, "_history_links", lambda *_: pytest.fail("unexpected lookup"))
+
+    def run(exchanges, *, key=PRELOAD_KEY, force=True, resume=True, error=None):
+        original = dest.read_bytes() if dest.exists() else None
+        requests, promoted = [], []
+
+        def serve(opener, request, timeout):
+            assert request.full_url == CURRENT.download_url
+            assert len(requests) < len(exchanges), "unexpected request"
+            requests.append(request.get_header("Range"))
+            return exchanges[len(requests) - 1][1]
+
+        def observe(path, target):
+            if target == dest:
+                assert path == part
+                assert (dest.read_bytes() if dest.exists() else None) == original
+                promoted.append(path.read_bytes())
+            return replace(path, target)
+
+        monkeypatch.setattr(urllib.request.OpenerDirector, "open", serve)
+        monkeypatch.setattr(Path, "replace", observe)
+        args = ["download", CURRENT.download_url, "--key", key, "--out", str(dest)]
+        if force:
+            args.append("--force")
+        if not resume:
+            args.append("--no-resume")
+        code = main(args)
+        out, err = capsys.readouterr()
+        for secret in (
+            "https://",
+            CDN,
+            "encfilekey",
+            "clip-id",
+            "token=",
+            PRELOAD_KEY,
+            KEY,
+            "exception-secret",
+        ):
+            assert secret not in out + err
+        assert requests == [span for span, _ in exchanges]
+        if error is None:
+            assert code == 0 and str(dest) in out
+            assert promoted == [WINNER] and dest.read_bytes() == WINNER and not part.exists()
+        else:
+            assert code == 1 and not out and "Wrote" not in err
+            assert error in err and str(dest) in err
+            assert not promoted
+            assert (dest.read_bytes() if dest.exists() else None) == original
+            assert ("original file was kept" in err) == (original is not None and force)
+        return err
+
+    return run
+
+
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize("force", [False, True])
+@pytest.mark.parametrize("case", ["good", "wrong-key", "non-mp4", "reset", "short"])
+def test_direct_download_publication(tmp_path, direct_download, existing, force, case):
+    dest = tmp_path / "clip.mp4"
+    part = tmp_path / "clip.mp4.part"
+    if existing:
+        dest.write_bytes(PLAIN)
+    key = KEY if case == "wrong-key" else PRELOAD_KEY
+    if existing and not force:
+        part.write_bytes(b"existing partial")
+        direct_download([], key=key, force=False, error="already exists")
+        assert part.read_bytes() == b"existing partial"
+    elif case in ("reset", "short"):
+
+        class Interrupted(TrackedResponse):
+            def read(self, size):
+                data = super().read(size)
+                if not data and case == "reset":
+                    raise ConnectionResetError(f"exception-secret {CURRENT.download_url} {key}")
+                return data
+
+        reply = Interrupted(GOOD[:5000], headers={"Content-Length": str(len(GOOD))})
+        err = direct_download([(None, reply)], force=force, error="Network transfer interrupted")
+        assert "The .part file was kept." in err and part.read_bytes() == WINNER[:5000]
+        assert ("ended at 5000" in err) == (case == "short")
+    else:
+        reply = TrackedResponse(BAD if case == "non-mp4" else GOOD)
+        error = None if case == "good" else "MP4 header check failed"
+        err = direct_download([(None, reply)], key=key, force=force, error=error)
+        if error:
+            assert "Check the supplied URL and key" in err and not part.exists()
+    assert not list(tmp_path.glob(".failed-*"))
+
+
+@pytest.mark.parametrize("case", ["no-length", "invalid-length", "full-range", "missing-range"])
+def test_direct_download_fresh_response(tmp_path, direct_download, case):
+    reply = {
+        "no-length": TrackedResponse(GOOD, headers={}),
+        "invalid-length": TrackedResponse(GOOD, headers={"Content-Length": "-1"}),
+        "full-range": tail_response(GOOD, 0),
+        "missing-range": TrackedResponse(GOOD, 206),
+    }[case]
+    error = "Missing media range" if case == "missing-range" else None
+    direct_download([(None, reply)], error=error)
+    assert not (tmp_path / "clip.mp4.part").exists()
+
+
+@pytest.mark.parametrize("start", [5000, HEAD_BYTES + 100, len(GOOD)])
+def test_direct_download_resumes_matching_prefix(tmp_path, direct_download, start):
+    (tmp_path / "clip.mp4").write_bytes(PLAIN)
+    (tmp_path / "clip.mp4.part").write_bytes(WINNER[:start])
+    probe = range_response(GOOD)
+    tail = tail_response(GOOD, start) if start < len(GOOD) else TrackedResponse(b"", 416)
+    direct_download([(PROBE_RANGE, probe), (f"bytes={start}-", tail)])
+    assert sum(n for _, n in probe.reads) == HEAD_BYTES
+
+
+@pytest.mark.parametrize(
+    "case", ["different", "oversized", "ignore-head", "ignore-tail", "no-resume"]
+)
+@pytest.mark.parametrize("valid", [False, True])
+def test_direct_download_restart_checks_before_truncating(tmp_path, direct_download, case, valid):
+    (tmp_path / "clip.mp4").write_bytes(PLAIN)
+    part = tmp_path / "clip.mp4.part"
+    previous = {
+        "different": WINNER[:5000] + b"other",
+        "oversized": WINNER + b"extra",
+    }.get(case, WINNER[:5000])
+    part.write_bytes(previous)
+    full = TrackedResponse(GOOD if valid else BAD)
+    exchanges = {
+        "no-resume": [(None, full)],
+        "ignore-head": [(PROBE_RANGE, full)],
+        "ignore-tail": [(PROBE_RANGE, range_response(GOOD)), ("bytes=5000-", full)],
+    }.get(case, [(PROBE_RANGE, range_response(GOOD)), (None, full)])
+    error = None if valid else "MP4 header check failed"
+    direct_download(exchanges, resume=case != "no-resume", error=error)
+    if not valid:
+        assert part.read_bytes() == previous
+    assert not list(tmp_path.glob(".failed-*"))
+
+
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize(
+    ("case", "error"),
+    [
+        ("wrong-key", "Check the supplied URL and key"),
+        ("probe-416", "HTTP 416"),
+        ("short-probe", "header transfer was interrupted"),
+        ("early-416", "HTTP 416"),
+        ("missing-range", "Missing media range"),
+        ("changed-total", "Media size changed"),
+        ("changed-full", "Media size changed"),
+        ("empty-range", "Incomplete media range"),
+    ],
+)
+def test_direct_download_rejected_resume_keeps_part(
+    tmp_path, direct_download, existing, case, error
+):
+    if existing:
+        (tmp_path / "clip.mp4").write_bytes(PLAIN)
+    part = tmp_path / "clip.mp4.part"
+    previous = WINNER if case in ("wrong-key", "probe-416", "empty-range") else WINNER[:5000]
+    part.write_bytes(previous)
+    probe = range_response(GOOD)
+    if case == "probe-416":
+        probe = TrackedResponse(b"", 416)
+    elif case == "short-probe":
+        probe._body = probe._body[:-1]
+    exchanges = [(PROBE_RANGE, probe)]
+    if case not in ("wrong-key", "probe-416", "short-probe"):
+        tail = {
+            "early-416": TrackedResponse(b"", 416),
+            "missing-range": TrackedResponse(GOOD[5000:], 206),
+            "changed-total": tail_response(GOOD + b"extra", 5000),
+            "changed-full": TrackedResponse(GOOD + b"extra"),
+            "empty-range": tail_response(GOOD, len(GOOD)),
+        }[case]
+        exchanges.append((f"bytes={len(previous)}-", tail))
+    direct_download(exchanges, key=KEY if case == "wrong-key" else PRELOAD_KEY, error=error)
+    assert part.read_bytes() == previous and not list(tmp_path.glob(".failed-*"))
+
+
+def test_direct_download_isolates_only_the_invalid_partial(tmp_path, direct_download, monkeypatch):
+    (tmp_path / "clip.mp4").write_bytes(PLAIN)
+    part = tmp_path / "clip.mp4.part"
+    part.write_bytes(b"invalid old bytes")
+
+    def refuse(*args, **kwargs):
+        raise PermissionError("exception-secret")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("tempfile.mkdtemp", refuse)
+        direct_download([], error="Download failed")
+    assert part.read_bytes() == b"invalid old bytes"
+    direct_download([(None, TrackedResponse(BAD))], error="MP4 header check failed")
+    assert not part.exists()
+    [saved] = tmp_path.glob(".failed-*/*")
+    assert saved.read_bytes() == b"invalid old bytes"
+    direct_download([(None, TrackedResponse(GOOD))])
+    assert saved.read_bytes() == b"invalid old bytes"
+
+
+@pytest.mark.parametrize("saved", [False, True])
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize("force", [False, True])
+def test_preload_recovery_ciphertext_overwrite(
+    tmp_path, monkeypatch, capsys, saved, existing, force
+):
+    CaptureLog(tmp_path).append_event(Event(kind="capture", media=(CURRENT,)))
+    dest = tmp_path / "clip.mp4"
+    if existing:
+        dest.write_bytes(PLAIN)
+    requests = []
+
+    def serve(opener, request, timeout):
+        requests.append((request.full_url, request.get_header("Range")))
+        return TrackedResponse(GOOD)
+
+    monkeypatch.setattr(urllib.request.OpenerDirector, "open", serve)
+    monkeypatch.setattr(pipeline, "_history_links", lambda *_: pytest.fail("unexpected lookup"))
+    args = ["download", "--no-decrypt", "--out", str(dest), "--capture-dir", str(tmp_path)]
+    args += ["--from-capture"] if saved else [CURRENT.download_url, "--key", PRELOAD_KEY]
+    if force:
+        args.append("--force")
+    refused = existing and not force
+    assert main(args) == (1 if refused else 0)
+    assert requests == ([] if refused else [(CURRENT.download_url, None)])
+    assert dest.read_bytes() == (PLAIN if refused else GOOD)
+    out, err = capsys.readouterr()
+    assert ("already exists" in err) == refused
+    assert all(secret not in out + err for secret in (CDN, "clip-id", "token=", PRELOAD_KEY))
+
+
 @pytest.mark.parametrize("start", [50000, HEAD_BYTES + 1000])
 def test_preload_recovery_retries_interrupted_winner(tmp_path, monkeypatch, capsys, start):
     event = Event(kind="capture", media=(CURRENT,))
@@ -781,6 +1015,7 @@ def test_preload_recovery_retries_interrupted_winner(tmp_path, monkeypatch, caps
 def test_preload_recovery_spliced_complete_part_never_counts_on_miss(tmp_path, monkeypatch):
     event = Event(kind="capture", media=(CURRENT,))
     CaptureLog(tmp_path).append_event(event)
+    recorded_links(tmp_path, "older")
     dest = tmp_path / suggest_filename(CURRENT.url)
     dest.write_bytes(PLAIN)
     part = dest.with_suffix(".mp4.part")
@@ -789,7 +1024,7 @@ def test_preload_recovery_spliced_complete_part_never_counts_on_miss(tmp_path, m
 
     def serve(opener, request, timeout):
         span = request.get_header("Range")
-        requests.append(span)
+        requests.append((request.full_url, span))
         if span == PROBE_RANGE:
             return range_response(BAD)
         raise urllib.error.HTTPError(request.full_url, 416, "past end", {}, None)
@@ -799,7 +1034,11 @@ def test_preload_recovery_spliced_complete_part_never_counts_on_miss(tmp_path, m
         runner.on_event(event)
     assert not runner.results and not runner.wait(0) and len(runner.failures) == 1
     assert isinstance(runner.failures[0][1], downloader.HeaderMismatch)
-    assert requests == [PROBE_RANGE] and dest.read_bytes() == PLAIN
+    assert requests == [
+        (CURRENT.download_url, PROBE_RANGE),
+        (f"https://{ALTERNATE}{CLIP_PATH}older", PROBE_RANGE),
+    ]
+    assert dest.read_bytes() == PLAIN
 
 
 @pytest.mark.parametrize("stale", ["ciphertext", "spliced", "different", "oversized"])

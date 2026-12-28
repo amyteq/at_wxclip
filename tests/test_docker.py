@@ -119,6 +119,32 @@ def test_the_build_context_holds_everything_the_wheel_is_built_from():
     assert not missing, f"add to .dockerignore as !<path>: {missing}"
 
 
+def test_sdist_includes_build_and_test_inputs():
+    required = {
+        "/wx_dlh",
+        "/tests",
+        "/scripts",
+        "/web/inject.js",
+        "/web/worker-hook.js",
+        "/web/dashboard.html",
+        "/web/dashboard.js",
+        "/tools/check-inject.mjs",
+        "/README.md",
+        "/LICENSE",
+        "/Dockerfile",
+        "/.dockerignore",
+        "/compose.yaml",
+        "/compose.gateway.yaml",
+        "/compose.gateway.sound.yaml",
+    }
+    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    include = pyproject["tool"]["hatch"]["build"]["targets"]["sdist"]["include"]
+    missing = required.difference(include)
+    assert not missing, f"missing from sdist.include: {sorted(missing)}"
+    for path in required:
+        assert (ROOT / path.removeprefix("/")).exists(), f"missing sdist input: {path}"
+
+
 def test_the_build_context_holds_the_entrypoint():
     assert "scripts/docker-entrypoint.sh" in allowlisted()
 
