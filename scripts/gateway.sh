@@ -27,8 +27,10 @@ prepare_display() {
     # Read just the active display without locking or editing the original file.
     record=$(xauth -i -n list ":$WX_HOST_DISPLAY_NUM") || fail "cannot read desktop auth"
     while read -r name protocol key extra; do
-        [[ $name == *:"$WX_HOST_DISPLAY_NUM" && $protocol == MIT-MAGIC-COOKIE-1 &&
-            $key =~ ^[[:xdigit:]]{32}$ && -z $extra && ( -z $cookie || $cookie == "$key" ) ]] ||
+        # A single trailing colon is xauth's wildcard for the display number.
+        [[ ( $name == *:"$WX_HOST_DISPLAY_NUM" || ( $name == *: && $name != *:: ) ) &&
+            $protocol == MIT-MAGIC-COOKIE-1 && $key =~ ^[[:xdigit:]]{32}$ &&
+            -z $extra && ( -z $cookie || $cookie == "$key" ) ]] ||
             fail "invalid or conflicting desktop auth for DISPLAY"
         cookie=$key
     done <<< "$record"
@@ -140,7 +142,17 @@ printf ' )\n'
 # Create X90 before Compose can even create the client bind. Never replace the
 # healthy display under a client that would keep its old IPC namespace.
 started=1
-run_up -d --wait --wait-timeout 30 display || fail "display failed readiness check"
+if ! run_up -d --wait --wait-timeout 30 display; then
+    # Use a file so a descendant holding the output open cannot delay cleanup.
+    display_log="$WX_DISPLAY_DIR/display.log"
+    if { timeout -k 1 2 "${compose[@]}" logs display > "$display_log" 2>&1; } 2>/dev/null &&
+        diagnostics=$(<"$display_log") && [[ $diagnostics =~ [^[:space:]] ]]; then
+        printf '%s\n' "$diagnostics" >&2
+    else
+        echo "gateway: display logs unavailable" >&2
+    fi
+    fail "display failed readiness check"
+fi
 test -S "$WX_DISPLAY_DIR/x11/X90" || fail "missing nested X90 socket"
 if (( $# )); then
     start_sound "$2"
