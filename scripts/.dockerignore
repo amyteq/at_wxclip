@@ -1,5 +1,6 @@
 # Client context is scripts/ only. Never include a package or runtime state.
 *
 !Dockerfile.wechat
+!Dockerfile.display
 !appex-flags-preload.c
 !wechat-entrypoint.sh

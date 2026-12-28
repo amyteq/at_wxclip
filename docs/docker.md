@@ -152,9 +152,18 @@ docker compose run --rm cli --help
 
 ## 单机网关试验
 
-**[复现任务 #26](https://github.com/amyteq/at_wxclip/issues/26#issuecomment-8121578524) 仍待实测。** 本节单独使用 `compose.gateway.yaml`。在同一台 Linux amd64 机器上，只启动一个原版微信、一个代理和一个面板。独立 Compose 文件、amd64 和连续观察 30 秒是本轮默认选择。上面的 Docker 探针和 [M0 的 Flatpak 结果](M0-runbook.md)都不能替代这次验证。
+**[本次配置 #75](https://github.com/amyteq/at_wxclip/issues/75) 未核对。** 在一台 Linux amd64 机器上用独立项目运行原版微信、显示、代理和面板。默认无声。协调人在 PR 当前提交上只用本机隐藏显示做未登录检查，看到同窗设置页并核对隔离和可选声音后就停。合并后才由机主在 [#26](https://github.com/amyteq/at_wxclip/issues/26) 复测登录和播放。
 
-**任何一步失败、缺失或无法判断，立即按本节末尾的方法停机。** 只记录阶段和脱敏原因，后续步骤全部标为待验，暂停第一阶段其余工作。预检未过不要请机主登录。不得换客户端、借用缓存或增加钩子。候选提交变化后重做受影响的检查。
+**任何一步失败、缺证据或无法判断，立即[停机](#停止并保留状态)。** 只记录候选提交、阶段和脱敏原因，后续项标为待验。不要换客户端、借用缓存、另加钩子或转发界面。提交变化后重查受影响的项目。上面的 Docker 探针和 [M0 的 Flatpak 结果](M0-runbook.md)不能替代本次核对。
+
+### 既往试跑的范围
+
+2026-12-27 至 28（UTC），协调人在单台 Linux amd64 上使用候选 [`18eed27`](https://github.com/amyteq/at_wxclip/commit/18eed2776c98e4e0045b8023fcf474f59b4d1d22) 和本机临时配置，结果仅适用于那次试跑。
+
+- [未登录对照](https://github.com/amyteq/at_wxclip/issues/26#issuecomment-8132410468)及[续试](https://github.com/amyteq/at_wxclip/issues/26#issuecomment-8135348120)以点击齿轮后能否切到设置页为准。旧指南、只关闭服务端 MIT-SHM、只隔离 IPC、改用 `QT_XCB_NO_MITSHM` 都打不开。容器外开启共享内存、显示容器用 Xvfb 或 Xephyr（两次）、仓库 Compose 加临时覆盖都能打开。
+- 当时先单独起显示容器，客户端按容器名加入它的 IPC。显示端无网络、已去掉全部能力，客户端无特权、无新增能力，不用宿主 IPC，只见 `X90`，看不到桌面授权。Docker 拒绝加入别的 IPC 时另设客户端共享内存大小。单独重建显示容器会导致加入 IPC 失败。窗口能移动，关闭窗口会结束显示容器。
+- [机主配合试跑](https://github.com/amyteq/at_wxclip/issues/26#issuecomment-8135348120)时，设置页在原窗口，有返回箭头和“保存”。保存后直连为零，重启仍保留设置。扫码前仅见代理上的普通 HTTP，登录后才有多次成功的 HTTPS 响应。登录、播放、抓取成功，起初无声，接私有通道后有声。[补测](https://github.com/amyteq/at_wxclip/issues/26#issuecomment-8135406681)中面板和命令行下载、解密成功。
+- 其他机器、无 X 显示的纯 Wayland 会话、长时间运行、断点续传、大文件和链接过期均未测。
 
 ### 服务与隔离
 
@@ -162,7 +171,8 @@ docker compose run --rm cli --help
 |------|----------------|
 | `proxy` | 根目录镜像运行 `wx-dlh proxy`，只在专用网桥的固定私有地址监听，宿主机仅发布到 `127.0.0.1:8899`。保留默认 mmtls 排除规则。只写必要的流量和事件日志到 `records`，关闭完整流归档、页面存档和响应片段。 |
 | `dashboard` | 同一镜像运行 `wx-dlh serve`，在自己的私有地址监听，宿主机仅发布到 `127.0.0.1:8080`。通过服务名探测代理，每次请求从只读的 `records` 重读记录。保留只接受已捕获记录的校验和默认直连下载，下载卷独立。本轮不点下载，也不启动 `wx-dlh capture`。 |
-| `client` | 登录状态只在专用的 `profile` 卷里。界面只用本机嵌套的 Xephyr 显示，挂载这一个显示的 Unix 套接字和专用授权文件，均只读。没有界面端口，无需共享宿主桌面、家目录、设备或网络命名空间。 |
+| `display` | 以当前非 root 用户的 UID 运行 Xephyr，窗口为 1280×900。仅它只读挂入桌面当前显示的单个套接字和单独的授权副本。另只读挂入嵌套授权，在可写的私有目录创建 `X90`。无网络、无发布端口、无 Linux 能力、禁止提权，不挂数据卷。 |
+| `client` | 保留专用 `profile` 登录卷和网桥。界面只读挂入 `X90` 和嵌套授权，使用 `:90`，没有界面端口。只加入 `display` 的独立 IPC，共用显示端的 512 MiB 共享内存，保留 MIT-SHM。可选声音只读挂入私有 Pulse 目录。 |
 
 按[机主选定的方案 A](https://github.com/amyteq/at_wxclip/issues/26#issuecomment-8122635318)，只有客户端使用 `scripts/wechat-seccomp.json`。它以 Docker Engine 29.10.0 的默认规则（`moby/profiles` 中的 `seccomp/default.json`）为准，只把 `clone`、`clone3`、`unshare` 和 `setns` 改为无条件允许，让网页进程建立沙箱。保留其他限制，不加容器能力。
 
@@ -170,87 +180,109 @@ docker compose run --rm cli --help
 
 客户端先检查显示，再向选定的代理请求本地应答的 `/__wx-dlh/ping`，最多 10 次，每次限时 2 秒，间隔 1 秒。主进程使用容器用户的 NSS 库和进程专用证书包。入口校验 CA、导入并回查证书后才启动。webview 单独依靠 `http_proxy` 等环境变量和原有 `LD_PRELOAD` shim，把这张 CA 的 SPKI 交给 `WeChatAppEx`。不修改微信、不全局关闭校验，也不改宿主机信任、桌面权限或代理。探针和环境变量都不能证明微信实际选用了代理。
 
-### 离线复核（AC9–AC11）
+### 离线复核
 
-在已安装开发依赖的 Python 3.11+ 环境里，从仓库根目录运行 `python -m ruff check .`、`python -m ruff format --check .`、`python -m pytest -q tests/test_gateway.py tests/test_docker.py`、`git diff --check` 和 `git status --short`。另查未跟踪文件的内容。测试用合成包和证书，替代下载、显示、网络、NSS 和微信启动命令，不连接 Docker 或真实客户端。
+在已安装开发依赖的 Python 3.11+ 环境里，从仓库根目录运行 `python -m ruff check .`、`python -m ruff format --check .`、`python -m pytest -q tests/test_gateway.py tests/test_docker.py`、`bash -n scripts/gateway.sh`、`bash -n scripts/gateway-sound.sh`、`git diff --check` 和 `git status --short`。另查未跟踪文件的内容。测试用合成包和证书，替代下载、显示、声音、网络、NSS 和微信启动命令，无需打开套接字、启动 Docker 或登录。协调人在推送前对同一版改动跑完整的 `make lint test`，记录通过、失败、跳过数和原因。失败就停。
 
-### 协调人准备候选版本（AC12）
+### 准备本机和原版包
 
-1. 在独立的干净检出中核对 `git rev-parse HEAD` 和候选差异，先跑 `make lint test`，记录通过数、跳过数和原因。使用本机 Docker Engine、Compose v2 或更新版本及本地构建器。选择只有机主能看到的本地图形会话，准备 Xephyr、xauth、mcookie 和 Bash。先按本节末尾说明释放上一轮网络，再用新项目名和新卷。确认显示号 `:90` 和两个回环端口空闲。用 `docker network inspect $(docker network ls -q)` 和 `ip route` 检查私有子网 `10.213.26.0/28` 与现有网络没有冲突。禁止特权容器、通配监听和远程转发。
-2. 协调人从微信官方 Linux 下载页核对原版 amd64 Debian 包直链，在仓库外独立核验同一包的 SHA-256。只传无凭据的 HTTPS 直链和 64 位十六进制摘要。构建仅接受 `dldir1.qq.com` 或 `dldir1v6.qq.com` 下的 `/weixin/` 直链，不跟随跳转。缺参数、校验失败、架构或包名不符都停。客户端镜像使用 Debian 12，构建需要访问官方包和 Debian 软件源。构建阶段用 curl、sha256sum 和 GCC 编译环境，运行阶段安装软件包依赖、`libatomic1`、中文字体、图形库、Openbox、D-Bus、X11 工具、curl、OpenSSL 和 NSS 工具。安装后对微信主程序和 `WeChatAppEx` 运行 `ldd`，命令失败或有 `not found` 就停止构建。
-3. 在仓库根目录的 Bash 中执行下列命令。保留同一终端和环境直到停机。`WX_DLH_GATEWAY` 只影响客户端，默认 `proxy`，也可填 Compose 中 `proxy` 的固定私有 IPv4 地址，不带协议和端口。其余值拒绝启动。普通工作流的 `WX_DLH_BIND`、端口和出站代理变量不会传入试验。
+1. 核对 `git rev-parse HEAD` 和候选差异。使用本机 Docker Engine、本地构建器和支持 `up --wait --wait-timeout`、`ipc: service:display` 及 `bind.create_host_path: false` 的 Compose v2 或更新版本。先释放上一轮网络，确认两个回环端口空闲。用 `docker network inspect $(docker network ls -q)` 和 `ip route` 检查私有子网 `10.213.26.0/28` 无冲突。禁止特权容器、宿主 IPC、通配监听和远程转发。
+2. 在当前非 root 用户的本地 X 会话准备 Bash 5.1+、GNU coreutils、`xauth`、`mcookie`。Xephyr 和显示健康检查工具由镜像提供。`XDG_RUNTIME_DIR` 必须归当前用户、可写、权限为 `0700`。`DISPLAY` 只接受本地十进制 `:N` 或 `:N.0`，不得与嵌套显示 `:90` 冲突。需有对应的单个 X 套接字和有效的 MIT-MAGIC-COOKIE-1 记录。PR 核对用带授权的本机隐藏 X 显示，机主复测用只有本人能看到的桌面。不要使用 `xhost +` 或 `-ac`，不要截图、录屏或转发二维码。
+3. 协调人从微信官方 Linux 下载页核对原版 amd64 Debian 包直链，在仓库外独立核验同一包的 SHA-256。只传无凭据的 HTTPS 直链和 64 位十六进制摘要。构建仅接受 `dldir1.qq.com` 或 `dldir1v6.qq.com` 下的 `/weixin/` 直链，不跟随跳转。缺参数、校验失败、架构或包名不符都停。客户端镜像使用 Debian 12，构建需要访问官方包和 Debian 软件源。保留原版包依赖、中文字体、Openbox、D-Bus、X11、NSS 工具和 `libatomic1` 等运行库。安装后对微信主程序和 `WeChatAppEx` 运行 `ldd`，命令失败或有 `not found` 就停止构建。
+
+在仓库根目录的 Bash 中准备输入，每轮试验用独立项目名和新卷。`WX_DLH_GATEWAY` 只影响客户端，默认 `proxy`，也可填 `proxy` 的固定私有 IPv4 地址，不带协议和端口。其余值由客户端入口拒绝。普通工作流的 `WX_DLH_BIND`、端口和出站代理变量不会传入试验。
 
 ```bash
 export COMPOSE_PROJECT_NAME="wx-dlh-trial-$(date +%s)"
-export WECHAT_UID="$(id -u)"
 read -r -p '官方包直链 ' WECHAT_DEB_URL
 read -r -p '已核验的 SHA-256 ' WECHAT_DEB_SHA256
 export WECHAT_DEB_URL WECHAT_DEB_SHA256
 export WX_DLH_GATEWAY=proxy
-docker compose -f compose.gateway.yaml config
 ```
 
-先在本机检查展开后的服务、绑定、挂载方向和构建上下文。确认客户端使用 `scripts/` 白名单，网关仍用根目录白名单，再构建两个本地镜像。核对构建输入和镜像层没有登录状态、凭据、试验 CA、流量、抓取或下载文件。不要推送含微信的镜像，也不要把运行中的容器制成镜像。
+### 前台启动
+
+默认只用 `compose.gateway.yaml`，不需要声音工具。保持这个终端打开。
 
 ```bash
-docker compose -f compose.gateway.yaml build
+bash scripts/gateway.sh
 ```
 
-### 本地窗口和一条命令启动
+脚本用 `umask 077` 在 `XDG_RUNTIME_DIR` 下新建本轮私有目录 `WX_DISPLAY_DIR`。`WECHAT_UID` 取自当前用户，`WX_HOST_DISPLAY_NUM` 取自桌面显示号。`desktop.auth` 只含当前显示在 `wxclient/unix:N` 下的记录，`nested.auth` 用 `mcookie` 为 `wxclient/unix:90` 另建。原件不变，不复制整份授权。两个文件都只允许机主读写。桌面授权副本允许显示容器在运行期访问该桌面，停机时删除。
 
-在机主的本机桌面会话中，仍用上一步的 Bash 终端。要求 `XDG_RUNTIME_DIR` 是该用户私有的运行目录，显示号空闲，每轮用新的项目名。下面的命令只生成本轮嵌套窗口的授权文件。不要把宿主桌面的授权交给容器，不要使用 `xhost +`、`-ac` 或远程桌面。不要将二维码截图、录屏或转发。
+同一组 Compose 参数先执行 `config --quiet`，拒绝已有容器的项目，再用 `build` 本地构建三个镜像。代理和面板共用根目录镜像，显示和客户端分别用 `scripts/Dockerfile.display` 和 `scripts/Dockerfile.wechat`，共用 `scripts/` 白名单。核对两个构建上下文和镜像层均无授权、登录状态、CA、流量、抓取或下载文件。不要推送含微信的镜像，也不要把运行中的容器制成镜像。
+
+脚本先执行 `up -d --wait --wait-timeout 30 display`。显示端检查 `X90` 是套接字并用嵌套授权运行 `xdpyinfo`。宿主复查套接字后才会执行 `up --no-recreate --abort-on-container-exit`，客户端还会等显示和代理健康、面板已启动。不要手动创建 `X90` 或单独重建显示端。缺少绑定源时 Compose 不会代建。
+
+### 可选的单向声音
+
+先[停掉无声试验](#停止并保留状态)，按上文准备下一轮输入。宿主还需 PipeWire、支持配置片段和 `--profile` 的 WirePlumber 0.5+、`pipewire-pulse`、`pactl`、`parec`、`pacat`、`mkfifo`、`timeout` 和 `grep`。桌面须有本地 Pulse 端点。机主从下列命令的第二列选定一个实际输出名。
 
 ```bash
-(
-  set -euo pipefail
-  umask 077
-  auth="${XDG_RUNTIME_DIR:?}/${COMPOSE_PROJECT_NAME:?}.auth"
-  test ! -e /tmp/.X11-unix/X90
-  set -C
-  : > "$auth"
-  cookie=$(mcookie)
-  printf 'add wxclient/unix:90 . %s\n' "$cookie" | xauth -q -f "$auth"
-  test -s "$auth"
-  exec Xephyr :90 -screen 1280x900 -auth "$auth" -nolisten tcp -extension MIT-SHM -noreset
-) &
-display_pid=$!
+pactl --server="unix:$XDG_RUNTIME_DIR/pulse/native" list short sinks
+read -r -p '输出名 ' SINK
+bash scripts/gateway.sh --sound "$SINK"
 ```
 
-确认新开的 Xephyr 进程仍在运行，本机出现空白嵌套窗口。用第一行启动整套试验，第二行检查状态。
+只有这条启动命令叠加 `-f compose.gateway.sound.yaml`。宿主在本轮 `sound/` 下运行私有 PipeWire、WirePlumber 和 Pulse 服务，只在私有 WirePlumber 禁用音频、蓝牙和视频采集硬件。启动客户端前只允许一个输出 `auto_null` 和一个源 `auto_null.monitor`。`parec` 只读这个监听源，经本轮管道单向送到桌面 `pacat --playback` 指定的输出。客户端仅设 `PULSE_SERVER=unix:/run/wx-pulse/native` 并只读挂载私有 `pulse/` 目录，不接触桌面 Pulse 或 PipeWire 套接字。工具、输出、端点或隔离检查失败就停，不回退到桌面服务。
+
+### 在第二个终端检查四个服务
+
+在同一检出的另一个本机 Bash 终端，重新执行准备输入块里两行 `read` 及其后的两行 `export`，填写完全相同的包、摘要和网关。不要重新生成项目名。核对并执行启动脚本输出的 `export COMPOSE_PROJECT_NAME=…` 和 `gw=( … )` 两行，取得本轮项目名、UID、显示号、临时目录和文件组合。数组 `gw` 已包含 `docker compose -p` 及本轮所有 `-f` 参数。本节后续命令均在这个终端执行。
 
 ```bash
-docker compose -f compose.gateway.yaml up -d
-docker compose -f compose.gateway.yaml ps
+"${gw[@]}" config
+"${gw[@]}" ps -a
+docker inspect $("${gw[@]}" ps -aq)
+readlink /proc/self/ns/ipc
+for service in display client; do
+  "${gw[@]}" exec -T "$service" readlink /proc/self/ns/ipc
+done
+"${gw[@]}" exec -T client sh -c 'ls -A /tmp/.X11-unix && test -S /tmp/.X11-unix/X90 && test ! -e /run/desktop.auth'
 ```
 
-### 登录前依次检查（AC12）
+1. 对照[服务与隔离](#服务与隔离)核对展开配置、四个服务的运行状态、健康检查、重启次数、实际用户、权限、网络、发布和挂载方向。`display` 和 `client` 的 IPC 编号必须相同且与宿主不同。客户端只见 `X90` 和嵌套授权，只有它使用指定 seccomp。检查显示端无网络、无额外卷，客户端未挂入桌面授权或桌面声音服务。
+2. 用本机 `ss -lnt` 和容器内 `/proc/net/tcp`、`/proc/net/tcp6` 核对监听。只可忽略 Docker 自带 DNS 在 `127.0.0.11` 上的监听。代理和面板应只监听各自指定的私有地址，发布只在回环。界面不监听 TCP。确认客户端指向本次代理且探针已通过。访问 http://127.0.0.1:8080 ，面板必须显示代理在线。不要另发测试流量。
+3. 未登录时点击登录窗口的齿轮，原窗口必须切到设置页并出现返回箭头和“保存”。确认窗口可移动并连续响应 30 秒，前后复查客户端未退出或重启。只有机主可查看真实登录二维码。
+4. 声音模式另在宿主执行下面两行，核对输出只有 `auto_null`、源只有 `auto_null.monitor`，没有麦克风。只在本机核对列表和挂载。
 
-1. 用 `docker compose -f compose.gateway.yaml ps -a` 和 `docker inspect` 核对三项服务的状态、健康检查、重启次数、实际发布和挂载。确认只有客户端使用指定的 seccomp 配置。用本机 `ss -lnt` 和容器内 `/proc/net/tcp`、`/proc/net/tcp6` 核对监听。只可忽略 Docker 自带的 DNS 在 `127.0.0.11` 上的监听。代理和面板应只监听各自指定的私有地址，发布只在回环。界面不监听 TCP。确认客户端指向本次代理且探针已通过。访问 http://127.0.0.1:8080 ，面板必须显示代理在线。不要另发测试流量。
-2. 只有机主查看登录窗口，先不扫码。即使还没设置应用内代理，微信主进程也可能同时使用代理和直连。仅凭一次经代理成功的 HTTPS 请求，不能判断应用内设置是否生效。机主必须在容器微信的登录窗口选择 HTTP 代理，填写本轮 `WX_DLH_GATEWAY` 的值和端口 `8899`，不填账号密码。没有设置入口或设置失败就停。设置后再按[核对 HTTPS 通信](#核对-https-通信)记下基线并开始观察连接。机主连续观察窗口 30 秒，确认始终能响应。协调人前后复查客户端未退出或重启，不查看或保存二维码。
-3. 用下面的命令逐字节比较客户端 NSS 回读证书和网关当前公共证书。只记录退出是否成功。在客户端按 `scripts/wechat-entrypoint.sh` 的算法计算这张证书的 SPKI。用 `tr '\0' ' ' < /proc/进程号/cmdline` 检查完整命令行，子进程参数可能已用空格拼接。确认 `WeChatAppEx` 主进程和 `network.mojom.NetworkService` 网络进程都在运行，都带有本次的 `--ignore-certificate-errors-spki-list` 值。GPU 进程无需带此值。所有微信进程都不得带 `--no-sandbox`。
-4. 核对观察期间的连接和新增记录，确认至少一次来自微信的 HTTPS 请求经代理成功。未确认就停在扫码前。
+```bash
+pactl --server="unix:$WX_DISPLAY_DIR/sound/pulse/native" list short sinks
+pactl --server="unix:$WX_DISPLAY_DIR/sound/pulse/native" list short sources
+```
+
+**#75 的 AC6 到此为止。** 协调人在 PR 的确切提交上分轮检查默认和声音模式，逐轮[停机](#停止并保留状态)，只报提交、构建、启动和脱敏核对结果。首次失败或缺证据即停，不扫码、不登录、不验证播放。
+
+### 合并后机主扫码前检查（#26）
+
+机主在本机重新启动并通过上面的窗口和隔离检查后，从登录窗口点击齿轮，在同一窗口选择 HTTP 代理，填写本轮 `WX_DLH_GATEWAY` 的值和端口 `8899`，不填账号和密码，点击“保存”。入口缺失、保存失败或无法返回就停。
+
+保存后先观察本轮微信进程的连接。用 `"${gw[@]}" exec -T client sh` 在客户端查看 `/proc/net/tcp`、`/proc/net/tcp6` 和微信各进程的 `/proc/进程号/fd`，按套接字编号归属连接，结合[代理连接查询](#核对-https-通信)的时间和对端端口交叉核对。必须实际看到微信到本轮代理 `8899` 的连接，直连为零。没有流量、仍有直连或无法归因就停。扫码前可能只有普通 HTTP，此时无需成功的 HTTPS 响应。环境变量和入口探针不能替代微信连接证据。
+
+用下面的命令逐字节比较客户端 NSS 回读证书和网关当前公共证书，只记录退出是否成功。在客户端按 `scripts/wechat-entrypoint.sh` 的算法计算该证书的 SPKI。用 `tr '\0' ' ' < /proc/进程号/cmdline` 检查完整命令行，子进程参数可能已用空格拼接。确认 `WeChatAppEx` 主进程和 `network.mojom.NetworkService` 网络进程都在运行，都带有本次的 `--ignore-certificate-errors-spki-list` 值。GPU 进程无需带此值。所有微信进程都不得带 `--no-sandbox`。
 
 ```bash
 set -o pipefail
-docker compose -f compose.gateway.yaml exec -T client sh -c 'certutil -d "sql:$HOME/.pki/nssdb" -L -n wx-dlh -r' |
-  docker compose -f compose.gateway.yaml exec -T proxy python -c 'import sys
+"${gw[@]}" exec -T client sh -c 'certutil -d "sql:$HOME/.pki/nssdb" -L -n wx-dlh -r' |
+  "${gw[@]}" exec -T proxy python -c 'import sys
 from pathlib import Path
 from wx_dlh import ca
 sys.exit(sys.stdin.buffer.read() != ca.load_cert(ca.cert_path(Path("/data/ca"))))'
 ```
 
-### 机主亲自验证一次播放（AC13）
+### 机主登录后核对 HTTPS 和播放（#26）
 
-只有 AC12 全部通过，协调人才邀请机主继续。**扫码确认会占用微信的「电脑」名额，预计让本人原来电脑上的微信下线。** 不能接受就停在扫码前。
+只有扫码前检查全部通过，协调人才邀请机主继续。**扫码确认会占用微信的「电脑」名额，预计让本人原来电脑上的微信下线。** 不能接受就停在扫码前。
 
-1. 机主独自在本机窗口查看二维码，用自己的手机扫码并确认登录。登录和播放会在本机产生敏感记录。
-2. 打开视频号前立即按[核对 HTTPS 通信](#核对-https-通信)记下流量和事件的基线并开始观察连接。机主只播放一条自己原本能看的视频，确认画面正常，不点下载。播放后再按下文计数。
-3. 按下文核对本次播放的 HTTPS 通信。视频号网页看 `channels.weixin.qq.com`。微信用自带的本地包（liteapp）时，看 `res.wx.qq.com` 上已改写的解密脚本。两种都算通过。还须新增至少一条 `kind=capture` 事件，在原始 `payload.media` 的**同一项**里同时有非空 `url` 和 1–20 位十进制数字组成的字符串 `decode_key`。不要使用顶层已转成字符串的 `media`。原始数值、仅有 URL、探针或只有播放画面都不通过。
-4. 停止播放。机主可在容器微信里退出登录，这会结束该登录会话。原电脑可能需要本人重新登录。
+1. 扫码前立即按[核对 HTTPS 通信](#核对-https-通信)记下基线并开始观察连接。机主独自在本机窗口查看二维码，用自己的手机扫码并确认登录。登录和播放会在本机产生敏感记录。
+2. 登录后重新计数，按下文核对至少一次来自微信、经代理成功的新增 HTTPS 响应，确认直连仍为零。没有证据就停，不进入播放检查。
+3. 打开视频号前再次按[核对 HTTPS 通信](#核对-https-通信)记录流量和事件基线并开始观察连接。机主只播放一条自己原本能看的视频，确认画面正常，不点下载。播放后重新计数。
+4. 按下文核对本次播放的 HTTPS 通信。视频号网页看 `channels.weixin.qq.com`。微信用自带的本地包（liteapp）时，看 `res.wx.qq.com` 上已改写的解密脚本。两种都算通过。还须新增至少一条 `kind=capture` 事件，在原始 `payload.media` 的**同一项**里同时有非空 `url` 和 1–20 位十进制数字组成的字符串 `decode_key`。不要使用顶层已转成字符串的 `media`。原始数值、仅有 URL、探针或只有播放画面都不通过。
+5. 停止播放。机主可在容器微信里退出登录，这会结束该登录会话。原电脑可能需要本人重新登录。
 
 ### 核对 HTTPS 通信
 
-1. 两次检查都先用本节末尾的计数命令记下基线，再运行下面的连接查询。查询实时显示连接，约 5 分钟后自动结束。可在另一个本机终端用 `docker exec` 核对客户端连接和代理的流量记录。看到所需响应或播放结束后，可按 `Ctrl-C` 提前停止显示，容器内的查询仍会运行到循环结束。显示结束后重新计数。不要保存或转发连接表。
+1. 保存代理后可单独使用下方的连接查询核对扫码前的连接。登录和播放分别核对 HTTPS，每次先用本节末尾的计数命令记下基线，再运行连接查询。查询实时显示连接，约 5 分钟后自动结束。可在另一个按同样方法准备的本机终端核对客户端连接和代理流量。看到所需响应或播放结束后，可按 `Ctrl-C` 提前停止显示，容器内的查询仍会运行到循环结束。显示结束后重新计数。不要保存或转发连接表。
 2. 先按 `DEFAULT_IGNORE_HOSTS` 排除原样转发的主机。只从基线后新增的 `traffic-*.jsonl` 记录里选一条未排除的 `kind=flow`、状态为 2xx 的响应，在本机核对其 `at` 和 `host`。播放时只看 `channels.weixin.qq.com`，或 `res.wx.qq.com` 上 `injected` 为 `true` 的解密脚本响应。
 3. 在 `proxy` 容器用 `getent ahostsv4 主机名` 核对该主机的全部地址。响应同期必须有两条已建立的连接，一条从客户端到代理的 `8899`，另一条从代理到该主机的 `443`。同期代理不能连该主机任一地址的 `80`。在客户端用 `/proc/net/tcp` 的端口和套接字编号对照微信进程的 `/proc/进程号/fd`，确认来源。`tls_failed_client` 不必为零。同一主机最后一次中断后又有 2xx 响应，就算恢复，继续试验。计数结束时 `tls_unrecovered` 必须为零，否则停。
 4. 流量记录没有协议和来源。共享地址、其他请求、采样遗漏等导致无法唯一对应时就停。探针、普通 HTTP、无关的 443 连接、模拟事件和旧记录均不算。
@@ -258,7 +290,7 @@ sys.exit(sys.stdin.buffer.read() != ca.load_cert(ca.cert_path(Path("/data/ca")))
 下面显示代理侧的 UTC 时间、本地端点、对端和 TCP 状态。`01` 表示已建立。也保留目的端口为 80 的其他状态，避免漏看刚关闭的连接。
 
 ```bash
-docker compose -f compose.gateway.yaml exec -T proxy python - <<'PY'
+"${gw[@]}" exec -T proxy python - <<'PY'
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -281,7 +313,7 @@ PY
 计数命令读取共享卷里的全部记录。`tls_unrecovered` 只看结束值，必须为零。基线前就中断的主机到结束时仍未恢复，也要停止试验。其余各项看本轮增量。流量记录不含协议，同一主机随后返回普通 HTTP 2xx 也会被计为恢复，不能据此判定 HTTPS 成功。
 
 ```bash
-docker compose -f compose.gateway.yaml exec -T dashboard python - <<'PY'
+"${gw[@]}" exec -T dashboard python - <<'PY'
 import json
 import re
 from pathlib import Path
@@ -324,13 +356,16 @@ PY
 
 ### 停止并保留状态
 
-成功或首次失败时，由协调人在原终端停止已启动的服务，再关闭本轮 Xephyr 窗口。确认 `$display_pid` 仍是本轮 Xephyr 进程才执行第二行。保留卷和现场，不删数据。
+在启动终端按 `Ctrl-C`，或关闭嵌套窗口。任一容器退出、启动中断或失败时也由脚本收尾。脚本用同一项目和文件组合执行 `down`，移除本轮容器和网络，结束本轮私有声音进程，删除 `desktop.auth`、`nested.auth`、套接字目录及整个本轮临时目录。保留全部命名卷和原桌面配置。不要加 `-v` 或删除卷。
+
+等脚本退出，在第二个终端检查。前两行应没有容器和网络，第三行应成功。声音模式再用 `ps` 对照启动期间的进程号确认本轮私有服务和管道两端都已退出，桌面原有服务仍在。
 
 ```bash
-docker compose -f compose.gateway.yaml stop
-kill -TERM "$display_pid"
+"${gw[@]}" ps -aq
+docker network ls -q --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME"
+test ! -e "$WX_DISPLAY_DIR"
 ```
 
-`stop` 会保留网络。核对完现场证据、准备下一轮时，先在原终端确认仍是上一轮项目，再运行 `docker compose -f compose.gateway.yaml down`，移除旧容器和网络，保留所有命名卷。不要加 `-v`。确认网段已释放后再换项目名。
+若异常退出后仍有容器，先核对项目名和本轮绑定来源，使用第二个终端的 `"${gw[@]}" down`，再查停机结果。仍有残留时先停下核实归属，不要批量结束桌面进程或清空运行目录。确认收尾完成、网段和端口释放后才能重启。复用本轮命名卷时保留项目名和包参数，重新执行启动脚本。新一轮独立试验重新生成项目名。每次启动都重新创建授权、套接字、显示和客户端，避免沿用已失效的 IPC。
 
 原始日志、授权文件和检查输出只留本机。对外只报候选提交、服务名、状态、绑定类别、条数和是否通过。不要贴二维码、路径、私有地址、设备标识、账号、媒体细节、URL 或密钥值。

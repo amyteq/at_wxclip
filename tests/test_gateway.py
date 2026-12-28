@@ -27,6 +27,8 @@ from wx_dlh.capture import parse_event
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
 RECIPE = SCRIPTS / "Dockerfile.wechat"
+DISPLAY_RECIPE = SCRIPTS / "Dockerfile.display"
+GATEWAY = SCRIPTS / "gateway.sh"
 LAUNCH = SCRIPTS / "wechat-entrypoint.sh"
 URL = "https://dldir1v6.qq.com/weixin/Universal/Linux/WeChatLinux_x86_64.deb"
 DIGEST = hashlib.sha256(b"synthetic package").hexdigest()
@@ -287,6 +289,13 @@ def test_client_and_gateway_build_allowlists(monkeypatch):
         "wechat.deb",
         ".env",
         ".Xauthority",
+        "desktop.auth",
+        "nested.auth",
+        "x11/X90",
+        "sound/pulse/native",
+        "wx-dlh.test/desktop.auth",
+        "gateway.sh",
+        "gateway-sound.sh",
         ".xwechat/Cookies",
         "xwechat_files/login.db",
         ".pki/nssdb/key4.db",
@@ -303,7 +312,12 @@ def test_client_and_gateway_build_allowlists(monkeypatch):
     rules = (SCRIPTS / ".dockerignore").read_text().splitlines()
     monkeypatch.setattr(test_docker, "dockerignore", lambda: rules)
     assert not any(test_docker.context_takes(name) for name in excluded)
-    assert test_docker.allowlisted() == {RECIPE.name, LAUNCH.name, "appex-flags-preload.c"}
+    assert test_docker.allowlisted() == {
+        RECIPE.name,
+        DISPLAY_RECIPE.name,
+        LAUNCH.name,
+        "appex-flags-preload.c",
+    }
     recipe = RECIPE.read_text()
     assert "COPY appex-flags-preload.c ." in recipe
     assert f"-o {SHIM} appex-flags-preload.c -ldl" in recipe
@@ -349,9 +363,11 @@ def test_client_seccomp(stack):
     assert services["client"].get("security_opt") == ["seccomp:./scripts/wechat-seccomp.json"]
     for name in ("proxy", "dashboard"):
         assert "security_opt" not in services[name]
-    forbidden = {"privileged", "cap_add", "devices", "pid", "ipc", "userns_mode", "network_mode"}
-    for service in services.values():
+    forbidden = {"privileged", "cap_add", "devices", "pid", "userns_mode", "volumes_from"}
+    for name, service in services.items():
         assert forbidden.isdisjoint(service)
+        assert service.get("network_mode") == ("none" if name == "display" else None)
+        assert service.get("ipc") == {"client": "service:display", "display": "shareable"}.get(name)
         assert "--no-sandbox" not in str(service)
     for path in (RECIPE, LAUNCH, SCRIPTS / "appex-flags-preload.c"):
         assert "--no-sandbox" not in path.read_text()
@@ -380,9 +396,25 @@ def test_trial_subnet(stack):
         assert network["ipv4_address"] == str(subnet[index])
 
 
+def bind(source, target, *, writable=False):
+    return {
+        "type": "bind",
+        "source": source,
+        "target": target,
+        "read_only": not writable,
+        "bind": {"create_host_path": False},
+    }
+
+
+RUNTIME = "${WX_DISPLAY_DIR:?run scripts/gateway.sh}"
+HOST_DISPLAY = "${WX_HOST_DISPLAY_NUM:?run scripts/gateway.sh}"
+HOST_UID = "${WECHAT_UID:?run scripts/gateway.sh}"
+NESTED_AUTH = bind(f"{RUNTIME}/nested.auth", "/run/xephyr.auth")
+
+
 def test_private_mounts_and_services(stack):
     services = stack["services"]
-    assert set(services) == {"proxy", "dashboard", "client"}
+    assert set(services) == {"proxy", "dashboard", "display", "client"}
     proxy_service, dashboard, client = (services[s] for s in ("proxy", "dashboard", "client"))
     assert proxy_service["build"] == "."
     assert proxy_service["image"] == dashboard["image"]
@@ -391,29 +423,94 @@ def test_private_mounts_and_services(stack):
     for arg in ("WECHAT_DEB_URL", "WECHAT_DEB_SHA256"):
         assert client["build"]["args"][arg].startswith(f"${{{arg}:?")
     assert client["platform"] == "linux/amd64"
+    assert client["build"]["args"]["WECHAT_UID"] == HOST_UID
+    assert "user" not in client and client["hostname"] == "wxclient"
+    assert "shm_size" not in client
+    assert client["environment"] == {
+        "WX_DLH_GATEWAY": "${WX_DLH_GATEWAY:-proxy}",
+        "DISPLAY": ":90",
+        "XAUTHORITY": "/run/xephyr.auth",
+    }
     for service in services.values():
         assert "restart" not in service
         assert service["pull_policy"] == "never"
-    assert set(proxy_service["volumes"]) == {
+        assert "pulse" not in str(service).lower() and "pipewire" not in str(service).lower()
+    assert proxy_service["volumes"] == [
         "private-ca:/data/ca",
         "records:/data/captures",
         "public-ca:/run/gateway-ca",
-        "./scripts/gateway-ca.py:/opt/gateway-ca.py:ro",
-    }
+        bind("./scripts/gateway-ca.py", "/opt/gateway-ca.py"),
+    ]
     assert proxy_service["healthcheck"]["test"] == ["CMD", "python", "/opt/gateway-ca.py"]
     assert set(dashboard["volumes"]) == {"records:/data/captures:ro", "downloads:/data/downloads"}
-    assert client["depends_on"]["proxy"]["condition"] == "service_healthy"
-    assert set(v for v in client["volumes"] if isinstance(v, str)) == {
-        "public-ca:/opt/gateway-client/ca:ro",
+    assert client["depends_on"] == {
+        "proxy": {"condition": "service_healthy"},
+        "dashboard": {"condition": "service_started"},
+        "display": {"condition": "service_healthy"},
+    }
+    assert client["volumes"] == [
         "profile:/home/wechat",
-    }
-    ui = [v for v in client["volumes"] if isinstance(v, dict)]
-    assert {v["target"]: v["source"] for v in ui} == {
-        "/tmp/.X11-unix/X90": "/tmp/.X11-unix/X90",
-        "/run/xephyr.auth": "${XDG_RUNTIME_DIR:?use a local session}/${COMPOSE_PROJECT_NAME}.auth",
-    }
-    assert all(v["read_only"] and not v["bind"]["create_host_path"] for v in ui)
+        "public-ca:/opt/gateway-client/ca:ro",
+        bind(f"{RUNTIME}/x11/X90", "/tmp/.X11-unix/X90"),
+        NESTED_AUTH,
+    ]
     assert all(not options for options in stack["volumes"].values())
+
+
+def test_display_owns_shared_memory_and_only_desktop_access(stack):
+    display = stack["services"]["display"]
+    assert display["build"] == {"context": "./scripts", "dockerfile": DISPLAY_RECIPE.name}
+    recipe = DISPLAY_RECIPE.read_text()
+    assert "FROM debian:bookworm-slim" in recipe and "xserver-xephyr" in recipe
+    assert display["user"] == f"{HOST_UID}:{HOST_UID}"
+    assert display["hostname"] == "wxclient"
+    assert display["shm_size"] == "512m"
+    assert display["cap_drop"] == ["ALL"]
+    assert display["security_opt"] == ["no-new-privileges:true"]
+    assert {"ports", "expose", "networks"}.isdisjoint(display)
+    assert display["environment"] == {
+        "DISPLAY": f":{HOST_DISPLAY}",
+        "XAUTHORITY": "/run/desktop.auth",
+    }
+    assert display["volumes"] == [
+        bind(f"{RUNTIME}/x11", "/tmp/.X11-unix", writable=True),
+        bind(f"/tmp/.X11-unix/X{HOST_DISPLAY}", f"/tmp/.X11-unix/X{HOST_DISPLAY}"),
+        bind(f"{RUNTIME}/desktop.auth", "/run/desktop.auth"),
+        NESTED_AUTH,
+    ]
+    assert display["command"][:-1] == [
+        "Xephyr",
+        ":90",
+        "-screen",
+        "1280x900",
+        "-auth",
+        "/run/xephyr.auth",
+        "-nolisten",
+        "tcp",
+        "-noreset",
+        "-title",
+    ]
+    assert display["command"][-1]
+    check = display["healthcheck"]
+    assert check["test"][0] == "CMD-SHELL"
+    assert "test -S /tmp/.X11-unix/X90" in check["test"][1]
+    assert "XAUTHORITY=/run/xephyr.auth xdpyinfo -display :90" in check["test"][1]
+    assert "x11-utils" in recipe
+    assert check["timeout"] and check["interval"] and 0 < check["retries"] <= 30
+    for unsafe in ("xhost +", " -ac", "-extension MIT-SHM", "NO_MITSHM"):
+        assert unsafe not in recipe + str(stack) + GATEWAY.read_text()
+
+
+def test_sound_override_only_adds_private_pulse_to_client():
+    override = YAML(typ="safe").load(ROOT / "compose.gateway.sound.yaml")
+    assert override == {
+        "services": {
+            "client": {
+                "environment": {"PULSE_SERVER": "unix:/run/wx-pulse/native"},
+                "volumes": [bind(f"{RUNTIME}/sound/pulse", "/run/wx-pulse")],
+            }
+        }
+    }
 
 
 @pytest.mark.parametrize("override", ["0.0.0.0", "::", "[::]", "8.8.8.8", "localhost:80", "*"])
@@ -467,3 +564,306 @@ def test_only_fixed_bindings(stack, override, monkeypatch, tmp_path):
     assert settings["dashboard"].server_port == 8080
     assert settings["dashboard"].proxy_host == "proxy"
     assert settings["dashboard"].proxy_port == 8899
+
+
+@pytest.fixture
+def gateway(tmp_path):
+    """Closed PATH. Only the Bash file-type test sees synthetic socket readiness."""
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    for tool in ("cat", "cut", "env", "grep", "mkdir", "mkfifo", "mktemp", "rm", "stat", "timeout"):
+        (tools / tool).symlink_to(shutil.which(tool))
+    runtime = tmp_path / "runtime"
+    runtime.mkdir(mode=0o700)
+    calls = tools / "calls"
+    calls.touch()
+    startup = tmp_path / "startup"
+    startup.write_text(
+        r"""
+test() {
+    if [[ $1 != -S ]]; then builtin test "$@"; return; fi
+    case "$2" in
+        /tmp/.X11-unix/X8)
+            [[ $FAIL != missing ]] || return 1
+            if [[ $FAIL == regular ]]; then builtin test -S "$PATH/calls"; fi ;;
+        "$WX_DISPLAY_DIR/x11/X90") [[ -f $PATH/display-ready ]] ;;
+        "$XDG_RUNTIME_DIR/pulse/native") [[ $FAIL != desktop-pulse ]] ;;
+        "$WX_DISPLAY_DIR/sound/pipewire-0") [[ -f $PATH/pipewire-ready ]] ;;
+        "$WX_DISPLAY_DIR/sound/pulse/native") [[ -f $PATH/pipewire-pulse-ready ]] ;;
+        *) return 1 ;;
+    esac
+}
+"""
+    )
+    stub(tools, "id", 'if [ "$FAIL" = root ]; then echo 0; else echo 1234; fi')
+    stub(tools, "sleep", 'if [ "$1" = 0.2 ]; then exec /bin/sleep 0.1; fi; exec /bin/sleep 0.01')
+    stub(
+        tools,
+        "mcookie",
+        """if [ "$FAIL" = reused ]; then
+    echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+else
+    echo bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+fi""",
+    )
+    stub(
+        tools,
+        "xauth",
+        r"""
+case "$*" in
+    *"list :8")
+        [ "$FAIL" != auth ] || exit 0
+        key=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+        [ "$FAIL" != malformed ] || key=invalid
+        if [ "$FAIL" = ambiguous ]; then echo "other/unix:8  MIT-MAGIC-COOKIE-1  $key"; fi
+        echo "desktop/unix:8  MIT-MAGIC-COOKIE-1  $key" ;;
+    "-q -f "*)
+        [ "$FAIL" != empty ] || exit 0
+        cat > "$3" ;;
+    *) exit 1 ;;
+esac""",
+    )
+    stub(
+        tools,
+        "docker",
+        r"""
+echo "$*" >> "$PATH/calls"
+[ "$WECHAT_UID" = 1234 ] && [ "$WX_HOST_DISPLAY_NUM" = 8 ] || exit 1
+cd "$WX_DISPLAY_DIR"
+case " $* " in
+    *" ps "*) if [ "$FAIL" = occupied ]; then echo old-container; fi ;;
+    *" build "*) [ "$FAIL" != build ] ;;
+    *" up -d "*)
+        [ "$FAIL" != startup ] || kill -TERM "$PPID"
+        [ "$(stat -c '%a' .)" = 700 ] && [ "$(stat -c '%a' x11)" = 700 ] || exit 1
+        [ ! -e x11/X90 ] || exit 1
+        for auth in desktop.auth nested.auth; do
+            [ "$(stat -c '%a' "$auth")" = 600 ] || exit 1
+            cat "$auth" >> "$PATH/calls"
+        done
+        [ "$FAIL" != unhealthy ] || exit 1
+        [ "$FAIL" = no-socket ] || : > "$PATH/display-ready" ;;
+    *" up "*)
+        [ "$FAIL" != interrupt ] || kill -TERM "$PPID"
+        if [ "$FAIL" = lost ]; then
+            kill -TERM "$(cat "$PATH/player")"
+            exec /bin/sleep 8
+        fi
+        /bin/sleep 0.05
+        [ "$FAIL" != client ] ;;
+esac""",
+    )
+
+    def run(*args, **env):
+        (tools / "failure").write_text(env.get("FAIL", ""))
+        result = subprocess.run(
+            ["/bin/bash", str(GATEWAY), *args],
+            cwd=ROOT,
+            env={
+                "BASH_ENV": str(startup),
+                "PATH": str(tools),
+                "DISPLAY": ":8.0",
+                "XDG_RUNTIME_DIR": str(runtime),
+                "COMPOSE_PROJECT_NAME": "offline-trial",
+                "WECHAT_DEB_URL": URL,
+                "WECHAT_DEB_SHA256": DIGEST,
+                "FAIL": "",
+                **env,
+            },
+            text=True,
+            capture_output=True,
+            timeout=5,
+        )
+        assert not list(runtime.iterdir())
+        assert "a" * 32 not in result.stdout + result.stderr
+        assert "b" * 32 not in result.stdout + result.stderr
+        if (tools / "pids").exists():
+            for pid in (tools / "pids").read_text().splitlines():
+                assert not Path(f"/proc/{pid}").exists()
+        return result, calls.read_text().splitlines()
+
+    return run, tools, runtime
+
+
+def test_gateway_prepares_independent_authorities_and_waits_for_display(gateway):
+    run, _, _ = gateway
+    result, calls = run()
+    assert result.returncode == 0, result.stderr
+    assert "gw=( docker compose -p offline-trial -f compose.gateway.yaml )" in result.stdout
+    assert URL not in result.stdout
+    assert "add wxclient/unix:8 . " + "a" * 32 in calls
+    assert "add wxclient/unix:90 . " + "b" * 32 in calls
+    assert [line for line in calls if not line.startswith("add ")] == [
+        "compose -p offline-trial -f compose.gateway.yaml " + command
+        for command in (
+            "config --quiet",
+            "ps -aq",
+            "build",
+            "up -d --wait --wait-timeout 30 display",
+            "up --no-recreate --abort-on-container-exit",
+            "down",
+        )
+    ]
+
+
+@pytest.mark.parametrize("display", ["", "host:8", "8", ":8.1", ":8x", ":90", ":090.0"])
+def test_gateway_rejects_nonlocal_or_conflicting_display(gateway, display):
+    run, _, _ = gateway
+    result, calls = run(DISPLAY=display)
+    assert result.returncode != 0 and "DISPLAY" in result.stderr and not calls
+
+
+@pytest.mark.parametrize(
+    "name", ["WECHAT_DEB_URL", "WECHAT_DEB_SHA256", "COMPOSE_PROJECT_NAME", "XDG_RUNTIME_DIR"]
+)
+def test_gateway_rejects_missing_inputs(gateway, name):
+    run, _, _ = gateway
+    result, calls = run(**{name: ""})
+    assert result.returncode != 0 and name in result.stderr and not calls
+
+
+@pytest.mark.parametrize(
+    "failure,reason",
+    [
+        ("root", "root"),
+        ("runtime", "XDG_RUNTIME_DIR"),
+        ("missing", "socket"),
+        ("regular", "socket"),
+        ("auth", "auth"),
+        ("malformed", "auth"),
+        ("ambiguous", "auth"),
+        ("reused", "auth"),
+        ("empty", "auth"),
+        ("occupied", "project"),
+        ("unhealthy", "display"),
+        ("no-socket", "X90"),
+        ("build", "build"),
+    ],
+)
+def test_gateway_refuses_unsafe_inputs_or_unready_display(gateway, failure, reason):
+    run, _, runtime = gateway
+    if failure == "runtime":
+        runtime.chmod(0o755)
+    result, calls = run(DISPLAY=":8", FAIL=failure)
+    assert result.returncode != 0 and reason in result.stderr
+    assert not any("--abort-on-container-exit" in line for line in calls)
+    assert any(line.endswith(" down") for line in calls) == (failure in {"unhealthy", "no-socket"})
+
+
+@pytest.mark.parametrize("failure", ["startup", "interrupt", "client"])
+def test_gateway_stops_project_on_signal_or_failure(gateway, failure):
+    run, _, _ = gateway
+    result, calls = run(FAIL=failure)
+    assert result.returncode != 0
+    assert calls[-1].endswith(" down")
+    if failure == "startup":
+        assert not any("--abort-on-container-exit" in line for line in calls)
+
+
+@pytest.fixture
+def sound(gateway):
+    run, tools, runtime = gateway
+    for tool in ("pipewire", "wireplumber", "pipewire-pulse"):
+        stub(
+            tools,
+            tool,
+            r"""
+name=${0##*/}
+[ "$XDG_RUNTIME_DIR" = "$HOME" ] && [ "$PIPEWIRE_RUNTIME_DIR" = "$HOME" ] || exit 1
+[ "$PULSE_SERVER" = "unix:$HOME/pulse/native" ] || exit 1
+if [ "$name" = wireplumber ]; then
+    [ "$1" = --profile=gateway ]
+    [ "$(cat "$PATH/failure")" != manager ] || exit 1
+    cat "$XDG_CONFIG_HOME"/wireplumber/wireplumber.conf.d/*.conf >> "$PATH/calls"
+fi
+echo "$$" >> "$PATH/pids"
+if [ "$name" != pipewire-pulse ] || [ "$(cat "$PATH/failure")" != endpoint ]; then
+    : > "$PATH/$name-ready"
+fi
+exec /bin/sleep 8""",
+        )
+    stub(
+        tools,
+        "pactl",
+        r"""
+echo "pactl $*" >> "$PATH/calls"
+case "$*" in
+    "--server=unix:"*/runtime/pulse/native" list short sinks")
+        printf '1\tspeakers\tdriver\n' ;;
+    "--server=unix:"*/sound/pulse/native" list short sinks")
+        printf '1\tauto_null\tdriver\n'
+        if [ "$(cat "$PATH/failure")" = hardware ]; then printf '2\tspeaker\tdriver\n'; fi ;;
+    "--server=unix:"*/sound/pulse/native" list short sources")
+        printf '2\tauto_null.monitor\tdriver\n'
+        if [ "$(cat "$PATH/failure")" = mic ]; then printf '3\tmicrophone\tdriver\n'; fi ;;
+    *) exit 1 ;;
+esac""",
+    )
+    stub(
+        tools,
+        "parec",
+        r"""
+echo "parec $*" >> "$PATH/calls"
+echo "$$" >> "$PATH/pids"
+echo sample
+exec /bin/sleep 8""",
+    )
+    stub(
+        tools,
+        "pacat",
+        r"""
+read -r sample
+echo "pacat $sample $*" >> "$PATH/calls"
+echo "$$" >> "$PATH/pids"
+echo "$$" > "$PATH/player"
+[ "$(cat "$PATH/failure")" != playback ] || exit 1
+exec /bin/sleep 8""",
+    )
+    return run, tools, runtime
+
+
+def test_gateway_sound_is_one_way_and_private(sound):
+    run, tools, runtime = sound
+    result, calls = run("--sound", "speakers", PULSE_SERVER="unwanted", PIPEWIRE_REMOTE="unwanted")
+    assert result.returncode == 0, result.stderr
+    assert "-f compose.gateway.yaml -f compose.gateway.sound.yaml )" in result.stdout
+    for feature in ("audio", "bluetooth", "video-capture"):
+        assert f"hardware.{feature} = disabled" in "\n".join(calls)
+    for line in calls:
+        if line.startswith("compose "):
+            assert "-f compose.gateway.yaml -f compose.gateway.sound.yaml" in line
+    (record,) = [line for line in calls if line.startswith("parec ")]
+    assert "/sound/pulse/native" in record and "--device=auto_null.monitor" in record
+    (playback,) = [line for line in calls if line.startswith("pacat sample ")]
+    assert f"--server=unix:{runtime}/pulse/native" in playback
+    assert "--device=speakers" in playback and "--playback" in playback
+    assert len((tools / "pids").read_text().splitlines()) == 5
+    assert calls[-1].endswith(" down")
+
+
+@pytest.mark.parametrize(
+    "failure,reason",
+    [
+        ("sink", "output"),
+        ("desktop-pulse", "desktop"),
+        ("tool", "parec"),
+        ("endpoint", "endpoint"),
+        ("mic", "source"),
+        ("hardware", "sink"),
+        ("manager", "sound"),
+        ("playback", "sound"),
+        ("lost", "sound"),
+    ],
+)
+def test_gateway_sound_fails_closed(sound, failure, reason):
+    run, tools, _ = sound
+    if failure == "tool":
+        (tools / "parec").unlink()
+    sink = "other" if failure == "sink" else "speakers"
+    result, calls = run("--sound", sink, FAIL=failure)
+    assert result.returncode != 0 and reason in result.stderr
+    if failure == "lost":
+        assert calls[-1].endswith(" down")
+    elif failure != "playback":
+        assert not any("--abort-on-container-exit" in line for line in calls)
+        assert not any("pacat " in line or "parec " in line for line in calls)
