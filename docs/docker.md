@@ -216,7 +216,7 @@ bash scripts/gateway.sh
 
 ### 可选的单向声音
 
-先[停掉无声试验](#停止并保留状态)，按上文准备下一轮输入。宿主还需 PipeWire、支持配置片段和 `--profile` 的 WirePlumber 0.5.6+、`pipewire-pulse`、`pactl`、`parec`、`pacat`、`mkfifo` 和 `grep`。桌面须有本地 Pulse 端点。机主从下列命令的第二列选定一个实际输出名。
+先[停掉无声试验](#停止并保留状态)，按上文准备下一轮输入。宿主还需 PipeWire 1.2+、支持配置片段和 `--profile` 的 WirePlumber 0.5.6+、`pipewire-pulse`、`pactl`、`parec`、`pacat`、`mkfifo` 和 `grep`。桌面须有本地 Pulse 端点。机主从下列命令的第二列选定一个实际输出名。
 
 ```bash
 pactl --server="unix:$XDG_RUNTIME_DIR/pulse/native" list short sinks
@@ -357,7 +357,7 @@ PY
 
 ### 停止并保留状态
 
-在启动终端按 `Ctrl-C`，或关闭嵌套窗口。任一容器或私有声音进程退出、启动中断或失败时也由脚本收尾。脚本先停止本轮 `up`，再用同一项目和文件组合执行 `down` 移除容器和网络。`down` 超过 60 秒会收到终止信号，5 秒后仍未退出会被强制结束。脚本随后结束本轮私有声音进程，删除 `desktop.auth`、`nested.auth`、套接字目录及整个本轮临时目录。保留全部命名卷和原桌面配置。不要加 `-v` 或删除卷。
+在启动终端按 `Ctrl-C`，或关闭嵌套窗口。任一容器或私有声音进程退出、启动中断或失败时也由脚本收尾。脚本先停止本轮 `up`，再用同一项目和文件组合执行 `down` 移除容器和网络。终端会显示 `gateway: stopping project`，只有 `down` 失败时才显示其输出。`down` 超过 60 秒会收到终止信号，5 秒后仍未退出会被强制结束。脚本随后结束本轮私有声音进程，删除 `desktop.auth`、`nested.auth`、套接字目录及整个本轮临时目录。保留全部命名卷和原桌面配置。不要加 `-v` 或删除卷。
 
 等脚本退出，在第二个终端检查。前两行应没有容器和网络，第三行应成功。声音模式再运行上面的 `ps`，确认记下的五个 PID 均已消失，桌面原有服务仍在。
 

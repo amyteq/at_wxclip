@@ -41,6 +41,7 @@ prepare_display() {
 
 run_up() {
     local finished status=0
+    previous_pid=${!:-} up_pid=pending
     # With terminal output the Docker CLI may not forward TERM to Compose.
     setsid "${compose[@]}" up "$@" &
     up_pid=$!
@@ -65,14 +66,18 @@ cleanup() {
     trap '' INT TERM HUP PIPE
     trap - EXIT
     set +e
-    if [[ -n $up_pid ]]; then
+    if [[ $up_pid == pending && ${!:-} != "$previous_pid" ]]; then up_pid=$!; fi
+    if [[ -n $up_pid && $up_pid != pending ]]; then
         # A signal can arrive before setsid has created the group.
         stop_processes "-$up_pid" || stop_processes "$up_pid"
         wait "$up_pid" 2>/dev/null
     fi
     if (( started )); then
-        if ! setsid -w timeout -k 5 60 "${compose[@]}" down; then
+        echo "gateway: stopping project" >&2
+        # Compose aborts on a broken pipe. A file also avoids waiting for inherited pipes.
+        if ! setsid -w timeout -k 5 60 "${compose[@]}" down > "$WX_DISPLAY_DIR/down.log" 2>&1; then
             status=1
+            cat "$WX_DISPLAY_DIR/down.log" >&2
             echo "gateway: project shutdown failed" >&2
         fi
     fi
@@ -113,9 +118,9 @@ started=0
 up_pid=
 WX_DISPLAY_DIR=$(mktemp -d "$XDG_RUNTIME_DIR/wx-dlh.XXXXXXXX") || fail "cannot create runtime directory"
 trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-trap 'exit 129' HUP
+trap 'trap "" INT TERM HUP; exit 130' INT
+trap 'trap "" INT TERM HUP; exit 143' TERM
+trap 'trap "" INT TERM HUP; exit 129' HUP
 export WECHAT_UID WX_HOST_DISPLAY_NUM WX_DISPLAY_DIR
 private_dir "$WX_DISPLAY_DIR" || fail "invalid private display directory"
 prepare_display

@@ -595,6 +595,16 @@ def gateway(tmp_path):
         r"""
 export GATEWAY_PID=$$
 if [[ $FAIL == down ]]; then exec 2< "$PATH/calls"; fi
+if [[ $FAIL == pipe-* ]]; then
+    exec > >(
+        for attempt in {1..300}; do
+            [[ -e $PATH/disconnect ]] && break
+            /bin/sleep 0.01
+        done
+        exec 0<&-
+        : > "$PATH/closed"
+    ) 2>&1
+fi
 test() {
     if [[ $1 != -S ]]; then builtin test "$@"; return; fi
     case "$2" in
@@ -655,12 +665,25 @@ from pathlib import Path
 tools = Path(os.environ["PATH"])
 launcher = int(os.environ["GATEWAY_PID"])
 failure = os.environ["FAIL"]
-if sys.argv[1] == "down":
+if sys.argv[1] == "down" and failure == "down-timeout":
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    # Keep the output open outside timeout's group until cleanup removes the directory.
+    if os.fork() == 0:
+        os.setsid()
+        (tools / "holding-output").touch()
+        for _ in range(200):
+            if not Path(os.environ["WX_DISPLAY_DIR"]).exists():
+                sys.exit(0)
+            time.sleep(0.01)
+        (tools / "blocked").touch()
+        sys.exit(0)
+    time.sleep(2)
+elif sys.argv[1] == "down":
     # Compose installs its own handler even if the parent ignores Ctrl-C.
     signal.signal(signal.SIGINT, signal.SIG_DFL)
     os.killpg(launcher, signal.SIGINT)
     (tools / "down-finished").touch()
-elif failure in ("startup", "interrupt", "hangup", "ctrl-c", "lost", "stuck"):
+elif failure in ("startup", "interrupt", "hangup", "ctrl-c", "lost", "stuck", "pipe-up"):
     def stop(*_):
         with (tools / "calls").open("a") as calls:
             print("plugin stopped", file=calls)
@@ -669,7 +692,7 @@ elif failure in ("startup", "interrupt", "hangup", "ctrl-c", "lost", "stuck"):
     signal.signal(signal.SIGTERM, stop)
     if failure == "lost":
         os.kill(int((tools / "player").read_text()), signal.SIGTERM)
-    elif failure == "ctrl-c":
+    elif failure in ("ctrl-c", "pipe-up"):
         os.killpg(launcher, signal.SIGINT)
     else:
         os.kill(launcher, signal.SIGHUP if failure == "hangup" else signal.SIGTERM)
@@ -687,6 +710,11 @@ else:
 echo "$*" >> "$PATH/calls"
 [ "$WECHAT_UID" = 1234 ] && [ "$WX_HOST_DISPLAY_NUM" = 8 ] || exit 1
 cd "$WX_DISPLAY_DIR"
+case "$FAIL $*" in
+    "pipe-up "*" up --no-recreate "*|"pipe-down "*" down")
+        : > "$PATH/disconnect"
+        while [ ! -e "$PATH/closed" ]; do sleep 0.01; done ;;
+esac
 case " $* " in
     *" ps "*) if [ "$FAIL" = occupied ]; then echo old-container; fi ;;
     *" build "*) [ "$FAIL" != build ] ;;
@@ -710,17 +738,20 @@ case " $* " in
         "$PYTHON" "$PATH/plugin.py" up
         if [ "$FAIL" = stuck ]; then exec /bin/sleep 8; fi ;;
     *" down "*)
+        echo "stopping containers" >&2 || exit 1
+        echo "removing network" || exit 1
         [ "$FAIL" != down ] || exit 1
-        if [ "$FAIL" = ctrl-c ]; then
+        if [ "$FAIL" = ctrl-c ] || [ "$FAIL" = down-timeout ]; then
             exec "$PYTHON" "$PATH/plugin.py" down
-        fi ;;
+        fi
+        : > "$PATH/down-finished" ;;
 esac""",
     )
 
     def run(*args, **env):
         (tools / "failure").write_text(env.get("FAIL", ""))
         result = subprocess.run(
-            ["/bin/bash", str(GATEWAY), *args],
+            ["env", "--default-signal=INT", "/bin/bash", str(GATEWAY), *args],
             cwd=ROOT,
             start_new_session=True,
             env={
@@ -755,6 +786,9 @@ def test_gateway_prepares_independent_authorities_and_waits_for_display(gateway,
     run, _, _ = gateway
     result, calls = run(FAIL=records)
     assert result.returncode == 0, result.stderr
+    assert "gateway: stopping project" in result.stderr
+    assert "stopping containers" not in result.stderr
+    assert "removing network" not in result.stdout
     assert "gw=( docker compose -p offline-trial -f compose.gateway.yaml )" in result.stdout
     assert URL not in result.stdout
     assert "add wxclient/unix:8 . " + "a" * 32 in calls
@@ -837,6 +871,53 @@ def test_gateway_stops_plugin_before_down(gateway, failure, code):
         assert (tools / "down-finished").exists()
     if failure == "startup":
         assert not any("--abort-on-container-exit" in line for line in calls)
+
+
+@pytest.mark.parametrize("failure,code", [("pipe-up", 130), ("pipe-down", 0)])
+def test_gateway_finishes_down_when_pipe_closes(gateway, failure, code):
+    run, tools, _ = gateway
+    result, _ = run(FAIL=failure)
+    assert result.returncode == code
+    assert (tools / "closed").exists()
+    assert (tools / "down-finished").exists()
+
+
+def test_gateway_bounds_down_despite_inherited_output(gateway):
+    run, tools, _ = gateway
+    (tools / "timeout").unlink()
+    stub(
+        tools,
+        "timeout",
+        f"""
+echo "$1 $2 $3" > "$PATH/limits"
+shift 3
+exec {shutil.which("timeout")} -k 0.1 0.5 "$@"
+""",
+    )
+    result, _ = run(FAIL="down-timeout")
+    assert result.returncode == 1
+    assert (tools / "limits").read_text().strip() == "-k 5 60"
+    assert "project shutdown failed" in result.stderr
+    assert "stopping containers" in result.stderr
+    assert (tools / "holding-output").exists()
+    assert not (tools / "blocked").exists()
+
+
+def test_gateway_stops_child_before_setsid_creates_group(gateway):
+    run, tools, _ = gateway
+    (tools / "setsid").unlink()
+    stub(
+        tools,
+        "setsid",
+        f"""
+if [ "$1" = -w ]; then exec {shutil.which("setsid")} "$@"; fi
+exec "$PYTHON" "$PATH/plugin.py" up
+""",
+    )
+    result, calls = run(FAIL="startup")
+    assert result.returncode == 143
+    assert calls[-2] == "plugin stopped"
+    assert calls[-1].endswith(" down")
 
 
 @pytest.mark.parametrize("failure", ["client", "down"])
