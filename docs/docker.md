@@ -187,7 +187,7 @@ docker compose run --rm cli --help
 ### 准备本机和原版包
 
 1. 核对 `git rev-parse HEAD` 和候选差异。使用本机 Docker Engine、本地构建器和支持 `up --wait --wait-timeout`、`ipc: service:display` 及 `bind.create_host_path: false` 的 Compose v2 或更新版本。先释放上一轮网络，确认两个回环端口空闲。用 `docker network inspect $(docker network ls -q)` 和 `ip route` 检查私有子网 `10.213.26.0/28` 无冲突。禁止特权容器、宿主 IPC、通配监听和远程转发。
-2. 在当前非 root 用户的本地 X 会话准备 Bash 5.1+、GNU coreutils、`xauth`、`mcookie`。Xephyr 和显示健康检查工具由镜像提供。`XDG_RUNTIME_DIR` 必须归当前用户、可写、权限为 `0700`。`DISPLAY` 只接受本地十进制 `:N` 或 `:N.0`，不得与嵌套显示 `:90` 冲突。需有对应的单个 X 套接字和有效的 MIT-MAGIC-COOKIE-1 记录。PR 核对用带授权的本机隐藏 X 显示，机主复测用只有本人能看到的桌面。不要使用 `xhost +` 或 `-ac`，不要截图、录屏或转发二维码。
+2. 在当前非 root 用户的本地 X 会话准备 Bash 5.1+、GNU coreutils（含 `timeout`）、`xauth` 和 util-linux 的 `mcookie`、`setsid`。Xephyr 和显示健康检查工具由镜像提供。`XDG_RUNTIME_DIR` 必须归当前用户、可写、权限为 `0700`。`DISPLAY` 只接受本地十进制 `:N` 或 `:N.0`，不得与嵌套显示 `:90` 冲突。需有对应的单个 X 套接字和有效的 MIT-MAGIC-COOKIE-1 记录。同一显示有多条记录时，每条都须有效且授权值相同。PR 核对用带授权的本机隐藏 X 显示，机主复测用只有本人能看到的桌面。不要使用 `xhost +` 或 `-ac`，不要截图、录屏或转发二维码。
 3. 协调人从微信官方 Linux 下载页核对原版 amd64 Debian 包直链，在仓库外独立核验同一包的 SHA-256。只传无凭据的 HTTPS 直链和 64 位十六进制摘要。构建仅接受 `dldir1.qq.com` 或 `dldir1v6.qq.com` 下的 `/weixin/` 直链，不跟随跳转。缺参数、校验失败、架构或包名不符都停。客户端镜像使用 Debian 12，构建需要访问官方包和 Debian 软件源。保留原版包依赖、中文字体、Openbox、D-Bus、X11、NSS 工具和 `libatomic1` 等运行库。安装后对微信主程序和 `WeChatAppEx` 运行 `ldd`，命令失败或有 `not found` 就停止构建。
 
 在仓库根目录的 Bash 中准备输入，每轮试验用独立项目名和新卷。`WX_DLH_GATEWAY` 只影响客户端，默认 `proxy`，也可填 `proxy` 的固定私有 IPv4 地址，不带协议和端口。其余值由客户端入口拒绝。普通工作流的 `WX_DLH_BIND`、端口和出站代理变量不会传入试验。
@@ -216,7 +216,7 @@ bash scripts/gateway.sh
 
 ### 可选的单向声音
 
-先[停掉无声试验](#停止并保留状态)，按上文准备下一轮输入。宿主还需 PipeWire、支持配置片段和 `--profile` 的 WirePlumber 0.5+、`pipewire-pulse`、`pactl`、`parec`、`pacat`、`mkfifo`、`timeout` 和 `grep`。桌面须有本地 Pulse 端点。机主从下列命令的第二列选定一个实际输出名。
+先[停掉无声试验](#停止并保留状态)，按上文准备下一轮输入。宿主还需 PipeWire、支持配置片段和 `--profile` 的 WirePlumber 0.5.6+、`pipewire-pulse`、`pactl`、`parec`、`pacat`、`mkfifo` 和 `grep`。桌面须有本地 Pulse 端点。机主从下列命令的第二列选定一个实际输出名。
 
 ```bash
 pactl --server="unix:$XDG_RUNTIME_DIR/pulse/native" list short sinks
@@ -224,7 +224,7 @@ read -r -p '输出名 ' SINK
 bash scripts/gateway.sh --sound "$SINK"
 ```
 
-只有这条启动命令叠加 `-f compose.gateway.sound.yaml`。宿主在本轮 `sound/` 下运行私有 PipeWire、WirePlumber 和 Pulse 服务，只在私有 WirePlumber 禁用音频、蓝牙和视频采集硬件。启动客户端前只允许一个输出 `auto_null` 和一个源 `auto_null.monitor`。`parec` 只读这个监听源，经本轮管道单向送到桌面 `pacat --playback` 指定的输出。客户端仅设 `PULSE_SERVER=unix:/run/wx-pulse/native` 并只读挂载私有 `pulse/` 目录，不接触桌面 Pulse 或 PipeWire 套接字。工具、输出、端点或隔离检查失败就停，不回退到桌面服务。
+只有这条启动命令叠加 `-f compose.gateway.sound.yaml`。宿主在本轮 `sound/` 下运行私有 PipeWire、WirePlumber 和 Pulse 服务。私有 WirePlumber 禁用音频、蓝牙和视频采集硬件，私有 Pulse 禁止客户端加载模块，防止借宿主进程访问桌面声音或文件。只允许一个输出 `auto_null` 和一个源 `auto_null.monitor`。`parec` 只读这个监听源，经本轮管道单向送到桌面 `pacat --playback` 指定的输出，两端均设置 `--latency-msec=50`。客户端仅设 `PULSE_SERVER=unix:/run/wx-pulse/native` 并只读挂载私有 `pulse/` 目录，不接触桌面 Pulse 或 PipeWire 套接字。工具、输出、端点或隔离检查失败就停，不回退到桌面服务。
 
 ### 在第二个终端检查四个服务
 
@@ -243,12 +243,13 @@ done
 
 1. 对照[服务与隔离](#服务与隔离)核对展开配置、四个服务的运行状态、健康检查、重启次数、实际用户、权限、网络、发布和挂载方向。`display` 和 `client` 的 IPC 编号必须相同且与宿主不同。客户端只见 `X90` 和嵌套授权，只有它使用指定 seccomp。检查显示端无网络、无额外卷，客户端未挂入桌面授权或桌面声音服务。
 2. 用本机 `ss -lnt` 和容器内 `/proc/net/tcp`、`/proc/net/tcp6` 核对监听。只可忽略 Docker 自带 DNS 在 `127.0.0.11` 上的监听。代理和面板应只监听各自指定的私有地址，发布只在回环。界面不监听 TCP。确认客户端指向本次代理且探针已通过。访问 http://127.0.0.1:8080 ，面板必须显示代理在线。不要另发测试流量。
-3. 未登录时点击登录窗口的齿轮，原窗口必须切到设置页并出现返回箭头和“保存”。确认窗口可移动并连续响应 30 秒，前后复查客户端未退出或重启。只有机主可查看真实登录二维码。
-4. 声音模式另在宿主执行下面两行，核对输出只有 `auto_null`、源只有 `auto_null.monitor`，没有麦克风。只在本机核对列表和挂载。
+3. 未登录时点击登录窗口的齿轮，原窗口必须切到设置页并出现返回箭头和“保存”（英文界面为“Save”）。确认窗口可移动并连续响应 30 秒，前后复查客户端未退出或重启。只有机主可查看真实登录二维码。
+4. 声音模式另在宿主执行下面三行，核对输出只有 `auto_null`、源只有 `auto_null.monitor`，没有麦克风。在本机记下以本轮启动脚本为共同父进程的五个 PID，供停机后对照。
 
 ```bash
 pactl --server="unix:$WX_DISPLAY_DIR/sound/pulse/native" list short sinks
 pactl --server="unix:$WX_DISPLAY_DIR/sound/pulse/native" list short sources
+ps -C pipewire,wireplumber,pipewire-pulse,parec,pacat -o pid,ppid,comm
 ```
 
 **#75 的 AC6 到此为止。** 协调人在 PR 的确切提交上分轮检查默认和声音模式，逐轮[停机](#停止并保留状态)，只报提交、构建、启动和脱敏核对结果。首次失败或缺证据即停，不扫码、不登录、不验证播放。
@@ -356,9 +357,9 @@ PY
 
 ### 停止并保留状态
 
-在启动终端按 `Ctrl-C`，或关闭嵌套窗口。任一容器退出、启动中断或失败时也由脚本收尾。脚本用同一项目和文件组合执行 `down`，移除本轮容器和网络，结束本轮私有声音进程，删除 `desktop.auth`、`nested.auth`、套接字目录及整个本轮临时目录。保留全部命名卷和原桌面配置。不要加 `-v` 或删除卷。
+在启动终端按 `Ctrl-C`，或关闭嵌套窗口。任一容器或私有声音进程退出、启动中断或失败时也由脚本收尾。脚本先停止本轮 `up`，再用同一项目和文件组合执行 `down` 移除容器和网络。`down` 超过 60 秒会收到终止信号，5 秒后仍未退出会被强制结束。脚本随后结束本轮私有声音进程，删除 `desktop.auth`、`nested.auth`、套接字目录及整个本轮临时目录。保留全部命名卷和原桌面配置。不要加 `-v` 或删除卷。
 
-等脚本退出，在第二个终端检查。前两行应没有容器和网络，第三行应成功。声音模式再用 `ps` 对照启动期间的进程号确认本轮私有服务和管道两端都已退出，桌面原有服务仍在。
+等脚本退出，在第二个终端检查。前两行应没有容器和网络，第三行应成功。声音模式再运行上面的 `ps`，确认记下的五个 PID 均已消失，桌面原有服务仍在。
 
 ```bash
 "${gw[@]}" ps -aq
@@ -366,6 +367,10 @@ docker network ls -q --filter "label=com.docker.compose.project=$COMPOSE_PROJECT
 test ! -e "$WX_DISPLAY_DIR"
 ```
 
-若异常退出后仍有容器，先核对项目名和本轮绑定来源，使用第二个终端的 `"${gw[@]}" down`，再查停机结果。仍有残留时先停下核实归属，不要批量结束桌面进程或清空运行目录。确认收尾完成、网段和端口释放后才能重启。复用本轮命名卷时保留项目名和包参数，重新执行启动脚本。新一轮独立试验重新生成项目名。每次启动都重新创建授权、套接字、显示和客户端，避免沿用已失效的 IPC。
+若脚本被强制结束或停机失败，先核对项目名和本轮绑定来源。仍有容器或网络时，在第二个终端执行 `"${gw[@]}" down`。等本轮 `up` 退出后，再查停机结果。声音模式下，对照记下的 PID，只向确认属于本轮的残留声音进程发送 `TERM`。
+
+确认本轮容器和私有声音进程都已退出后，若临时目录仍在，核对 `WX_DISPLAY_DIR` 与启动时输出的路径一致，且确实是 `XDG_RUNTIME_DIR` 下本轮的 `wx-dlh.XXXXXXXX` 目录。只删除该目录及其中的授权副本，执行 `rm -r -- "${WX_DISPLAY_DIR:?}"`。归属不明就停，不要清空运行目录。
+
+确认收尾完成、网段和端口释放后才能重启。复用本轮命名卷时保留项目名和包参数，重新执行启动脚本。新一轮独立试验重新生成项目名。每次启动都重新创建授权、套接字、显示和客户端，避免沿用已失效的 IPC。
 
 原始日志、授权文件和检查输出只留本机。对外只报候选提交、服务名、状态、绑定类别、条数和是否通过。不要贴二维码、路径、私有地址、设备标识、账号、媒体细节、URL 或密钥值。

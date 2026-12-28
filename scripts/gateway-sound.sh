@@ -20,8 +20,9 @@ start_sound() {
     local sink=$1 tool attempt sinks sources
     local desktop="$XDG_RUNTIME_DIR/pulse/native" sound="$WX_DISPLAY_DIR/sound"
     local config="$sound/config/wireplumber/wireplumber.conf.d"
+    local pulse_config="$sound/config/pipewire/pipewire-pulse.conf.d"
     local server="unix:$sound/pulse/native"
-    for tool in pipewire wireplumber pipewire-pulse pactl parec pacat mkfifo timeout; do
+    for tool in pipewire wireplumber pipewire-pulse pactl parec pacat mkfifo; do
         command -v "$tool" >/dev/null || fail "missing sound tool: $tool"
     done
     test -S "$desktop" || fail "missing desktop Pulse endpoint"
@@ -29,7 +30,9 @@ start_sound() {
         cut -f2 | grep -Fx -- "$sink" >/dev/null || fail "unknown desktop output"
 
     # A separate home also keeps state, config and runtime sockets off the desktop.
-    mkdir -p "$config" "$sound/pulse"
+    mkdir -p "$config" "$pulse_config" "$sound/pulse"
+    # A client-loaded module could open desktop audio or files as the host user.
+    echo 'pulse.properties = { pulse.allow-module-loading = false }' > "$pulse_config/90-gateway.conf"
     cat > "$config/90-gateway.conf" <<'EOF'
 wireplumber.profiles = {
   gateway = {
@@ -67,7 +70,7 @@ EOF
 
     # Keep both ends as direct children so either failure stops the session.
     mkfifo "$sound/audio"
-    local pcm=(--raw --format=s16le --rate=48000 --channels=2)
+    local pcm=(--raw --format=s16le --rate=48000 --channels=2 --latency-msec=50)
     "${private[@]}" parec --server="$server" --device=auto_null.monitor "${pcm[@]}" > "$sound/audio" &
     sound_pids+=("$!")
     pacat --server="unix:$desktop" --playback --device="$sink" "${pcm[@]}" < "$sound/audio" &

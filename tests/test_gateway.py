@@ -6,6 +6,7 @@ import json
 import runpy
 import shutil
 import subprocess
+import sys
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from ipaddress import ip_network
@@ -571,7 +572,19 @@ def gateway(tmp_path):
     """Closed PATH. Only the Bash file-type test sees synthetic socket readiness."""
     tools = tmp_path / "bin"
     tools.mkdir()
-    for tool in ("cat", "cut", "env", "grep", "mkdir", "mkfifo", "mktemp", "rm", "stat", "timeout"):
+    for tool in (
+        "cat",
+        "cut",
+        "env",
+        "grep",
+        "mkdir",
+        "mkfifo",
+        "mktemp",
+        "rm",
+        "setsid",
+        "stat",
+        "timeout",
+    ):
         (tools / tool).symlink_to(shutil.which(tool))
     runtime = tmp_path / "runtime"
     runtime.mkdir(mode=0o700)
@@ -580,6 +593,8 @@ def gateway(tmp_path):
     startup = tmp_path / "startup"
     startup.write_text(
         r"""
+export GATEWAY_PID=$$
+if [[ $FAIL == down ]]; then exec 2< "$PATH/calls"; fi
 test() {
     if [[ $1 != -S ]]; then builtin test "$@"; return; fi
     case "$2" in
@@ -615,13 +630,55 @@ case "$*" in
         [ "$FAIL" != auth ] || exit 0
         key=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
         [ "$FAIL" != malformed ] || key=invalid
-        if [ "$FAIL" = ambiguous ]; then echo "other/unix:8  MIT-MAGIC-COOKIE-1  $key"; fi
-        echo "desktop/unix:8  MIT-MAGIC-COOKIE-1  $key" ;;
+        echo "desktop/unix:8  MIT-MAGIC-COOKIE-1  $key"
+        case "$FAIL" in
+            duplicate) echo "other/unix:8  MIT-MAGIC-COOKIE-1  $key" ;;
+            ambiguous) echo "other/unix:8  MIT-MAGIC-COOKIE-1  cccccccccccccccccccccccccccccccc" ;;
+            other-display) echo "other/unix:9  MIT-MAGIC-COOKIE-1  $key" ;;
+            other-protocol) echo "other/unix:8  invalid  $key" ;;
+            extra-field) echo "other/unix:8  MIT-MAGIC-COOKIE-1  $key  extra" ;;
+        esac ;;
     "-q -f "*)
         [ "$FAIL" != empty ] || exit 0
         cat > "$3" ;;
     *) exit 1 ;;
 esac""",
+    )
+    (tools / "plugin.py").write_text(
+        """
+import os
+import signal
+import sys
+import time
+from pathlib import Path
+
+tools = Path(os.environ["PATH"])
+launcher = int(os.environ["GATEWAY_PID"])
+failure = os.environ["FAIL"]
+if sys.argv[1] == "down":
+    # Compose installs its own handler even if the parent ignores Ctrl-C.
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    os.killpg(launcher, signal.SIGINT)
+    (tools / "down-finished").touch()
+elif failure in ("startup", "interrupt", "hangup", "ctrl-c", "lost", "stuck"):
+    def stop(*_):
+        with (tools / "calls").open("a") as calls:
+            print("plugin stopped", file=calls)
+        sys.exit(0)
+
+    signal.signal(signal.SIGTERM, stop)
+    if failure == "lost":
+        os.kill(int((tools / "player").read_text()), signal.SIGTERM)
+    elif failure == "ctrl-c":
+        os.killpg(launcher, signal.SIGINT)
+    else:
+        os.kill(launcher, signal.SIGHUP if failure == "hangup" else signal.SIGTERM)
+    time.sleep(2)
+    sys.exit("plugin never received TERM")
+else:
+    time.sleep(0.05)
+    sys.exit(int(failure == "client"))
+"""
     )
     stub(
         tools,
@@ -634,7 +691,11 @@ case " $* " in
     *" ps "*) if [ "$FAIL" = occupied ]; then echo old-container; fi ;;
     *" build "*) [ "$FAIL" != build ] ;;
     *" up -d "*)
-        [ "$FAIL" != startup ] || kill -TERM "$PPID"
+        if [ "$FAIL" = startup ]; then
+            trap '' TERM
+            "$PYTHON" "$PATH/plugin.py" up
+            exit 0
+        fi
         [ "$(stat -c '%a' .)" = 700 ] && [ "$(stat -c '%a' x11)" = 700 ] || exit 1
         [ ! -e x11/X90 ] || exit 1
         for auth in desktop.auth nested.auth; do
@@ -644,13 +705,15 @@ case " $* " in
         [ "$FAIL" != unhealthy ] || exit 1
         [ "$FAIL" = no-socket ] || : > "$PATH/display-ready" ;;
     *" up "*)
-        [ "$FAIL" != interrupt ] || kill -TERM "$PPID"
-        if [ "$FAIL" = lost ]; then
-            kill -TERM "$(cat "$PATH/player")"
-            exec /bin/sleep 8
-        fi
-        /bin/sleep 0.05
-        [ "$FAIL" != client ] ;;
+        # Like the Docker CLI on a terminal, leave signal handling to the plugin.
+        trap '' TERM
+        "$PYTHON" "$PATH/plugin.py" up
+        if [ "$FAIL" = stuck ]; then exec /bin/sleep 8; fi ;;
+    *" down "*)
+        [ "$FAIL" != down ] || exit 1
+        if [ "$FAIL" = ctrl-c ]; then
+            exec "$PYTHON" "$PATH/plugin.py" down
+        fi ;;
 esac""",
     )
 
@@ -659,8 +722,10 @@ esac""",
         result = subprocess.run(
             ["/bin/bash", str(GATEWAY), *args],
             cwd=ROOT,
+            start_new_session=True,
             env={
                 "BASH_ENV": str(startup),
+                "PYTHON": sys.executable,
                 "PATH": str(tools),
                 "DISPLAY": ":8.0",
                 "XDG_RUNTIME_DIR": str(runtime),
@@ -675,8 +740,8 @@ esac""",
             timeout=5,
         )
         assert not list(runtime.iterdir())
-        assert "a" * 32 not in result.stdout + result.stderr
-        assert "b" * 32 not in result.stdout + result.stderr
+        for digit in "abc":
+            assert digit * 32 not in result.stdout + result.stderr
         if (tools / "pids").exists():
             for pid in (tools / "pids").read_text().splitlines():
                 assert not Path(f"/proc/{pid}").exists()
@@ -685,9 +750,10 @@ esac""",
     return run, tools, runtime
 
 
-def test_gateway_prepares_independent_authorities_and_waits_for_display(gateway):
+@pytest.mark.parametrize("records", ["", "duplicate"])
+def test_gateway_prepares_independent_authorities_and_waits_for_display(gateway, records):
     run, _, _ = gateway
-    result, calls = run()
+    result, calls = run(FAIL=records)
     assert result.returncode == 0, result.stderr
     assert "gw=( docker compose -p offline-trial -f compose.gateway.yaml )" in result.stdout
     assert URL not in result.stdout
@@ -725,6 +791,8 @@ def test_gateway_rejects_missing_inputs(gateway, name):
 @pytest.mark.parametrize(
     "failure,reason",
     [
+        ("setsid", "setsid"),
+        ("timeout", "timeout"),
         ("root", "root"),
         ("runtime", "XDG_RUNTIME_DIR"),
         ("missing", "socket"),
@@ -732,6 +800,9 @@ def test_gateway_rejects_missing_inputs(gateway, name):
         ("auth", "auth"),
         ("malformed", "auth"),
         ("ambiguous", "auth"),
+        ("other-display", "auth"),
+        ("other-protocol", "auth"),
+        ("extra-field", "auth"),
         ("reused", "auth"),
         ("empty", "auth"),
         ("occupied", "project"),
@@ -741,23 +812,39 @@ def test_gateway_rejects_missing_inputs(gateway, name):
     ],
 )
 def test_gateway_refuses_unsafe_inputs_or_unready_display(gateway, failure, reason):
-    run, _, runtime = gateway
+    run, tools, runtime = gateway
     if failure == "runtime":
         runtime.chmod(0o755)
+    if failure in {"setsid", "timeout"}:
+        (tools / failure).unlink()
     result, calls = run(DISPLAY=":8", FAIL=failure)
     assert result.returncode != 0 and reason in result.stderr
     assert not any("--abort-on-container-exit" in line for line in calls)
     assert any(line.endswith(" down") for line in calls) == (failure in {"unhealthy", "no-socket"})
 
 
-@pytest.mark.parametrize("failure", ["startup", "interrupt", "client"])
-def test_gateway_stops_project_on_signal_or_failure(gateway, failure):
+@pytest.mark.parametrize(
+    "failure,code",
+    [("startup", 143), ("interrupt", 143), ("hangup", 129), ("ctrl-c", 130), ("stuck", 143)],
+)
+def test_gateway_stops_plugin_before_down(gateway, failure, code):
+    run, tools, _ = gateway
+    result, calls = run(FAIL=failure)
+    assert result.returncode == code
+    assert calls[-2] == "plugin stopped"
+    assert calls[-1].endswith(" down")
+    if failure == "ctrl-c":
+        assert (tools / "down-finished").exists()
+    if failure == "startup":
+        assert not any("--abort-on-container-exit" in line for line in calls)
+
+
+@pytest.mark.parametrize("failure", ["client", "down"])
+def test_gateway_cleans_up_even_when_shutdown_cannot_report_failure(gateway, failure):
     run, _, _ = gateway
     result, calls = run(FAIL=failure)
     assert result.returncode != 0
     assert calls[-1].endswith(" down")
-    if failure == "startup":
-        assert not any("--abort-on-container-exit" in line for line in calls)
 
 
 @pytest.fixture
@@ -775,6 +862,9 @@ if [ "$name" = wireplumber ]; then
     [ "$1" = --profile=gateway ]
     [ "$(cat "$PATH/failure")" != manager ] || exit 1
     cat "$XDG_CONFIG_HOME"/wireplumber/wireplumber.conf.d/*.conf >> "$PATH/calls"
+elif [ "$name" = pipewire-pulse ]; then
+    [ "$XDG_CONFIG_HOME" = "$HOME/config" ]
+    cat "$XDG_CONFIG_HOME"/pipewire/pipewire-pulse.conf.d/*.conf > "$PATH/pulse-config"
 fi
 echo "$$" >> "$PATH/pids"
 if [ "$name" != pipewire-pulse ] || [ "$(cat "$PATH/failure")" != endpoint ]; then
@@ -791,9 +881,11 @@ case "$*" in
     "--server=unix:"*/runtime/pulse/native" list short sinks")
         printf '1\tspeakers\tdriver\n' ;;
     "--server=unix:"*/sound/pulse/native" list short sinks")
+        [ "$(cat "$PATH/failure")" != no-sinks ] || exit 0
         printf '1\tauto_null\tdriver\n'
         if [ "$(cat "$PATH/failure")" = hardware ]; then printf '2\tspeaker\tdriver\n'; fi ;;
     "--server=unix:"*/sound/pulse/native" list short sources")
+        [ "$(cat "$PATH/failure")" != no-sources ] || exit 0
         printf '2\tauto_null.monitor\tdriver\n'
         if [ "$(cat "$PATH/failure")" = mic ]; then printf '3\tmicrophone\tdriver\n'; fi ;;
     *) exit 1 ;;
@@ -829,6 +921,8 @@ def test_gateway_sound_is_one_way_and_private(sound):
     assert "-f compose.gateway.yaml -f compose.gateway.sound.yaml )" in result.stdout
     for feature in ("audio", "bluetooth", "video-capture"):
         assert f"hardware.{feature} = disabled" in "\n".join(calls)
+    config = (tools / "pulse-config").read_text().strip()
+    assert config == "pulse.properties = { pulse.allow-module-loading = false }"
     for line in calls:
         if line.startswith("compose "):
             assert "-f compose.gateway.yaml -f compose.gateway.sound.yaml" in line
@@ -837,6 +931,8 @@ def test_gateway_sound_is_one_way_and_private(sound):
     (playback,) = [line for line in calls if line.startswith("pacat sample ")]
     assert f"--server=unix:{runtime}/pulse/native" in playback
     assert "--device=speakers" in playback and "--playback" in playback
+    for line in (record, playback):
+        assert "--latency-msec=50" in line.split()
     assert len((tools / "pids").read_text().splitlines()) == 5
     assert calls[-1].endswith(" down")
 
@@ -848,6 +944,8 @@ def test_gateway_sound_is_one_way_and_private(sound):
         ("desktop-pulse", "desktop"),
         ("tool", "parec"),
         ("endpoint", "endpoint"),
+        ("no-sinks", "missing private sink or monitor source"),
+        ("no-sources", "missing private sink or monitor source"),
         ("mic", "source"),
         ("hardware", "sink"),
         ("manager", "sound"),
@@ -863,6 +961,7 @@ def test_gateway_sound_fails_closed(sound, failure, reason):
     result, calls = run("--sound", sink, FAIL=failure)
     assert result.returncode != 0 and reason in result.stderr
     if failure == "lost":
+        assert calls[-2] == "plugin stopped"
         assert calls[-1].endswith(" down")
     elif failure != "playback":
         assert not any("--abort-on-container-exit" in line for line in calls)

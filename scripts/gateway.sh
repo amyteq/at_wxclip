@@ -21,15 +21,17 @@ write_auth() {
 }
 
 prepare_display() {
-    local record name protocol cookie extra nested
+    local record name protocol key extra cookie= nested
     mkdir "$WX_DISPLAY_DIR/x11"
     private_dir "$WX_DISPLAY_DIR/x11" || fail "invalid X11 directory"
     # Read just the active display without locking or editing the original file.
     record=$(xauth -i -n list ":$WX_HOST_DISPLAY_NUM") || fail "cannot read desktop auth"
-    read -r name protocol cookie extra <<< "$record"
-    [[ $record != *$'\n'* && $name == *:"$WX_HOST_DISPLAY_NUM" &&
-        $protocol == MIT-MAGIC-COOKIE-1 && $cookie =~ ^[[:xdigit:]]{32}$ && -z $extra ]] ||
-        fail "expected one valid desktop auth record for DISPLAY"
+    while read -r name protocol key extra; do
+        [[ $name == *:"$WX_HOST_DISPLAY_NUM" && $protocol == MIT-MAGIC-COOKIE-1 &&
+            $key =~ ^[[:xdigit:]]{32}$ && -z $extra && ( -z $cookie || $cookie == "$key" ) ]] ||
+            fail "invalid or conflicting desktop auth for DISPLAY"
+        cookie=$key
+    done <<< "$record"
     nested=$(mcookie) || fail "cannot create nested auth"
     [[ $nested =~ ^[[:xdigit:]]{32}$ && ${nested,,} != "${cookie,,}" ]] ||
         fail "invalid nested auth"
@@ -37,20 +39,46 @@ prepare_display() {
     write_auth "$WX_DISPLAY_DIR/nested.auth" 90 "$nested"
 }
 
+run_up() {
+    local finished status=0
+    # With terminal output the Docker CLI may not forward TERM to Compose.
+    setsid "${compose[@]}" up "$@" &
+    up_pid=$!
+    wait -n -p finished "$up_pid" "${sound_pids[@]}" || status=$?
+    [[ ${finished:-} == "$up_pid" ]] || fail "private sound process stopped"
+    up_pid=
+    return "$status"
+}
+
+stop_processes() {
+    local attempt
+    kill -TERM -- "$@" 2>/dev/null || return 1
+    for attempt in {1..50}; do
+        kill -0 -- "$@" 2>/dev/null || return 0
+        sleep 0.1
+    done
+    kill -KILL -- "$@" 2>/dev/null
+}
+
 cleanup() {
     local status=$?
+    trap '' INT TERM HUP PIPE
     trap - EXIT
-    trap '' INT TERM HUP
+    set +e
     if [[ -n $up_pid ]]; then
-        kill "$up_pid" 2>/dev/null || :
-        wait "$up_pid" 2>/dev/null || :
+        # A signal can arrive before setsid has created the group.
+        stop_processes "-$up_pid" || stop_processes "$up_pid"
+        wait "$up_pid" 2>/dev/null
     fi
     if (( started )); then
-        "${compose[@]}" down || { echo "gateway: project shutdown failed" >&2; status=1; }
+        if ! setsid -w timeout -k 5 60 "${compose[@]}" down; then
+            status=1
+            echo "gateway: project shutdown failed" >&2
+        fi
     fi
     if (( ${#sound_pids[@]} )); then
-        kill "${sound_pids[@]}" 2>/dev/null || :
-        wait "${sound_pids[@]}" 2>/dev/null || :
+        stop_processes "${sound_pids[@]}"
+        wait "${sound_pids[@]}" 2>/dev/null
     fi
     rm -rf -- "$WX_DISPLAY_DIR" || status=1
     exit "$status"
@@ -58,6 +86,9 @@ cleanup() {
 
 (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )) ||
     fail "Bash 5.1 or later required for wait -n -p"
+for tool in setsid timeout; do
+    command -v "$tool" >/dev/null || fail "missing tool: $tool"
+done
 [[ -n ${COMPOSE_PROJECT_NAME:-} ]] || fail "set a dedicated COMPOSE_PROJECT_NAME"
 : "${WECHAT_DEB_URL:?supply the official HTTPS package URL}"
 : "${WECHAT_DEB_SHA256:?supply its verified SHA-256 digest}"
@@ -104,15 +135,9 @@ printf ' )\n'
 # Create X90 before Compose can even create the client bind. Never replace the
 # healthy display under a client that would keep its old IPC namespace.
 started=1
-"${compose[@]}" up -d --wait --wait-timeout 30 display || fail "display failed readiness check"
+run_up -d --wait --wait-timeout 30 display || fail "display failed readiness check"
 test -S "$WX_DISPLAY_DIR/x11/X90" || fail "missing nested X90 socket"
 if (( $# )); then
     start_sound "$2"
 fi
-"${compose[@]}" up --no-recreate --abort-on-container-exit &
-up_pid=$!
-status=0
-wait -n -p finished "$up_pid" "${sound_pids[@]}" || status=$?
-[[ ${finished:-} == "$up_pid" ]] || fail "private sound process stopped"
-up_pid=
-exit "$status"
+run_up --no-recreate --abort-on-container-exit
