@@ -145,8 +145,11 @@ started=1
 if ! run_up -d --wait --wait-timeout 30 display; then
     # Use a file so a descendant holding the output open cannot delay cleanup.
     display_log="$WX_DISPLAY_DIR/display.log"
-    if { timeout -k 1 2 "${compose[@]}" logs display > "$display_log" 2>&1; } 2>/dev/null &&
-        diagnostics=$(<"$display_log") && [[ $diagnostics =~ [^[:space:]] ]]; then
+    if diagnostics=$(
+        # Hide Bash's "Killed" message without redirecting the launcher's signal traps.
+        { timeout -k 1 2 "${compose[@]}" logs display > "$display_log" 2>&1; } 2>/dev/null &&
+            cat "$display_log"
+    ) && [[ $diagnostics =~ [^[:space:]] ]]; then
         printf '%s\n' "$diagnostics" >&2
     else
         echo "gateway: display logs unavailable" >&2

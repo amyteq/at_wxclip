@@ -739,11 +739,12 @@ case " $* " in
             [ "$(stat -c '%a' "$auth")" = 600 ] || exit 1
             cat "$auth" >> "$PATH/calls"
         done
-        [ "$FAIL" != unhealthy ] || exit 1
+        case "$FAIL" in unhealthy|unhealthy-down) exit 1 ;; esac
         [ "$FAIL" = no-socket ] || : > "$PATH/display-ready" ;;
     *" logs "*)
         case "$LOGS" in
             readable) echo "Xephyr: cannot open display" ;;
+            interrupt) kill -TERM "$GATEWAY_PID" ;;
             error) echo "partial output"; exit 17 ;;
             empty) : ;;
             timeout) trap '' TERM; exec /bin/sleep 8 ;;
@@ -758,7 +759,7 @@ case " $* " in
         echo "stopping containers" >&2 || exit 1
         echo "removing network" || exit 1
         case "$FAIL" in
-            down|no-log-error) exit 1 ;;
+            down|no-log-error|unhealthy-down) exit 1 ;;
             ctrl-c|ctrl-c-down|down-timeout) exec "$PYTHON" "$PATH/plugin.py" down ;;
         esac
         : > "$PATH/down-finished" ;;
@@ -998,6 +999,20 @@ def test_gateway_reports_display_failure_before_shutdown(gateway, args, logs):
     assert "gateway:" not in result.stdout
     assert "Xephyr:" not in result.stdout and "partial output" not in result.stdout
     assert (tools / "down-finished").exists()
+
+
+def test_gateway_reports_shutdown_failure_when_interrupted_during_display_logs(gateway):
+    run, _, _ = gateway
+    result, calls = run(FAIL="unhealthy-down", LOGS="interrupt")
+    assert result.returncode == 1
+    assert calls[-2].endswith(" logs display")
+    assert sum(line.endswith(" down") for line in calls) == 1
+    assert result.stderr.splitlines() == [
+        "gateway: stopping project",
+        "stopping containers",
+        "removing network",
+        "gateway: project shutdown failed",
+    ]
 
 
 def test_gateway_bounds_down_despite_inherited_output(gateway):
