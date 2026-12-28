@@ -364,6 +364,12 @@ def download(
             offset = 0
     elif not resume:
         part.unlink(missing_ok=True)
+    elif offset and not decode_key:
+        # A previous decrypting download may have left plaintext in the same .part.
+        with part.open("rb") as stream:
+            header = stream.read(_MP4_HEADER_SIZE)
+        if len(header) < _MP4_HEADER_SIZE or looks_like_mp4(header):
+            offset = 0
 
     proxy = os.environ.get("WX_DLH_OUTBOUND_PROXY") if urlopen is None else None
     if urlopen is None:

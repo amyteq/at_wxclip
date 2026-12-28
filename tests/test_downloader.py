@@ -15,6 +15,7 @@ import threading
 import urllib.error
 import urllib.request
 from contextlib import closing, contextmanager
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -958,6 +959,122 @@ def test_preload_recovery_ciphertext_overwrite(
     out, err = capsys.readouterr()
     assert ("already exists" in err) == refused
     assert all(secret not in out + err for secret in (CDN, "clip-id", "token=", PRELOAD_KEY))
+
+
+RAW_SOURCES = pytest.mark.parametrize("recorded_size", [None, len(GOOD)], ids=["url", "capture"])
+
+
+@pytest.fixture
+def raw_download(tmp_path, monkeypatch, capsys, recorded_size):
+    """Retry a partial through either CLI entry point, serving the requested range."""
+    if recorded_size is None:
+        source = [CURRENT.download_url, "--key", PRELOAD_KEY]
+    else:
+        media = replace(CURRENT, file_size=recorded_size)
+        CaptureLog(tmp_path).append_event(Event(kind="capture", media=(media,)))
+        source = ["--from-capture", "--capture-dir", str(tmp_path)]
+
+    def run(dest, previous, *, span=None, reply=None, error=None, body=GOOD, resumed_from=0):
+        part = dest.with_suffix(".mp4.part")
+        part.write_bytes(previous)
+        original = dest.read_bytes() if dest.exists() else None
+        requests = []
+
+        def serve(opener, request, timeout):
+            assert request.full_url == CURRENT.download_url
+            assert part.read_bytes() == previous
+            requested = request.get_header("Range")
+            requests.append(requested)
+            if isinstance(reply, Exception):
+                raise reply
+            if reply is not None:
+                return reply
+            if requested is None:
+                return TrackedResponse(GOOD)
+            start = int(requested.removeprefix("bytes=").removesuffix("-"))
+            if start >= len(GOOD):
+                return TrackedResponse(b"", 416)
+            return tail_response(GOOD, start)
+
+        monkeypatch.setattr(urllib.request.OpenerDirector, "open", serve)
+        args = ["download", *source, "--no-decrypt", "--out", str(dest)]
+        if original is not None:
+            args.append("--force")
+        code = main(args)
+        out, err = capsys.readouterr()
+        assert requests == [span]
+        assert not list(tmp_path.glob(".failed-*"))
+        if error:
+            assert code == 1 and not out and error in err
+            assert (dest.read_bytes() if dest.exists() else None) == original
+            assert ("original file was kept" in err) == (original is not None)
+        else:
+            assert code == 0 and str(dest) in out
+            assert dest.read_bytes() == body and not part.exists()
+        if resumed_from:
+            assert f"resumed from {human_size(resumed_from)}" in out
+        else:
+            assert "resumed from" not in out + err
+
+    return run
+
+
+@pytest.mark.parametrize(
+    ("recorded_size", "start"),
+    [
+        (size, start)
+        for size in (None, len(GOOD))
+        for start in (8, 5000, HEAD_BYTES, HEAD_BYTES + 100, len(GOOD))
+    ]
+    + [(len(GOOD) + 1, len(GOOD))],
+)
+def test_no_decrypt_partial_offset(tmp_path, raw_download, recorded_size, start):
+    plain = tmp_path / "plain.mp4"
+    cipher = tmp_path / "cipher.mp4"
+    if start == HEAD_BYTES + 100:
+        plain.write_bytes(PLAIN)
+        cipher.write_bytes(PLAIN)
+    raw_download(plain, WINNER[:start])
+    span = f"bytes={start}-"
+    if start == len(GOOD) and recorded_size != start:
+        raw_download(cipher, GOOD, span=span, error="rejected a resume")
+        assert cipher.with_suffix(".mp4.part").read_bytes() == GOOD
+    else:
+        raw_download(cipher, GOOD[:start], span=span, resumed_from=start)
+
+
+@RAW_SOURCES
+@pytest.mark.parametrize("start", [1, 7])
+@pytest.mark.parametrize("prefix", [WINNER, GOOD], ids=["plain", "cipher"])
+def test_no_decrypt_short_partial(tmp_path, raw_download, start, prefix):
+    raw_download(tmp_path / "short.mp4", prefix[:start])
+
+
+@RAW_SOURCES
+def test_no_decrypt_full_response(tmp_path, raw_download):
+    raw_download(
+        tmp_path / "ignored.mp4", GOOD[:5000], span="bytes=5000-", reply=TrackedResponse(GOOD)
+    )
+    raw_download(tmp_path / "plain.mp4", WINNER[:5000], reply=TrackedResponse(WINNER), body=WINNER)
+
+
+@RAW_SOURCES
+@pytest.mark.parametrize("case", ["forbidden", "connection", "short"])
+def test_no_decrypt_force_failure(tmp_path, raw_download, case):
+    dest = tmp_path / "existing.mp4"
+    dest.write_bytes(PLAIN)
+    if case == "forbidden":
+        reply = urllib.error.HTTPError(CURRENT.download_url, 403, "forbidden", {}, None)
+        error = "HTTP 403"
+    elif case == "connection":
+        reply = ConnectionRefusedError()
+        error = "could not reach"
+    else:
+        reply = TrackedResponse(GOOD[:5000], headers={"Content-Length": str(len(GOOD))})
+        error = "ended at 5000"
+    raw_download(dest, WINNER[:5000], reply=reply, error=error)
+    expected = GOOD if case == "short" else WINNER
+    assert dest.with_suffix(".mp4.part").read_bytes() == expected[:5000]
 
 
 @pytest.mark.parametrize("start", [50000, HEAD_BYTES + 1000])
