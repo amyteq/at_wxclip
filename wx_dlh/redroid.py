@@ -448,10 +448,10 @@ def similarity(info, screen, *, video, at=None, grid=1, spare=0):
     sync = "eof_action=repeat"
     if at is not None:
         if video:
-            seek = ["-ss", f"{max(0, at - 0.2):.6f}", "-t", "0.4"]
+            seek = ["-ss", f"{max(0, at - 5):.6f}", "-t", "10"]
         clock = ",settb=1/1000,setpts=N"
         candidate += clock
-        reference += f",loop=99:{size}" + clock
+        reference += f",loop=-1:{size}" + clock
         sync = "shortest=1"
     filters = (
         f"[0:v:0]scale={w}:{h},{candidate}[c];"
@@ -519,7 +519,7 @@ def match(screen, *, pictures=(), videos=(), unread_bar=False):
             raise Stop("multiple_candidates", "pictures")
     if len(ranked) > 1 and best - ranked[1][0] < 0.10 - 1e-12:
         raise Stop("close_scores", "video" if winner in videos else "pictures")
-    for grid, spare in ((3, 0), (6, 5)):
+    for grid, spare in ((3, 0), (9, 10)):
         score, _ = similarity(
             winner.info, screen, video=winner in videos, at=at, grid=grid, spare=spare
         )

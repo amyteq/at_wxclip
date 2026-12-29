@@ -240,9 +240,9 @@ class Tablet:
                 if "untile=" in filters:
                     assert "corr=shortest=1,metadata=print:file=-" in filters
                     assert ("-ss" in argv) == ("-t" in argv) == (source.suffix == ".mp4")
-                    if "untile=6x6" in filters:
-                        assert filters.count("untile=6x6,drawbox=0:0:1:1:0x8c8c8c:fill") == 2
-                        values = self.fine_cells.get(index, [0.50] * 36)
+                    if "untile=9x9" in filters:
+                        assert filters.count("untile=9x9,drawbox=0:0:1:1:0x888888:fill") == 2
+                        values = self.fine_cells.get(index, [0.50] * 81)
                     else:
                         assert filters.count("untile=3x3,drawbox=0:0:1:1:0x979797:fill") == 2
                         values = self.cells.get(index, [0.50] * 9)
@@ -470,11 +470,11 @@ def test_video_sampling_rate(tablet, capsys, duration):
     assert tablet.match_timeouts == [max(180, duration)] * len(calls)
     for whole, coarse, fine in zip(calls[::3], calls[1::3], calls[2::3], strict=True):
         assert "-ss" not in whole and "-t" not in whole and "-r" not in whole
-        for cells, size in ((coarse, 9), (fine, 36)):
+        for cells, size in ((coarse, 9), (fine, 81)):
             assert "-r" not in cells
             seek = cells[cells.index("-ss") : cells.index("-i")]
-            assert seek == ["-ss", f"{max(0, tablet.best_time - 0.2):.6f}", "-t", "0.4"]
-            assert f"loop=99:{size}," in cells[cells.index("-filter_complex") + 1]
+            assert seek == ["-ss", f"{max(0, tablet.best_time - 5):.6f}", "-t", "10"]
+            assert f"loop=-1:{size}," in cells[cells.index("-filter_complex") + 1]
 
 
 @pytest.mark.parametrize("clear", [0, 4])
@@ -754,10 +754,13 @@ def test_redroid_conflict_and_failed_log(tablet, capsys, monkeypatch, error):
         "picture-quarter",
         "video-window",
         "picture-window",
+        "video-inset",
+        "picture-inset",
         "video-soft",
         "picture-soft",
         "video-black",
         "fast-motion",
+        "small-motion",
         "slideshow",
         "2fps",
         "first-frame",
@@ -767,7 +770,7 @@ def test_redroid_real_ssim(tmp_path, case):
     def render(name, source, *, picture=False, at="1"):
         path = tmp_path / (name + (".png" if picture else ".mp4"))
         screen = tmp_path / f"{name}-screen.png"
-        display = "scale=1168:1200,pad=1168:1866:0:288"
+        display = "scale=1168:-2,pad=1168:1866:0:888-ih/2"
         encode = ["-frames:v", "1"] if picture else ["-c:v", "mpeg4"]
         seek = [] if picture else ["-ss", at]
         for args in [
@@ -791,11 +794,36 @@ def test_redroid_real_ssim(tmp_path, case):
         assert redroid.match(screen, videos=[candidate]) == candidate
         return
 
+    if case == "small-motion":
+        # The grid favors the first second, but the dot reaches its cell after frame 100.
+        background = (
+            "color=black:s=584x600:r=30:d=4.2,drawgrid=w=24:h=24:t=4:c=white,"
+            "drawbox=0:160:iw:220:black:fill"
+        )
+        dot = ",drawbox=300:260:24:24:white:fill"
+        source = (
+            f"{background},drawbox=0:0:iw:160:black@0.6:fill:enable='gte(t,1)',"
+            "drawbox=100:260:24:24:white:fill:enable='lt(t,4)'"
+            f"{dot}:enable='gte(t,4)'"
+        )
+        video, _ = render("moving", source)
+        _, screen = render("reference", background + dot, picture=True)
+        candidate = redroid.Candidate(media.probe(video), "video")
+        _, at = redroid.similarity(candidate.info, screen, video=True)
+        assert 0.2 < 4 - at <= 5
+        assert redroid.match(screen, videos=[candidate]) == candidate
+        return
+
     if case.startswith(("video-", "picture-")):
         picture = case.startswith("picture")
         soft = case.endswith(("-soft", "-black"))
-        template = "color=black:s=584x600:r=4:d=2,drawgrid=w=24:h=24:t=4:c=white[bg];"
-        if case.endswith("-window"):
+        frame = "568x646" if case.endswith("-inset") else "584x600"
+        template = f"color=black:s={frame}:r=4:d=2,drawgrid=w=24:h=24:t=4:c=white[bg];"
+        if case.endswith("-inset"):
+            # The 16:9 inset spans about 85% of the width and 41% of the visible area.
+            content = "testsrc2=s=480x270:r=4:d=2,drawbox=c=gray@0.5:t=fill"
+            overlay = "[fg];[bg][fg]overlay=(W-w)/2:106"
+        elif case.endswith("-window"):
             # Straddle the lower grid line so every 3x3 cell includes some shared pattern.
             content = "testsrc2=s=584x272:r=4:d=2"
             overlay = "[fg];[bg][fg]overlay=0:228"
@@ -1253,12 +1281,12 @@ def test_unseen_page_number(tablet, capsys, unreadable):
     assert not logs() and not list(Path("process").glob("*"))
 
 
-@pytest.mark.parametrize("misses", [5, 6])
+@pytest.mark.parametrize("misses", [10, 11])
 def test_fine_cell_limit(tablet, capsys, misses):
     picture_post(tablet)
-    tablet.fine_cells[1] = [0.50] * (36 - misses) + [0.49] * misses
-    result = invoke(capsys, 0 if misses == 5 else 3)
-    if misses == 5:
+    tablet.fine_cells[1] = [0.50] * (81 - misses) + [0.49] * misses
+    result = invoke(capsys, 0 if misses == 10 else 3)
+    if misses == 10:
         assert result["status"] == "saved"
     else:
         assert (result["reason"], result["have"], result["need"]) == ("missing_pages", 2, 3)
