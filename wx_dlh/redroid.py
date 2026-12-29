@@ -433,7 +433,7 @@ def _detail_crop(w, h, x, y, grid=1):
     return filters
 
 
-def similarity(info, screen, *, video, at=None, grid=1, spare=0):
+def similarity(info, screen, *, video, start=None, grid=1, spare=0):
     """Compare exactly the same visible rectangle on both sides, excluding controls."""
     if min(info.width, info.height) <= 0:
         raise Stop("unsupported")
@@ -446,9 +446,9 @@ def similarity(info, screen, *, video, at=None, grid=1, spare=0):
     candidate = _detail_crop(w, bottom - top, 0, top - y, grid)
     reference = _detail_crop(w, bottom - top, x, top, grid)
     sync = "eof_action=repeat"
-    if at is not None:
+    if start is not None:
         if video:
-            seek = ["-ss", f"{max(0, at - 5):.6f}", "-t", "10"]
+            seek = ["-ss", f"{start:.6f}", "-t", "10"]
         clock = ",settb=1/1000,setpts=N"
         candidate += clock
         reference += f",loop=-1:{size}" + clock
@@ -485,12 +485,12 @@ def similarity(info, screen, *, video, at=None, grid=1, spare=0):
     if not scores or len(scores) != len(times) or len(scores) % size:
         raise Stop("tool_error")
     scores = [v if math.isfinite(v) else -math.inf for v in scores]
-    samples = (
+    samples = [
         (sorted(scores[i : i + size])[spare], float(times[i])) for i in range(0, len(scores), size)
-    )
+    ]
     # The first equal sample is closest to a held frame's timestamp.
-    best = max(samples, key=lambda pair: pair[0])
-    return best if math.isfinite(best[0]) else (0.0, 0.0)
+    score, at = max(samples, key=lambda pair: pair[0])
+    return (score, at, samples) if math.isfinite(score) else (0.0, 0.0, samples)
 
 
 @dataclass(frozen=True)
@@ -499,33 +499,62 @@ class Candidate:
     digest: str
 
 
-def match(screen, *, pictures=(), videos=(), unread_bar=False):
+def match(screen, *, pictures=(), videos=(), unread_bar=False, moments=None):
     scores = {}
     for candidates, video in ((pictures, False), (videos, True)):
         for item in candidates:
             if item.digest not in scores:
-                score, at = similarity(item.info, screen, video=video)
-                scores[item.digest] = score, item, at
+                score, at, samples = similarity(item.info, screen, video=video)
+                scores[item.digest] = score, item, at, samples
     ranked = sorted(scores.values(), key=lambda pair: pair[0], reverse=True)
     if not ranked or ranked[0][0] < 0.50:
         return None
-    best, winner, at = ranked[0]
+    best, winner, at, samples = ranked[0]
     if winner in pictures:
         if unread_bar:
             raise Stop("order_unconfirmed", "pictures")
-        if any(score >= 0.50 and item in videos for score, item, _ in ranked):
+        if any(score >= 0.50 and item in videos for score, item, *_ in ranked):
             raise Stop("multiple_candidates")
         if sum(c.digest == winner.digest for c in pictures) > 1:
             raise Stop("multiple_candidates", "pictures")
     if len(ranked) > 1 and best - ranked[1][0] < 0.10 - 1e-12:
         raise Stop("close_scores", "video" if winner in videos else "pictures")
+    start = round(max(0, at - 5), 6)
+    passed = []
     for grid, spare in ((3, 0), (9, 10)):
-        score, _ = similarity(
-            winner.info, screen, video=winner in videos, at=at, grid=grid, spare=spare
+        score, _, cells = similarity(
+            winner.info, screen, video=winner in videos, start=start, grid=grid, spare=spare
         )
         if score < 0.50:
             return None
+        passed.append({i for i, (value, _) in enumerate(cells) if value >= 0.50})
+    if moments is not None and winner in videos:
+        # setpts=N numbers the cells. Only the whole-frame pass retains video timestamps.
+        times = [t for _, t in samples if t >= start]
+        moments[screen] = [times[min(i, len(times) - 1)] for i in passed[0] & passed[1]]
     return winner
+
+
+def follows_clock(screens, moments, duration):
+    previous = None
+    kept = []
+    for screen, captured in screens.items():
+        times = moments.get(screen)
+        if not times:
+            if nearly_plain(screen):
+                continue
+            return False
+        if previous is not None:
+            gap = captured - previous
+            times = [
+                t
+                for t in times
+                if any(abs(math.remainder(t - p - gap, duration)) <= 0.6 + 1e-9 for p in kept)
+            ]
+            if not times:
+                return False
+        kept, previous = times, captured
+    return bool(kept)
 
 
 def filename(record):
@@ -846,9 +875,8 @@ def scan(args):
 
 def observe(args, temp):
     """Capture first, score later so decoding does not set the sampling interval."""
-    start = time.monotonic()
     count = 0
-    screens = []
+    screens = {}
     pages = {}
     suspect = False
     previous_page = None
@@ -856,7 +884,7 @@ def observe(args, temp):
         screen = temp / f"screen-{len(screens)}.png"
         captured = time.monotonic()
         screenshot(args, screen)
-        screens.append(screen)
+        screens[screen] = captured
         strip = bar_crop(screen)
         try:
             bar = read_bar(strip)
@@ -864,6 +892,7 @@ def observe(args, temp):
             suspect = True
             bar = None
         if len(screens) == 1:
+            start = captured
             listing = scan(args)
         if bar:
             if not listing or count and count != bar[0]:
@@ -880,7 +909,7 @@ def observe(args, temp):
         if count:
             if elapsed >= 7 * count + 4:
                 break
-        elif len(screens) > 1 and captured - start >= 4:
+        elif captured - start >= 8:
             break
         time.sleep(min(1, 7 * count + 4 - elapsed) if count else 1)
     if not listing or (not count and not listing["media_open"]):
@@ -1003,15 +1032,16 @@ def _save(args, temp):
             if any(match(screen, videos=videos) for screen in screens):
                 raise Stop("multiple_candidates")
             return publish(args, selected, video=False)
+        moments = {}
         matches = [
-            match(screen, pictures=pictures, videos=videos, unread_bar=unread_bar)
+            match(screen, pictures=pictures, videos=videos, unread_bar=unread_bar, moments=moments)
             for screen in screens
         ]
         winner = next((m for m in matches if m in videos), None)
         if winner:
             if any(m and m != winner for m in matches):
                 raise Stop("multiple_candidates")
-            if all(m or nearly_plain(s) for m, s in zip(matches, screens, strict=True)):
+            if follows_clock(screens, moments, winner.info.duration):
                 return publish(args, [winner], video=True)
         elif decode_error:
             raise decode_error

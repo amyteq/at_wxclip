@@ -96,7 +96,8 @@ class Tablet:
         self.cells = {}
         self.fine_cells = {}
         self.match_timeouts = []
-        self.best_time = 1.25
+        self.times = list(range(8))
+        self.best_time = 1
         self.on_screen = lambda index: None
         self.hevc = []
         self.tools_langs = "langs\nchi_sim\neng\n"
@@ -240,20 +241,28 @@ class Tablet:
                 if "untile=" in filters:
                     assert "corr=shortest=1,metadata=print:file=-" in filters
                     assert ("-ss" in argv) == ("-t" in argv) == (source.suffix == ".mp4")
+                    frames = len(self.times) if "-ss" in argv else 1
                     if "untile=9x9" in filters:
                         assert filters.count("untile=9x9,drawbox=0:0:1:1:0x888888:fill") == 2
-                        values = self.fine_cells.get(index, [0.50] * 81)
+                        values = self.fine_cells.get(index, [0.50] * 81 * frames)
                     else:
                         assert filters.count("untile=3x3,drawbox=0:0:1:1:0x979797:fill") == 2
-                        values = self.cells.get(index, [0.50] * 9)
+                        frame = (1 + self.screens[index]) % frames
+                        default = [0.49] * (9 * frames)
+                        default[9 * frame : 9 * (frame + 1)] = [0.50] * 9
+                        values = self.cells.get(index, default)
+                    times = [i / 1000 for i in range(len(values))]
                 else:
                     assert "corr=eof_action=repeat,metadata=print:file=-" in filters
                     assert filters.count("scale=108:142:flags=area,format=gray,convolution=") == 2
                     score = self.scores.get(source.read_bytes(), 0.90)
                     score = score[index] if isinstance(score, list) else score
-                    values = ("nan", score, score, 0.01)
+                    times = self.times
+                    peak = times.index(self.best_time)
+                    values = ["nan"] + [0.01] * (len(times) - 1)
+                    values[peak : peak + 2] = [score, score]
                 stdout = "".join(
-                    f"frame:{i} pts:{i} pts_time:{i * self.best_time}\nlavfi.corr.corr_avg={v}\n"
+                    f"frame:{i} pts:{i} pts_time:{times[i]}\nlavfi.corr.corr_avg={v}\n"
                     for i, v in enumerate(values)
                 )
                 return subprocess.CompletedProcess(argv, 0, stdout, "")
@@ -458,10 +467,95 @@ def test_match_current_video(tablet, capsys):
     assert len(tablet.transfers) == 4
 
 
+def video_moments(tablet, moments):
+    tablet.add()
+    tablet.on_screen = lambda n: tablet.sleep(1)
+    tablet.times = sorted(set(tablet.times).union(*moments))
+    for i, hits in enumerate(moments):
+        tablet.cells[i] = [0.50 if t in hits else 0.49 for t in tablet.times for _ in range(9)]
+
+
+def test_video_observation_spans_eight_seconds(tablet, capsys):
+    tablet.add()
+    tablet.on_screen = lambda n: tablet.sleep(2)
+    assert invoke(capsys)["status"] == "saved"
+    assert tablet.screens == [0, 3, 6, 9]
+
+
+@pytest.mark.parametrize("partials", [0, 1, 2])
+def test_disconnected_video_moments(tablet, capsys, partials):
+    # Each pair works in isolation, but the middle screenshot would need two different poses.
+    video_moments(tablet, [{0}, {2}, {1, 4}, {3}, {5}])
+    for i in range(partials):
+        tablet.add(f"partial-{i}", clip()[:-2])
+    result = invoke(capsys, 3 if partials == 1 else 4)
+    assert result["kind"] == "video"
+    assert result["reason"] == ("no_match", "size", "multiple_candidates")[partials]
+    if partials == 1:
+        assert (result["have"], result["need"], result["duration_s"]) == (
+            len(clip()) - 2,
+            len(clip()),
+            12.5,
+        )
+    assert len(tablet.transfers) == 1
+    assert not logs() and not list(Path("download").glob("*"))
+
+
+@pytest.mark.parametrize(
+    "moments,code",
+    [
+        ([{0}, {1.4, 2.6}, {5.2}, {6.6}, {1.123991}], 0),
+        ([{0}, {2.7}, {4.7}, {6.7}, {1.223991}], 4),
+        ([{0}, {1.3}, {3.3}, {5.3}, {7.3}], 4),
+        ([{3}] * 5, 4),
+        ([set(range(8))] * 5, 0),
+    ],
+    ids=["loop-at-limit", "too-fast", "too-slow", "paused", "still"],
+)
+def test_video_playback_clock(tablet, capsys, moments, code):
+    video_moments(tablet, moments)
+    result = invoke(capsys, code)
+    assert tablet.screens == [0, 2, 4, 6, 8]
+    if code:
+        assert result["reason"] == "no_match"
+        assert not logs() and not list(Path("download").glob("*"))
+    else:
+        assert result["status"] == "saved" and Path(result["path"]).read_bytes() == clip()
+
+
+def test_video_clock_skips_plain_screen(tablet, capsys):
+    video_moments(tablet, [{0}, set(), {5}, {6}, {0.523991}])
+    tablet.on_screen = lambda n: tablet.sleep([1, 2, 0, 1, 0][n - 1])
+    tablet.scores[clip()] = [0.9, 0.01, 0.9, 0.9, 0.9]
+    tablet.details[1] = bytes([128]) * (146 * 142)
+    assert invoke(capsys)["status"] == "saved"
+    assert tablet.screens == [0, 2, 5, 6, 8]
+
+
+def test_video_grids_need_same_frame(tablet, capsys):
+    video_moments(tablet, [{0, 2.25}, {2}, {4}, {6}, {0.523991}])
+    tablet.fine_cells[1] = [0.50 if t == 2.25 else 0.49 for t in tablet.times for _ in range(81)]
+    tablet.details[1] = bytes([124, 132]) * (146 * 142 // 2)
+    assert invoke(capsys, 4)["reason"] == "no_match"
+    assert not logs() and not list(Path("download").glob("*"))
+
+
+def test_video_last_frame_clamps_cell_index(tablet, capsys):
+    video_moments(tablet, [{1}, {3}, {5}, {7}, {1.523991}])
+    for cells, size in ((tablet.cells, 9), (tablet.fine_cells, 81)):
+        cells[3] = [0.49] * (len(tablet.times) * size) + [0.50] * size
+    assert invoke(capsys)["status"] == "saved"
+    assert tablet.screens == [0, 2, 4, 6, 8]
+
+
 @pytest.mark.parametrize("duration", [7.476009, 150, 1200])
 def test_video_sampling_rate(tablet, capsys, duration):
     tablet.add()
     tablet.best_time = 0.1 if duration < 10 else duration / 2
+    if duration < 10:
+        tablet.times.insert(1, tablet.best_time)
+    else:
+        tablet.times = [tablet.best_time + i for i in range(-5, 5)]
     tablet.cells[0] = [0.1] * 9 + [0.5] * 9 + [0.1] * 9
     tablet.tools.rules[0] = ("-show_streams", PROBE_OUTPUT.replace("7.476009", str(duration)))
     invoke(capsys)
@@ -477,11 +571,11 @@ def test_video_sampling_rate(tablet, capsys, duration):
             assert f"loop=-1:{size}," in cells[cells.index("-filter_complex") + 1]
 
 
-@pytest.mark.parametrize("clear", [0, 4])
+@pytest.mark.parametrize("clear", [0, 8])
 def test_one_clear_frame_confirms_video(tablet, capsys, clear):
     tablet.add()
-    tablet.scores[clip()] = [0.8 if i == clear else 0.02 for i in range(5)]
-    tablet.details = {i: bytes([128]) * (146 * 142) for i in range(5) if i != clear}
+    tablet.scores[clip()] = [0.8 if i == clear else 0.02 for i in range(9)]
+    tablet.details = {i: bytes([128]) * (146 * 142) for i in range(9) if i != clear}
     assert invoke(capsys)["kind"] == "video"
 
 
@@ -490,8 +584,8 @@ def test_shared_intro_does_not_confirm_video(tablet, capsys, partials):
     tablet.add()
     for i in range(partials):
         tablet.add(f"partial-{i}", clip()[:-2])
-    tablet.scores[clip()] = [0.9, 0.06, 0.04, 0.05, 0.02]
-    tablet.details = {i: bytes([124, 132]) * (146 * 142 // 2) for i in range(1, 5)}
+    tablet.scores[clip()] = [0.9, 0.06, 0.04, 0.05, 0.02] + [0.02] * 4
+    tablet.details = {i: bytes([124, 132]) * (146 * 142 // 2) for i in range(1, 9)}
     result = invoke(capsys, 3 if partials == 1 else 4)
     assert result["kind"] == "video"
     assert result["reason"] == ("no_match", "size", "multiple_candidates")[partials]
@@ -522,8 +616,8 @@ def test_unconfirmed_video_reason(tablet, capsys, case, partials):
     tablet.add()
     for i in range(partials):
         tablet.add(f"partial-{i}", clip()[:-2])
-    tablet.scores[clip()] = [0.9] * 4 + [0.05]
-    tablet.details[4] = bytes([124, 132]) * (146 * 142 // 2)
+    tablet.scores[clip()] = [0.9] * 8 + [0.05]
+    tablet.details[8] = bytes([124, 132]) * (146 * 142 // 2)
     if case == "old":
         tablet.picture(1).write_bytes(b"RIFF")
     else:
@@ -539,7 +633,7 @@ def test_unconfirmed_video_reason(tablet, capsys, case, partials):
 @pytest.mark.parametrize("delta,code", [(1, 0), (2, 4)])
 def test_unmatched_frame_detail_limit(tablet, capsys, delta, code):
     tablet.add()
-    tablet.scores[clip()] = [0.8, 0.02, 0.8, 0.8, 0.02]
+    tablet.scores[clip()] = [0.8, 0.02, 0.8, 0.8, 0.02] + [0.8] * 4
     tablet.details[1] = bytes([128]) * (146 * 142)
     # Standard deviations of 0.83 and 1.12 around the one-level cutoff.
     tablet.details[4] = bytes([127, 129, 128 - delta, 128]) * (146 * 142 // 4)
@@ -554,8 +648,8 @@ def test_unmatched_frame_detail_limit(tablet, capsys, delta, code):
 def test_conflicting_screens_do_not_save_preload(tablet, capsys, other):
     tablet.add()
     second = tablet.add("preload", clip(b"other")) if other == "video" else tablet.picture(1)
-    tablet.scores[clip()] = [0.9, 0.1, 0.1, 0.1, 0.1]
-    tablet.scores[second.read_bytes()] = [0.1, 0.1, 0.1, 0.1, 0.9]
+    tablet.scores[clip()] = [0.9] + [0.1] * 8
+    tablet.scores[second.read_bytes()] = [0.1] * 8 + [0.9]
     assert invoke(capsys, 4)["reason"] == "multiple_candidates"
     assert not logs() and not list(Path("download").glob("*"))
 
@@ -740,6 +834,7 @@ def test_redroid_conflict_and_failed_log(tablet, capsys, monkeypatch, error):
     "case",
     [
         "motion",
+        "timestamp",
         "letterbox",
         "white",
         "black",
@@ -781,6 +876,14 @@ def test_redroid_real_ssim(tmp_path, case):
         return path, screen
 
     overlay = "[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2"
+    if case == "timestamp":
+        video, screen = render("moving", "testsrc2=s=584x600:r=4:d=8", at="6.25")
+        candidate = redroid.Candidate(media.probe(video), "video")
+        moments = {}
+        assert redroid.match(screen, videos=[candidate], moments=moments) == candidate
+        assert 6.25 in moments[screen]
+        return
+
     if case == "fast-motion":
         source = (
             "color=black:s=584x600:r=30:d=2,drawgrid=w=24:h=24:t=4:c=white[bg];"
@@ -809,7 +912,7 @@ def test_redroid_real_ssim(tmp_path, case):
         video, _ = render("moving", source)
         _, screen = render("reference", background + dot, picture=True)
         candidate = redroid.Candidate(media.probe(video), "video")
-        _, at = redroid.similarity(candidate.info, screen, video=True)
+        _, at, _ = redroid.similarity(candidate.info, screen, video=True)
         assert 0.2 < 4 - at <= 5
         assert redroid.match(screen, videos=[candidate]) == candidate
         return
@@ -897,7 +1000,7 @@ def test_redroid_real_ssim(tmp_path, case):
                 source += f",drawbox={box}:{ink}:fill"
     video, screen = render("clip", source)
     info = media.probe(video)
-    score, _ = redroid.similarity(info, screen, video=True)
+    score, _, _ = redroid.similarity(info, screen, video=True)
     assert redroid.nearly_plain(screen) == (case == "blank")
     if case == "blank":
         assert score < 0.50
@@ -947,6 +1050,7 @@ def test_redroid_real_ssim(tmp_path, case):
         "valid",
         "parent",
         "symlink",
+        "hardlink",
         "swap",
         "directory",
         "fifo",
@@ -969,6 +1073,11 @@ def test_vm_reader_scope(tablet, case, monkeypatch):
         item = tablet.video / "secret"
     elif case == "symlink":
         item.symlink_to(sentinel)
+    elif case == "hardlink":
+        item = tablet.add("private-name")
+        token = scan(tablet)["videos"][0]["token"]
+        (sentinel.parent / "second").hardlink_to(item)
+        assert item.stat().st_nlink == 2
     elif case == "directory":
         item.mkdir()
     elif case == "fifo":
@@ -1055,6 +1164,10 @@ def test_vm_reader_scope(tablet, case, monkeypatch):
             assert result["videos"] == result["pictures"] == []
         else:
             assert code != 0 and not out and not opened
+            if case == "hardlink":
+                assert code == 21
+                assert tablet.execute(script, ["-", "tablet", token]) == (21, b"")
+                assert not opened
     assert not writes
     assert sentinel.stat().st_ino not in opened + inspected
     if case == "swap":
@@ -1159,6 +1272,15 @@ def test_picture_post_without_open_media(tablet, capsys):
     assert result["status"] == "saved"
     for page, original in enumerate(originals, 1):
         assert (Path(result["path"]) / f"page-{page:03d}.png").read_bytes() == original.read_bytes()
+
+
+def test_picture_post_competing_video(tablet, capsys):
+    picture_post(tablet)
+    tablet.add()
+    tablet.scores[clip()] = [0.1, 0.9, 0.1]
+    assert invoke(capsys, 4)["reason"] == "multiple_candidates"
+    assert not logs() and not list(Path("process").glob("*"))
+    assert not list(Path("download").glob("*"))
 
 
 def test_picture_post_order(tablet, capsys):
@@ -1313,7 +1435,7 @@ def test_picture_cell_mismatch(tablet, capsys, pages):
 def test_single_picture_without_bar(tablet, capsys, case):
     tablet.picture(1)
     tablet.picture(2)
-    picture_scores(tablet, [1] * 4 + [2 if case == "changed" else 1])
+    picture_scores(tablet, [1] * 8 + [2 if case == "changed" else 1])
     if case == "video":
         tablet.add()
     elif case == "language":
@@ -1322,7 +1444,7 @@ def test_single_picture_without_bar(tablet, capsys, case):
         tablet.alter = lambda data: data[:-1]
     if case == "single":
         result = invoke(capsys)
-        assert result["kind"] == "pictures" and tablet.screens[-1] - tablet.screens[0] >= 4
+        assert result["kind"] == "pictures" and tablet.screens[-1] - tablet.screens[0] >= 8
         assert (Path(result["path"]) / "page-001.png").read_bytes() == PNG + b"\1"
     else:
         invoke(capsys, 1 if case in {"language", "corrupt"} else 4)
@@ -1565,7 +1687,7 @@ def test_redroid_reversed_progress_bar(tablet, capsys):
 def test_redroid_single_image_late_video_match(tablet, capsys):
     tablet.picture(1)
     tablet.add()
-    tablet.scores[clip()] = [0.11, 0.15, 0.17, 0.20, 0.80]
+    tablet.scores[clip()] = [0.11, 0.15, 0.17] + [0.20] * 5 + [0.80]
     assert invoke(capsys, 4)["reason"] == "multiple_candidates"
     assert not logs()
 
