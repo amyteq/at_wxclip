@@ -29,6 +29,11 @@ def card_date(value: str) -> str:
     return date.fromisoformat(value).isoformat()
 
 
+def utf8(value: str) -> str:
+    value.encode("utf-8")
+    return value
+
+
 def target(value: str) -> str:
     if ".." in value or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", value):
         raise argparse.ArgumentTypeError("invalid target")
@@ -190,14 +195,24 @@ def _vm_reader(tablet, request, output):
         item = dict(token=token, size=st.st_size, mtime_ns=st.st_mtime_ns)
         if folder == "image" and request == "scan":
             return item
+
+        def check(current, allow_growth):
+            if version(folder, name, current) != token and not (
+                allow_growth and os.path.samestat(st, current) and current.st_size >= st.st_size
+            ):
+                raise SystemExit(22)
+
         fd = os.open(name, flags, dir_fd=parent)
         try:
-            if version(folder, name, os.fstat(fd)) != token:
-                raise SystemExit(22)
+            check(os.fstat(fd), request == "scan")
             if folder == "video":
                 item.update(progress(fd, st.st_size))
+                item["identity"] = hashlib.sha256(
+                    ascii((st.st_dev, st.st_ino)).encode()
+                ).hexdigest()
+            partial = folder == "video" and item["have"] < item["need"]
             if request == token:
-                if folder == "video" and item["have"] < item["need"]:
+                if partial:
                     raise SystemExit(22)
                 digest = hashlib.sha256()
                 remaining = st.st_size
@@ -211,11 +226,9 @@ def _vm_reader(tablet, request, output):
             # Rewalk from the mount as well as checking the still-open descriptor.
             with directory(folder) as current:
                 after = os.stat(name, dir_fd=current, follow_symlinks=False)
-                if (
-                    version(folder, name, after) != token
-                    or version(folder, name, os.fstat(fd)) != token
-                ):
-                    raise SystemExit(22)
+                # Only an incomplete scan can report the prefix at the original size.
+                check(after, partial)
+                check(os.fstat(fd), partial)
             if request == token:
                 output.write(digest.digest())
             return item
@@ -401,18 +414,23 @@ def similarity(info, screen, *, video):
     w, h = round(info.width * scale), round(info.height * scale)
     x, y = 584 - w // 2, 888 - h // 2
     top, bottom = max(240, y), min(1380, y + h)
-    width, height = round(w / 4), round((bottom - top) / 4)
+    width, height = round(w / 8), round((bottom - top) / 8)
     if min(width, height) < 8:
         raise Stop("unsupported")
 
     def crop(left, upper):
-        return f"crop={w}:{bottom - top}:{left}:{upper}:exact=1,scale={width}:{height},format=gray"
+        # Horizontal second differences remove flat backgrounds and horizontal bar edges.
+        return (
+            f"crop={w}:{bottom - top}:{left}:{upper}:exact=1,"
+            f"scale={width}:{height}:flags=area,format=gray,"
+            "convolution=0m='0 0 0 -1 2 -1 0 0 0':0rdiv=0.5:0bias=128"
+        )
 
     # Two frames a second miss the moment of the screenshot in a short, fast clip.
     fps = f"fps={max(2, min(30, 1800 / info.duration)):g}," if video else ""
     filters = (
         f"[0:v:0]{fps}scale={w}:{h},{crop(0, top - y)}[c];"
-        f"[1:v:0]{crop(x, top)}[s];[c][s]ssim=f=-:eof_action=repeat"
+        f"[1:v:0]{crop(x, top)}[s];[c][s]corr=eof_action=repeat,metadata=print:file=-"
     )
     stdout = media.run_tool(
         "ffmpeg",
@@ -435,11 +453,10 @@ def similarity(info, screen, *, video):
         run=text_run,
         timeout=180,
     )
-    scores = [float(v) for v in re.findall(r"\bAll:([^\s]+)", stdout)]
-    best = max((v for v in scores if math.isfinite(v)), default=None)
-    if best is None:
+    scores = [float(v) for v in re.findall(r"^lavfi\.corr\.corr_avg=(\S+)", stdout, re.M)]
+    if not scores:
         raise Stop("tool_error")
-    return best
+    return max((v for v in scores if math.isfinite(v)), default=0.0)
 
 
 @dataclass(frozen=True)
@@ -449,19 +466,25 @@ class Candidate:
     mtime_ns: int
 
 
-def match(candidates, screen, *, video):
+def match(screen, *, pictures=(), videos=(), unread_bar=False):
     scores = {}
-    for item in candidates:
-        if item.digest not in scores:
-            scores[item.digest] = similarity(item.info, screen, video=video), item
+    for candidates, video in ((pictures, False), (videos, True)):
+        for item in candidates:
+            if item.digest not in scores:
+                scores[item.digest] = similarity(item.info, screen, video=video), item
     ranked = sorted(scores.values(), key=lambda pair: pair[0], reverse=True)
     if not ranked or ranked[0][0] < 0.50:
         return None
-    if len(ranked) > 1 and ranked[0][0] - ranked[1][0] < 0.10 - 1e-12:
-        raise Stop("close_scores", "video" if video else "pictures")
-    winner = ranked[0][1]
-    if not video and sum(c.digest == winner.digest for c in candidates) > 1:
-        raise Stop("multiple_candidates", "pictures")
+    best, winner = ranked[0]
+    if winner in pictures:
+        if unread_bar:
+            raise Stop("order_unconfirmed", "pictures")
+        if any(score >= 0.50 and item in videos for score, item in ranked):
+            raise Stop("multiple_candidates")
+        if sum(c.digest == winner.digest for c in pictures) > 1:
+            raise Stop("multiple_candidates", "pictures")
+    if len(ranked) > 1 and best - ranked[1][0] < 0.10 - 1e-12:
+        raise Stop("close_scores", "video" if winner in videos else "pictures")
     return winner
 
 
@@ -633,9 +656,11 @@ def publish(args, selected, *, video):
     staged.rename(path)
     try:
         log.append(row)
-    except OSError:
+    except BaseException as exc:
         path.rename(staged)
-        raise
+        if not isinstance(exc, Exception):
+            raise
+        raise Stop("tool_error") from exc
     return dict(
         status="saved", kind=kind, path=str(path), sha256=digest, duration_s=row["duration_s"]
     )
@@ -756,7 +781,8 @@ def scan(args):
             ):
                 raise Stop("tool_error")
             if key == "videos" and (
-                not all(type(item.get(k)) is int for k in ("need", "have"))
+                not is_digest(item.get("identity"))
+                or not all(type(item.get(k)) is int for k in ("need", "have"))
                 or item.get("reason") not in ("hole", "size")
                 or "duration_s" not in item
             ):
@@ -815,8 +841,13 @@ def observe(args, temp):
         }:
             raise Stop("source_changed", "pictures")
         listing["pictures"] = latest["pictures"]
-        tokens = {v["token"] for v in listing["videos"]}
-        listing["videos"].extend(v for v in latest["videos"] if v["token"] not in tokens)
+        videos = {v["identity"]: v for v in listing["videos"]}
+        for item in latest["videos"]:
+            previous = videos.get(item["identity"])
+            # Keep the original transfer token once a video is complete.
+            if not previous or previous["have"] < previous["need"]:
+                videos[item["identity"]] = item
+        listing["videos"] = list(videos.values())
     return listing, screens, count, pages, suspect and not count
 
 
@@ -852,27 +883,31 @@ def decode_image(source, png):
         raise Stop("unsupported", "pictures")
 
 
-def picture_candidates(args, items, directory):
+def picture_candidates(args, items, directory, *, strict):
     pictures = []
+    error = None
     for i, item in enumerate(sorted(items, key=lambda p: p["mtime_ns"])):
         raw = directory / f"{i}.raw"
         digest = receive(args, item, raw)
         png = directory / f"{i}.png"
-        decode_image(raw, png)
-        pictures.append(Candidate(media.probe(png, run=text_run), digest, item["mtime_ns"]))
-    return pictures
+        try:
+            decode_image(raw, png)
+            pictures.append(Candidate(media.probe(png, run=text_run), digest, item["mtime_ns"]))
+        except (Stop, media.MediaError) as exc:
+            if strict:
+                raise
+            error = exc
+    return pictures, error
 
 
 def choose_pages(pictures, count, pages):
     chosen = []
     for number in sorted(pages):
-        matches = [match(pictures, screen, video=False) for screen in pages[number]]
+        matches = [match(screen, pictures=pictures) for screen in pages[number]]
         page = matches[0]
         if any(m != page for m in matches):
             raise Stop("order_unconfirmed", "pictures")
         if page is None:
-            if len(pictures) >= count:
-                raise Stop("order_unconfirmed", "pictures")
             continue
         if (chosen and page.mtime_ns <= chosen[-1].mtime_ns) or sum(
             c.mtime_ns == page.mtime_ns for c in pictures
@@ -880,29 +915,22 @@ def choose_pages(pictures, count, pages):
             raise Stop("order_unconfirmed", "pictures")
         chosen.append(page)
     if len(chosen) < count:
-        if len(pictures) >= count:
-            raise Stop("order_unconfirmed", "pictures")
         raise Stop("missing_pages", "pictures", have=len(chosen), need=count)
     return chosen
 
 
 def _save(args, temp):
-    # An unreadable bar may be a video's own progress line over text, or a picture post on
-    # a busy background: a video may still match, one picture must not pass for the post.
     listing, screens, count, pages, unread_bar = observe(args, temp)
     with ExitStack() as stack:
-        selected = []
-        if count or (listing["pictures"] and not unread_bar):
+        pictures = []
+        decode_error = None
+        if listing["pictures"]:
             directory = staging(stack, args.settings.process_dir)
-            pictures = picture_candidates(args, listing["pictures"], directory)
-            if count:
-                selected = choose_pages(pictures, count, pages)
-            else:
-                matches = [match(pictures, screen, video=False) for screen in screens]
-                if any(matches):
-                    if any(item != matches[0] for item in matches):
-                        raise Stop("order_unconfirmed", "pictures")
-                    selected = [matches[0]]
+            pictures, decode_error = picture_candidates(
+                args, listing["pictures"], directory, strict=bool(count) or not listing["videos"]
+            )
+        if count:
+            selected = choose_pages(pictures, count, pages)
         videos = []
         partial = []
         for index, item in enumerate(listing["videos"]):
@@ -917,13 +945,28 @@ def _save(args, temp):
             if not math.isfinite(info.duration) or info.duration <= 0:
                 raise Stop("unsupported", "video")
             videos.append(Candidate(info, digest, item["mtime_ns"]))
-        if selected:
-            if any(match(videos, screen, video=True) for screen in screens):
+        if count:
+            if any(match(screen, videos=videos) for screen in screens):
                 raise Stop("multiple_candidates")
             return publish(args, selected, video=False)
-        winner = match(videos, screens[0], video=True)
+        # On the same card even the first frame may be dark; all confirmed frames must agree.
+        matches = [
+            match(screen, pictures=pictures, videos=videos, unread_bar=unread_bar)
+            for screen in screens
+        ]
+        winner = next((m for m in matches if m in videos), None)
         if winner:
+            if any(m and m != winner for m in matches):
+                raise Stop("multiple_candidates")
             return publish(args, [winner], video=True)
+        if decode_error:
+            raise decode_error
+        if any(matches):
+            if any(item != matches[0] for item in matches):
+                raise Stop("order_unconfirmed", "pictures")
+            if partial:
+                raise Stop("multiple_candidates")
+            return publish(args, [matches[0]], video=False)
         if len(partial) == 1:
             v = partial[0]
             raise Stop(

@@ -243,8 +243,8 @@ def build_parser(defaults: Settings | None = None) -> argparse.ArgumentParser:
         "redroid-save", help="save the current playable Redroid card", allow_abbrev=False
     )
     save.add_argument("--card-date", required=True, type=redroid.card_date, metavar="YYYY-MM-DD")
-    save.add_argument("--title", default="")
-    save.add_argument("--author", default="")
+    save.add_argument("--title", type=redroid.utf8, default="")
+    save.add_argument("--author", type=redroid.utf8, default="")
     save.add_argument("--vm", type=redroid.target, default="redroid-m5-rebuild")
     save.add_argument("--tablet", type=redroid.target, default="redroid-wechat-galaxy")
     save.add_argument("--serial", type=redroid.serial, default="127.0.0.1:15557")

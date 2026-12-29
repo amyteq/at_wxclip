@@ -259,7 +259,9 @@ class Dashboard:
                     "sha256": row["sha256"],
                     "size": size,
                     "human_size": human_size(size),
-                    "modified": row["saved_at"],
+                    "modified": datetime.fromisoformat(row["saved_at"]).isoformat(
+                        timespec="seconds"
+                    ),
                     "partial": False,
                 }
             )
@@ -316,10 +318,7 @@ class Dashboard:
 
     def _picture_files(self, row: dict) -> tuple[list[Path], Path]:
         """Only canonical, registered page names and the transcript, never a supplied path."""
-        root = self.settings.process_dir
-        if root.is_symlink():
-            raise FileNotFoundError
-        root = root.resolve(strict=True)
+        root = self.settings.process_dir.resolve(strict=True)
         directory = root / row["name"]
         if (
             directory.is_symlink()

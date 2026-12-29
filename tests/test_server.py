@@ -994,7 +994,7 @@ def redroid_feed(settings, dashboard):
         source="Redroid",
         card_date="2024-02-29",
         author="<作者>",
-        saved_at="2025-12-01T12:00:00+00:00",
+        saved_at="2025-12-01T12:00:00.835295+00:00",
     )
     digest = hashlib.sha256(MP4_HEAD).hexdigest()
     video = dict(
@@ -1050,11 +1050,13 @@ def test_redroid_dashboard_mixed(redroid_feed):
     for expected in [video, pictures]:
         row = rows[expected["kind"]]
         assert "url" not in row and "decode_key" not in row
+        assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+00:00", row["modified"])
         for field in ["title", "author", "card_date", "duration_s", "source"]:
             assert row[field] == expected[field]
         with pytest.raises(LookupError):
             dashboard.start_download(row["name"])
     assert rows["pictures"]["page_count"] == 2
+    assert rows["pictures"]["modified"] == "2025-12-01T12:00:00+00:00"
     code, headers, body = offline_get(dashboard, "/files/" + video["name"], {"range": "bytes=4-7"})
     assert (code, body, headers["content-range"]) == (206, b"ftyp", "bytes 4-7/12")
     prefix = "/pictures/" + pictures["sha256"] + "/"
@@ -1067,9 +1069,15 @@ def test_redroid_dashboard_mixed(redroid_feed):
     assert [row["kind"] for row in dashboard.downloads()] == ["pictures"]
 
 
-def test_redroid_dashboard_paths(redroid_feed):
+@pytest.mark.parametrize("linked_root", [False, True])
+def test_redroid_dashboard_paths(redroid_feed, linked_root):
     dashboard, log, video, pictures, directory = redroid_feed
+    if linked_root:
+        root = directory.parent
+        external = root.rename(root.with_name("external"))
+        root.symlink_to(external, target_is_directory=True)
     log.append(pictures)
+    assert any(row["kind"] == "pictures" for row in dashboard.downloads())
     prefix = "/pictures/" + pictures["sha256"] + "/"
     assert offline_get(dashboard, prefix + "1")[0] == 200
     for tail in (
