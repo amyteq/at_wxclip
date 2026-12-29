@@ -93,6 +93,7 @@ class Tablet:
         self.details = {}
         self.scores = {}
         self.cells = {}
+        self.match_timeouts = []
         self.best_time = 1.25
         self.on_screen = lambda index: None
         self.hevc = []
@@ -227,6 +228,7 @@ class Tablet:
                 Path(argv[-1]).write_bytes(PNG + raw[-1:])
                 return subprocess.CompletedProcess(argv, 0, "", "")
             if "-filter_complex" in argv:
+                self.match_timeouts.append(kw["timeout"])
                 assert kw["stdin"] == subprocess.DEVNULL and "-nostdin" in argv
                 filters = argv[argv.index("-filter_complex") + 1]
                 source = Path(argv[argv.index("-i") + 1])
@@ -455,6 +457,7 @@ def test_video_sampling_rate(tablet, capsys, duration):
     invoke(capsys)
     calls = [a for a in tablet.calls if "-filter_complex" in a]
     assert len(calls) == 2 * len(tablet.screens)
+    assert tablet.match_timeouts == [max(180, duration)] * len(calls)
     for whole, cells in zip(calls[::2], calls[1::2], strict=True):
         assert "-ss" not in whole and "-t" not in whole
         assert "-r" not in whole and "-r" not in cells

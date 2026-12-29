@@ -471,7 +471,7 @@ def similarity(info, screen, *, video, at=None):
             "-",
         ],
         run=text_run,
-        timeout=180,
+        timeout=max(180, info.duration) if video else 180,
     )
     scores = [float(v) for v in re.findall(r"^lavfi\.corr\.corr_avg=(\S+)", stdout, re.M)]
     times = re.findall(r"^frame:.*pts_time:(\S+)", stdout, re.M)
