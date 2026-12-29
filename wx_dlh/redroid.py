@@ -911,7 +911,7 @@ def _bar_progress(segments, *, complete):
     if not re.fullmatch("P*M?U*", states.replace("?", "")):
         raise Stop("order_unconfirmed", "pictures")
     for i, ink in enumerate(segments):
-        if re.search(r"P\?{8,}U", ink):
+        if (states[i] == "M" or "M" not in states) and re.search(r"P\?{8,}U", ink):
             if (i and states[i - 1] != "P") or (i + 1 < len(states) and states[i + 1] != "U"):
                 raise Stop("order_unconfirmed", "pictures")
             if states[i] in "PU":

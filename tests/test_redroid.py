@@ -1496,6 +1496,15 @@ def test_bar_ignores_stray_edge_column(x, value):
     assert redroid.read_bar(crossed(strip, 90, 310), count=13) == (13, 7)
 
 
+@pytest.mark.parametrize("start,x,value", [(230, 238, 116), (840, 839, 157)])
+@pytest.mark.parametrize("count", [0, 13])
+def test_stroke_on_another_segment(start, x, value, count):
+    strip = cover(bar(13, 7, 0.5), x, x + 1, value)
+    if count:
+        strip = cover(strip, 400, 460, 131)  # Hide a gap so the previous count is needed.
+    assert redroid.read_bar(crossed(strip, start, start + 8), count=count) == (13, 7)
+
+
 def test_bar_uses_best_progress_split():
     # Three misplaced columns fit the tolerance, four make the segment unknown.
     strip = bar(13, 7)
@@ -1669,17 +1678,19 @@ def test_bar_over_card_borders(count, parts, gap):
         redroid.read_bar(strip)
 
 
-def test_near_white_cards_cannot_confirm_two_pages():
-    # Two cards with a one-pixel bottom border. Unplayed ink rounds to the card colour.
+@pytest.mark.parametrize("border", [1, 2])
+def test_near_white_cards_cannot_confirm_two_pages(border):
+    # Unplayed ink rounds to the card colour. The bottom border lowers the background mean.
     strip = bytearray([246]) * (1168 * 25)
     ink = bar(10, 3, 0.5)
     cards = bar(2, 1)
     for x in range(1168):
         if cards[11 * 1168 + x] != 100:
-            for y in range(9, 15):
+            for y in range(9, 16 - border):
                 index = y * 1168 + x
                 strip[index] = 252 if ink[index] == 157 else 251
-            strip[15 * 1168 + x] = 250
+            for y in range(16 - border, 16):
+                strip[y * 1168 + x] = 250
     with pytest.raises(redroid.Stop, match="order_unconfirmed"):
         redroid.read_bar(strip)
 
