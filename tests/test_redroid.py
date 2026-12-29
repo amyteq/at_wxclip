@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import os
+import random
 import shutil
 import struct
 import subprocess
@@ -1431,7 +1432,7 @@ def test_bar_skips_page_edges():
         assert redroid.read_bar(bar(13, 7, fraction)) == (13, None)
 
 
-@pytest.mark.parametrize("background", [0, 100, 170])
+@pytest.mark.parametrize("background", [0, 100, 170, 235, 247, 249])
 def test_bar_brightness_follows_background(background):
     # Levels measured on the tablet: 37 % of the way to white when played, 10 % when not.
     levels = {100: background, 157: 0.37, 116: 0.10}
@@ -1440,6 +1441,13 @@ def test_bar_brightness_follows_background(background):
         for v in map(levels.get, bar(6, 3))
     )
     assert redroid.read_bar(strip) == (6, 3)
+
+
+@pytest.mark.parametrize("base,seed", [(247, 24), (250, 2)])
+def test_bright_picture_noise_is_not_a_bar(base, seed):
+    rng = random.Random(seed)
+    strip = bytes(rng.randint(base - 3, base + 3) for _ in range(1168 * 25))
+    assert redroid.read_bar(strip) is None
 
 
 @pytest.mark.parametrize(
@@ -1600,6 +1608,51 @@ def test_bar_two_or_four():
     ambiguous = cover(cover(strip, 296, 309, 131), 860, 873, 131)
     with pytest.raises(redroid.Stop, match="order_unconfirmed"):
         redroid.read_bar(ambiguous)
+
+
+@pytest.mark.parametrize(
+    "count,parts,gap",
+    [
+        (4, 2, 13),
+        (6, 2, 13),
+        (6, 3, 13),
+        (8, 2, 13),
+        (8, 4, 13),
+        (18, 2, 13),
+        (32, 16, 13),
+        (36, 18, 11),
+    ],
+)
+def test_bar_over_card_borders(count, parts, gap):
+    # A light line brightens both the gaps and the segments between card boundaries.
+    line = {100: 109, 116: 124, 157: 163}
+    strip = bytes(
+        line[v] if edge != 100 else v
+        for v, edge in zip(bar(count, 2, gap=gap), bar(parts, 1, gap=gap), strict=True)
+    )
+    with pytest.raises(redroid.Stop, match="order_unconfirmed"):
+        redroid.read_bar(strip)
+
+
+def test_one_continuous_gap_cannot_rule_out_four_pages():
+    strip = cover(cover(bar(4, 2), 296, 309, 157), 860, 873, 109)
+    with pytest.raises(redroid.Stop, match="order_unconfirmed"):
+        redroid.read_bar(strip)
+
+
+@pytest.mark.parametrize("count,page,fraction", [(16, 15, 0.5), (13, 5, 0.25)])
+def test_shadow_is_not_a_progress_split(count, page, fraction):
+    strip = bytearray(bar(count, page, fraction))
+    for index, ink in enumerate(strip):
+        y, x = divmod(index, 1168)
+        base = 35 + abs(x % 332 - 166) + (7 * x + 5 * y) % 15
+        if count == 16 and 11 <= y <= 13 and not 576 <= x < 592:
+            base = 75
+        if count == 13 and y in (12, 13) and all(abs(x - c) >= 8 for c in (302, 584, 866)):
+            base = round(base * 0.82)
+        strip[index] = round(base + {100: 0, 157: 0.37, 116: 0.10}[ink] * (255 - base))
+    with pytest.raises(redroid.Stop, match="order_unconfirmed"):
+        redroid.read_bar(strip, count=count)
 
 
 @pytest.mark.parametrize("gap", [11, 16])
@@ -2014,6 +2067,32 @@ def test_single_picture_without_bar(tablet, capsys, case):
         assert not logs() and not list(Path("process").glob("*"))
 
 
+@pytest.mark.parametrize("args", [(), FILTER])
+@pytest.mark.parametrize("later", [0, 2])
+def test_decode_error_precedes_picture_conflict(tablet, capsys, args, later):
+    tablet.add("partial", clip()[:-1])
+    tablet.picture(1)
+    tablet.picture(2)
+    broken = tablet.picture(3)
+    broken.write_bytes(b"RIFF")
+    stamp(broken, OPENED - 1)
+    picture_scores(tablet, [1] * 3 + [later] * 6)
+    assert invoke(capsys, 1, *args)["reason"] == "unsupported"
+    assert len(tablet.transfers) == 3
+    assert not logs() and not list(Path("process").glob("*"))
+
+
+def test_late_video_conflict_precedes_decode_error(tablet, capsys):
+    tablet.add()
+    tablet.picture(1)
+    tablet.picture(2)
+    tablet.picture(3).write_bytes(b"RIFF")
+    picture_scores(tablet, [1, 2] + [0] * 7)
+    tablet.scores[clip()] = [0.1, 0.1] + [0.9] * 7
+    assert invoke(capsys, 4)["reason"] == "multiple_candidates"
+    assert not logs()
+
+
 def test_picture_bar_retry(tablet, capsys):
     picture_post(tablet)
     tablet.frames.insert(0, bytes(1168 * 25))
@@ -2056,6 +2135,38 @@ def test_picture_page_change_is_skipped(tablet, capsys):
     tablet.frames.insert(1, bar(3, 2, 1))
     picture_scores(tablet, (2, 0, 3, 1))
     assert invoke(capsys)["kind"] == "pictures"
+
+
+@pytest.mark.parametrize("order", [(1, 0, 3, 4, 1, 2), (4, 0, 0, 3, 4, 1, 2), (1, 0, 3, 4) * 9])
+def test_skipped_page_on_next_loop(tablet, capsys, order):
+    originals = [tablet.picture(i).read_bytes() for i in range(1, 5)]
+    tablet.frames = [bar(4, p) if p else unreadable_bar() for p in order]
+    picture_scores(tablet, order)
+    if 2 not in order:
+        assert invoke(capsys, 4)["reason"] == "order_unconfirmed"
+        assert tablet.screens[-1] == 7 * 4 + 4
+        assert not logs() and not list(Path("process").glob("*"))
+        return
+    result = invoke(capsys)
+    digest = hashlib.sha256(b"".join(hashlib.sha256(p).digest() for p in originals)).hexdigest()
+    assert result["status"] == "saved" and result["sha256"] == digest == logs()[0]["sha256"]
+    assert [p.read_bytes() for p in sorted(Path(result["path"]).glob("*.png"))] == originals
+    assert len(tablet.screens) == len(order)
+
+
+@pytest.mark.parametrize(
+    "order",
+    [(1, 3), (1, 0, 4), (1, None, 3), (1, 0, 2, 4), (1, 0, 1, 3), (3, 2)],
+)
+def test_skip_needs_one_suspect_per_page(tablet, capsys, order):
+    tablet.picture(1)
+    frames = {p: bar(4, p) for p in range(1, 5)}
+    frames[None] = bar(4, 1, 1)
+    frames[0] = unreadable_bar()
+    tablet.frames = [frames[p] for p in order]
+    assert invoke(capsys, 4)["reason"] == "order_unconfirmed"
+    assert len(tablet.screens) == len(order)
+    assert not logs() and not tablet.transfers
 
 
 def test_bar_without_root(tablet, capsys):
@@ -2167,11 +2278,28 @@ def test_redroid_private_files(tablet, capsys):
         assert not path.stat().st_mode & 0o077
 
 
-def test_redroid_repeated_page_contradiction(tablet, capsys):
+@pytest.mark.parametrize("second", [2, 4])
+def test_redroid_repeated_page_contradiction(tablet, capsys, second):
     picture_post(tablet, order=(1, 1, 2, 3))
-    picture_scores(tablet, (1, 2, 2, 3))
+    tablet.picture(4)
+    picture_scores(tablet, (1, second, 2, 3))
     assert invoke(capsys, 4)["reason"] == "order_unconfirmed"
-    assert not logs()
+    assert not logs() and not list(Path("process").glob("*"))
+
+
+def test_page_conflict_releases_queued_matches():
+    cancelled = Event()
+
+    def pending(compare, screens):
+        try:
+            yield from (1, 2, 3)
+        finally:
+            cancelled.set()
+
+    with pytest.raises(redroid.Stop) as error:
+        redroid.choose_pages(SimpleNamespace(map=pending), [], {"a": 1, "b": 1, "c": 2})
+    assert error.value.reason == "order_unconfirmed"
+    assert cancelled.is_set()
 
 
 def unreadable_bar():

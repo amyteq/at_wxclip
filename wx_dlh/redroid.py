@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from operator import mul, sub
 from pathlib import Path
-from statistics import pstdev
+from statistics import median_low, pstdev
 from tempfile import TemporaryDirectory
 
 from wx_dlh import downloader, extract, frames, media, pipeline, postprocess
@@ -812,13 +812,17 @@ def nearly_plain(screen):
     return pstdev(pixels) < 1
 
 
-def _bar_column(column):
+def _bar_level(column):
     background, bar = column[:4], column[4:]
-    if max(background) - min(background) > 30 or max(bar) - min(bar) > 30:
-        return "?"
-    # The translucent white bar closes a fraction of the distance to white.
     base = sum(background) / 4
-    level = (sum(bar) / 3 - base) / max(1, 255 - base)
+    limit = min(30, (255 - base) / 4)
+    if max(background) - min(background) > limit or max(bar) - min(bar) > limit:
+        return -1
+    # The translucent white bar closes a fraction of the distance to white.
+    return (sum(bar) / 3 - base) / max(1, 255 - base)
+
+
+def _bar_column(level):
     if abs(level) <= 0.04:
         return "-"
     if 0.05 <= level <= 0.17:
@@ -846,7 +850,7 @@ def _bar_layout(columns, total, gap):
         if len(known) < 5 or known.count("-") > 0.10 * len(known) or "-" * 8 in inside:
             segment = ""
         else:
-            segment = known.replace("-", "")
+            segment = inside.replace("-", "")
         if i and segments[-1] and segment:
             between = between.replace("?", "")
             if len(between) >= 3 and between.count("-") >= 0.80 * len(between):
@@ -856,18 +860,25 @@ def _bar_layout(columns, total, gap):
     return segments, pairs, score
 
 
-def _finer_possible(columns, total, gap, limit):
+def _finer_possible(levels, total, gap, limit):
     """Hidden gaps can make several pages look like one long segment."""
     for n in range(2 * total, limit + 1, total):
         multiple = n // total
-        pitch = (len(columns) + gap) / n
+        pitch = (len(levels) + gap) / n
         inked = 0
         for i in range(1, n):
             if i % multiple == 0:
                 continue  # Shared with the coarser layout.
             end = i * pitch
-            hole = columns[round(end - gap) + 2 : round(end) - 2]
-            if hole.count("P") + hole.count("U") >= max(3, len(hole) / 2):
+            left, right = round(end - gap), round(end)
+            before = median_low(levels[left - 10 : left - 2])
+            hole = median_low(levels[left + 2 : right - 2])
+            after = median_low(levels[right + 2 : right + 10])
+            kinds = "".join(map(_bar_column, (before, hole, after)))
+            spread = max(before, hole, after) - min(before, hole, after)
+            if (kinds in ("PPP", "UUU") and spread <= 0.04) or (
+                kinds in ("PPU", "PUU") and min(abs(before - hole), abs(after - hole)) <= 0.04
+            ):
                 inked += 1
         if inked * 2 <= n - total:
             return True
@@ -875,8 +886,9 @@ def _finer_possible(columns, total, gap, limit):
 
 
 def _bar_state(ink):
-    if not ink:
+    if not ink or re.search(r"P\?{8,}U", ink):
         return "?"
+    ink = ink.replace("?", "")
     played = ink.count("P")
     tolerance = max(2, len(ink) // 20)
     if len(ink) - played <= tolerance:
@@ -911,18 +923,20 @@ def _bar_progress(segments, *, complete):
 
 def read_bar(strip, count=0):
     rows = [strip[y * 1168 + 27 : y * 1168 + 1142] for y in (9, 10, 14, 15, 11, 12, 13)]
-    columns = "".join(_bar_column(column) for column in zip(*rows, strict=True))
+    levels = [_bar_level(column) for column in zip(*rows, strict=True)]
+    columns = "".join(map(_bar_column, levels))
     if "-" not in columns or ("P" not in columns and "U" not in columns):
         return None
 
     best = {}
-    for gap in range(11, 17):
-        limit = (len(columns) + gap) // (20 + gap)
-        for total in range(2, limit + 1):
+    gaps = range(11, 17)
+    limit = (len(columns) + gaps.start) // (20 + gaps.start)
+    for gap in gaps:
+        for total in range(2, (len(columns) + gap) // (20 + gap) + 1):
             segments, pairs, score = _bar_layout(columns, total, gap)
             if not pairs:
                 continue
-            complete = pairs == total - 1 and not _finer_possible(columns, total, gap, limit)
+            complete = pairs == total - 1 and not _finer_possible(levels, total, gap, limit)
             if total not in best or (complete, score) > best[total][:2]:
                 best[total] = complete, score, segments
 
@@ -977,6 +991,7 @@ def observe(args, temp):
     screens = {}
     pages = {}
     suspect = False
+    unread_since_page = 0
     previous_page = None
     while True:
         screen = temp / f"screen-{len(screens)}.png"
@@ -988,6 +1003,7 @@ def observe(args, temp):
             bar = read_bar(strip, count)
         except Stop:
             suspect = True
+            unread_since_page += 1
             bar = None
         if len(screens) == 1:
             start = captured
@@ -997,9 +1013,12 @@ def observe(args, temp):
                 raise Stop("order_unconfirmed", "pictures")
             count, page = bar
             if page:
-                if previous_page and page not in (previous_page, previous_page % count + 1):
-                    raise Stop("order_unconfirmed", "pictures")
+                if previous_page and page != previous_page:
+                    skipped = (page - previous_page - 1) % count
+                    if skipped > unread_since_page:
+                        raise Stop("order_unconfirmed", "pictures")
                 previous_page = page
+                unread_since_page = 0
                 pages[screen] = page
                 if len(set(pages.values())) == count:
                     break
@@ -1082,10 +1101,11 @@ def picture_candidates(args, items, directory, *, strict):
 
 
 def choose_pages(pool, pictures, pages):
-    # Consume matches in capture order, including repeated observations of a page.
-    matches = pool.map(lambda screen: match(screen, pictures=pictures), pages)
+    def compare(screen):
+        return match(screen, pictures=pictures)
+
     chosen = {}
-    for number, page in zip(pages.values(), matches, strict=True):
+    for number, page in zip(pages.values(), pool.map(compare, pages), strict=True):
         if number in chosen:
             if chosen[number] != page:
                 raise Stop("order_unconfirmed", "pictures")
@@ -1095,7 +1115,7 @@ def choose_pages(pool, pictures, pages):
     return [chosen[number] for number in sorted(chosen) if chosen[number] is not None]
 
 
-def match_screens(pool, screens, pictures, videos, unread_bar):
+def match_screens(pool, screens, pictures, videos, unread_bar, decode_error):
     def compare(screen):
         moments = {}
         item = match(
@@ -1112,10 +1132,13 @@ def match_screens(pool, screens, pictures, videos, unread_bar):
         if winner and item != winner:
             if item in videos or winner in videos:
                 raise Stop("multiple_candidates")
-            raise Stop("order_unconfirmed", "pictures")
+            if not decode_error:
+                raise Stop("order_unconfirmed", "pictures")
         winner = item
         matched += 1
         moments.update(observations)
+    if decode_error and winner not in videos:
+        raise decode_error
     if winner in pictures and matched != len(screens):
         raise Stop("order_unconfirmed", "pictures")
     return winner, moments
@@ -1177,15 +1200,13 @@ def _save(args, temp):
             return publish(args, selected, video=False)
 
         videos, partial = video_candidates(args, listing["videos"], stack)
-        for pictures, decode_error in rounds:
-            winner, moments = match_screens(pool, screens, pictures, videos, unread_bar)
+        for pictures, error in rounds:
+            winner, moments = match_screens(pool, screens, pictures, videos, unread_bar, error)
             if winner in videos:
                 if follows_clock(screens, moments, winner.info.duration):
                     return publish(args, [winner], video=True)
-                if decode_error:
+                if error:
                     break
-            elif decode_error:
-                raise decode_error
             elif winner:
                 if partial:
                     raise Stop("multiple_candidates")
