@@ -427,7 +427,7 @@ def similarity(info, screen, *, video, at=None):
     w, h = round(info.width * scale), round(info.height * scale)
     x, y = 584 - w // 2, 888 - h // 2
     top, bottom = max(240, y), min(1380, y + h)
-    fps = f"fps={max(10, min(30, 1800 / info.duration)):g}," if video else ""
+    fps = f"fps={max(10, min(30, 1800 / info.duration)):g}," if video and at is None else ""
     seek = []
     grid = 3 if at is not None else 1
     candidate = _detail_crop(w, bottom - top, 0, top - y, grid)
@@ -435,15 +435,12 @@ def similarity(info, screen, *, video, at=None):
     sync = "eof_action=repeat"
     if at is not None:
         if video:
-            # A still may have started seconds before the best sample.
-            start = max(0, at - 30)
-            seek = ["-ss", f"{start:.6f}", "-t", f"{at - start + 0.2:.6f}"]
-            fps = f"fps=30,trim=start={max(0, at - start - 0.2):.6f},"
+            seek = ["-ss", f"{max(0, at - 0.2):.6f}", "-t", "0.4"]
         # One white pixel stabilizes blank cells against NaN and noise without masking detail.
         cells = ",untile=3x3,drawbox=0:0:1:1:white:fill,format=gray"
         clock = ",settb=1/1000,setpts=N"
         candidate += cells + clock
-        reference += cells + ",loop=-1:9" + clock
+        reference += cells + ",loop=99:9" + clock
         sync = "shortest=1"
     filters = (
         f"[0:v:0]{fps}scale={w}:{h},{candidate}[c];"
@@ -478,7 +475,9 @@ def similarity(info, screen, *, video, at=None):
     if not scores or len(scores) != len(times) or len(scores) % size:
         raise Stop("tool_error")
     scores = [v if math.isfinite(v) else -math.inf for v in scores]
-    best = max((min(scores[i : i + size]), float(times[i])) for i in range(0, len(scores), size))
+    samples = ((min(scores[i : i + size]), float(times[i])) for i in range(0, len(scores), size))
+    # The first equal sample is closest to a held frame's timestamp.
+    best = max(samples, key=lambda pair: pair[0])
     return best if math.isfinite(best[0]) else (0.0, 0.0)
 
 

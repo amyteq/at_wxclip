@@ -228,18 +228,20 @@ class Tablet:
                 assert kw["stdin"] == subprocess.DEVNULL and "-nostdin" in argv
                 filters = argv[argv.index("-filter_complex") + 1]
                 source = Path(argv[argv.index("-i") + 1])
-                assert ("fps=" in filters) == (source.suffix == ".mp4")
                 screen = Path(argv[argv.index("-i", argv.index("-i") + 1) + 1])
                 index = screen.read_bytes()[-1] - 1
                 if "untile=" in filters:
                     assert "corr=shortest=1,metadata=print:file=-" in filters
-                    assert ("-ss" in argv) == (source.suffix == ".mp4")
+                    assert ("-ss" in argv) == ("-t" in argv) == (source.suffix == ".mp4")
+                    assert "fps=" not in filters and "trim=" not in filters
                     values = self.cells.get(index, [0.50] * 9)
                 else:
+                    assert ("fps=" in filters) == (source.suffix == ".mp4")
                     assert "corr=eof_action=repeat,metadata=print:file=-" in filters
                     assert filters.count("scale=108:142:flags=area,format=gray,convolution=") == 2
                     score = self.scores.get(source.read_bytes(), 0.90)
-                    values = ("nan", score[index] if isinstance(score, list) else score, 0.01)
+                    score = score[index] if isinstance(score, list) else score
+                    values = ("nan", score, score, 0.01)
                 stdout = "".join(
                     f"frame:{i} pts:{i} pts_time:{i * self.best_time}\nlavfi.corr.corr_avg={v}\n"
                     for i, v in enumerate(values)
@@ -445,7 +447,7 @@ def test_match_current_video(tablet, capsys):
 @pytest.mark.parametrize("duration,fps", [(7.476009, 30), (150, 12), (1200, 10)])
 def test_video_sampling_rate(tablet, capsys, duration, fps):
     tablet.add()
-    tablet.best_time = duration / 2
+    tablet.best_time = 0.1 if duration < 10 else duration / 2
     tablet.cells[0] = [0.1] * 9 + [0.5] * 9 + [0.1] * 9
     tablet.tools.rules[0] = ("-show_streams", PROBE_OUTPUT.replace("7.476009", str(duration)))
     invoke(capsys)
@@ -453,12 +455,9 @@ def test_video_sampling_rate(tablet, capsys, duration, fps):
     assert len(calls) == 2 * len(tablet.screens)
     for whole, cells in zip(calls[::2], calls[1::2], strict=True):
         assert f"fps={fps}," in whole[whole.index("-filter_complex") + 1]
-        start = max(0, tablet.best_time - 30)
-        assert cells.index("-ss") < cells.index("-t") < cells.index("-i")
-        assert float(cells[cells.index("-ss") + 1]) == pytest.approx(start)
-        assert float(cells[cells.index("-t") + 1]) == pytest.approx(tablet.best_time - start + 0.2)
-        filters = cells[cells.index("-filter_complex") + 1]
-        assert f"fps=30,trim=start={tablet.best_time - start - 0.2:.6f}," in filters
+        seek = cells[cells.index("-ss") : cells.index("-i")]
+        assert seek == ["-ss", f"{max(0, tablet.best_time - 0.2):.6f}", "-t", "0.4"]
+        assert "loop=99:9" in cells[cells.index("-filter_complex") + 1]
 
 
 @pytest.mark.parametrize("clear", [0, 4])
@@ -772,8 +771,9 @@ def test_redroid_real_ssim(tmp_path, case):
         return
 
     if case in {"slideshow", "2fps", "first-frame"}:
-        rate, at = {"slideshow": ("1/4", "4"), "2fps": ("2", "1"), "first-frame": ("30", "0")}[case]
-        video, screen = render("slow", f"testsrc2=s=584x600:r={rate}:d=12", at=at)
+        rate, at = {"slideshow": ("1/40", "40"), "2fps": (2, "1"), "first-frame": (30, "0")}[case]
+        duration = 80 if case == "slideshow" else 2
+        video, screen = render("slow", f"testsrc2=s=584x600:r={rate}:d={duration}", at=at)
         candidate = redroid.Candidate(media.probe(video), "video", 0)
         assert redroid.match(screen, videos=[candidate]) == candidate
         return
