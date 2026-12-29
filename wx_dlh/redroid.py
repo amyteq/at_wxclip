@@ -356,11 +356,21 @@ def screenshot(args, path):
 
 
 @contextmanager
-def writer(directory):
+def writer(directory, *, single=False):
     """Lock the directory inode. Replacing a journal must not release the lock."""
-    import fcntl
+    if directory.is_symlink() and not single:
+        raise Stop("unsafe_path")
+    try:
+        import fcntl
+    except ImportError:
+        if not single:
+            raise Stop("tool_error") from None
+        yield
+        return
 
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if single:
+        directory = directory.resolve(strict=True)
     fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         try:
@@ -389,7 +399,7 @@ def save_result(args):
     try:
         with ExitStack() as stack:
             if not hasattr(args, "before_publish"):
-                stack.enter_context(writer(args.settings.capture_dir))
+                stack.enter_context(writer(args.settings.capture_dir, single=True))
             temp = stack.enter_context(TemporaryDirectory())
             saved = _save(args, Path(temp))
         result.update(saved)

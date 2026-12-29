@@ -233,7 +233,7 @@ def validate(row):
             reason is not None
             or not redroid.is_digest(row["sha256"])
             or row["kind"] is None
-            or review is not None
+            or review not in (None, "group_grew")
             and (status != "already_saved" or review != "first_already_saved")
         ):
             raise ValueError
@@ -242,14 +242,14 @@ def validate(row):
         raise ValueError
     if status == "skipped" and reason in ("possible_long", "too_long"):
         if (
-            review != reason
+            review not in (reason, "group_grew")
             or row["kind"] != "video"
             or not duration
             or duration <= row["max_seconds"]
         ):
             raise ValueError
         return
-    if review is not None or not (
+    if review not in (None, "group_grew") or not (
         status == "opening"
         and reason is None
         or status == "failed"
@@ -292,14 +292,14 @@ class Journal:
                     for line in stream:
                         row = json.loads(line)
                         validate(row)
-                        siblings = self.siblings(row)
-                        if not line.endswith(b"\n") or row["occurrence"] != len(siblings) + 1:
+                        if not line.endswith(b"\n"):
                             raise ValueError
-                        self.rows.append(row)
+                        self.append(row, reading=True)
                 if not self.rows:
                     raise ValueError
             except (ValueError, TypeError, KeyError, AttributeError, RecursionError, OverflowError):
                 raise Stop("conflict") from None
+        self.prior = {id(row) for row in self.rows}
         self.library = library(args.settings)
         for row in self.rows:
             if row["status"] in SUCCESS:
@@ -324,11 +324,21 @@ class Journal:
         require(len(matches) <= 1, "duplicate")
         return matches[0] if matches else None
 
+    def append(self, row, *, reading=False):
+        siblings = self.siblings(row)
+        require(row["occurrence"] == len(siblings) + 1, "conflict" if reading else "duplicate")
+        if not reading and any(id(r) in self.prior for r in siblings):
+            for entry in [*siblings, row]:
+                entry["review"] = "group_grew"
+        self.rows.append(row)
+
     def used(self):
         window = night()
         return sum(row["night_count"] for row in self.rows if row["night"] == window)
 
     def write(self, row, **changes):
+        if row.get("review") == "group_grew":
+            changes["review"] = "group_grew"
         row.update(changes, run=self.run, updated_at=local_time().astimezone().isoformat())
         validate(row)
         private(self.path.parent, directory=True)
@@ -420,6 +430,7 @@ class Card:
     cover: list | None = None
     month: str = ""
     precision: str = ""
+    plain: bool = False
 
     @property
     def complete(self):
@@ -437,8 +448,10 @@ class Card:
             for i in range(16)
         ]
 
-    def matches(self, other):
-        return self.text == other.text and similar(self.cover, other.cover)
+    def matches(self, other, *, aligned=False):
+        return self.text == other.text and (
+            aligned and self.plain or similar(self.cover, other.cover)
+        )
 
 
 @dataclass
@@ -446,6 +459,7 @@ class Gallery:
     gray: bytes
     cards: list[Card]
     labels: list[int]
+    origin: int = 0
 
     def stable(self, other):
         if self.labels != other.labels or len(self.cards) != len(other.cards):
@@ -453,9 +467,7 @@ class Gallery:
         for a, b in zip(self.cards, other.cards, strict=True):
             if (a.x, a.y, a.end) != (b.x, b.y, b.end):
                 return False
-            if a.complete and (not b.complete or not a.matches(b) or a.month != b.month):
-                return False
-            if b.cover and max(b.cover) - min(b.cover) < 4:
+            if a.complete and (not b.complete or not a.matches(b)):
                 return False
         return self.samples(0, END - TOP) == other.samples(0, END - TOP)
 
@@ -487,32 +499,37 @@ class Gallery:
             current = sorted((b for b in new.cards if b.y < END - dy), key=lambda c: c.x)
             if not old or len(old) != len(current):
                 continue
+            pairs = list(zip(old, current, strict=True))
             if all(
                 a.x == b.x
                 and max(TOP, a.y - dy) == b.y
                 and a.end - dy == min(END - dy, b.end)
-                and (not (a.complete and b.complete) or a.matches(b) and a.month == b.month)
-                and self.shared(a, new, b, dy)
-                for a, b in zip(old, current, strict=True)
+                and (not (a.complete and b.complete) or a.matches(b, aligned=True))
+                for a, b in pairs
             ):
-                valid.append(dy)
-        require(len(valid) == 1 and valid[0] <= END - TOP - 894, "lost_overlap")
-        return valid[0]
+                matches = [self.shared(a, new, b, dy) for a, b in pairs]
+                if False not in matches:
+                    valid.append((dy, pairs, any(matches)))
+        require(len(valid) == 1, "lost_overlap")
+        dy, pairs, anchored = valid[0]
+        require(anchored and dy <= END - TOP - 894, "lost_overlap")
+        return dy, pairs
 
     def shared(self, a, new, b, dy):
         start = max(TOP, a.y - dy)
         stop = a.end - dy
-        if stop - start < 8:
-            return True
+        if a.plain or stop - start < 8:
+            return None
         left = a.x + 20
-        total = count = 0
+        before, after = bytearray(), bytearray()
         for y in range(start + 3, stop, 13):
             i = y * WIDTH + left
             j = i + dy * WIDTH
-            for x in range(0, 400, 23):
-                total += abs(self.gray[j + x] - new.gray[i + x])
-                count += 1
-        return total < count * 12
+            before.extend(self.gray[j : j + 400 : 23])
+            after.extend(new.gray[i : i + 400 : 23])
+        if sum(abs(x - y) for x, y in zip(before, after, strict=True)) >= len(before) * 12:
+            return False
+        return True if all(max(s) - min(s) >= 4 for s in (before, after)) else None
 
 
 def geometry(gray):
@@ -538,6 +555,11 @@ def geometry(gray):
             card = Card(x, y, end)
             if y >= 258 and end < END:
                 card.fingerprint(gray)
+                sample = card.cover
+            else:
+                visible = min(h, SHORT - 136) if end == END else max(0, h - 136)
+                sample = crop(gray, x + 20, y, 512, visible)[::17]
+            card.plain = bool(sample) and max(sample) - min(sample) < 4
             cards.append(card)
     cards.sort(key=lambda c: (c.y, c.x))
     require(cards, "empty_gallery")
@@ -554,21 +576,24 @@ def geometry(gray):
             continue
         require(stop - start <= 42 and not any(c.y <= y < c.end for c in cards), "month")
         labels.append(y)
+    if labels and ink[-1] and END - labels[-1] <= 42:
+        labels.pop()
     return Gallery(gray, cards, labels)
 
 
-def month_label(value):
+def month_label(value, current):
     if value in ("This week", "This month"):
-        return local_time().strftime("%Y-%m-01")
-    if not value:
-        return ""
+        return current
     if re.fullmatch(r"[0-9]{4}-(0[1-9]|1[0-2])", value) and not value.startswith("0000"):
         return value + "-01"
+    if not value or len(value) == 7 and value[4] == "-":
+        return ""
     raise Stop("month")
 
 
 class Screen:
     def __init__(self, args):
+        self.current = args.run_month
         with TemporaryDirectory() as temp:
             path = Path(temp) / "screen.png"
             redroid.screenshot(args, path)
@@ -647,9 +672,11 @@ class Screen:
         self.fresh(2)
         require(self.read(492, 54, 130, 38) == "Channels")
         require(self.read(1015, 48, 148, 54) == "Select")
-        months = [month_label(self.read(5, 209, 170, 40))]
+        months = [month_label(self.read(5, 209, 170, 40), self.current)]
         for y in layout.labels:
-            months.append(month_label(self.read(5, y - 6, 171, 40)))
+            months.append(
+                None if y == TOP else month_label(self.read(5, y - 6, 171, 40), self.current)
+            )
         return layout, months
 
     def player(self):
@@ -715,6 +742,7 @@ class Tablet:
     def __init__(self, args, child):
         self.args = args
         self.child = child
+        self.waited = set()
         self.last_month = ""
         self.entered = False
 
@@ -836,36 +864,59 @@ class Tablet:
         for attempt in range(3):
             s = self.screen(GALLERY)
             layout, months = s.gallery()
-            if all(months) or attempt == 2:
-                break
+            if "" not in months or attempt == 2:
+                return s, layout, months
             self.wait(1)
+
+    def date_cards(self, layout, months, last, pairs):
         previous = self.last_month
         for index, value in enumerate(months):
-            month = value or previous
+            cards = [c for c in layout.cards if sum(y < c.y for y in layout.labels) == index]
+            known = next((a for a, b in pairs if b in cards), None)
+            month = value or last[index] or (known.month if known else previous)
             require(month, "month")
-            require(not index or month <= previous, "month")
-            for card in layout.cards:
-                if sum(y < card.y for y in layout.labels) == index:
-                    card.month = month
-                    card.precision = "month" if value else "month_assumed"
+            require(not index or value is None or month <= previous, "month")
+            for card in cards:
+                card.month = month
+                card.precision = "month" if value else "month_assumed"
+                if value is None and known:
+                    card.precision = known.precision
             previous = month
+        require(
+            all(a.month == b.month for a, b in pairs if a.complete and b.complete), "lost_overlap"
+        )
         self.last_month = previous
-        s.fresh()
-        return s, layout
 
-    def stable(self):
+    def stable(self, prior=None, *, swiped=False):
         start = time.monotonic()
-        old = None
+        old = last = None
         while True:
             reason = "loading"
+            waiting = False
             try:
-                screen, new = self.gallery()
-                if old and old.stable(new):
-                    return screen, new
-                old = new
+                screen, new, months = self.gallery()
+                if (
+                    old
+                    and old.stable(new)
+                    and all(not m or last[i] == m for i, m in enumerate(months))
+                ):
+                    plain = [c for c in new.cards if c.plain]
+                    waiting = bool(plain) and time.monotonic() - start < 15
+                    dy, pairs = prior.shift_to(new, swiped=swiped) if prior else (0, [])
+                    new.origin = prior.origin + dy if prior else 0
+                    self.date_cards(new, months, last, pairs)
+                    accepted = [b for a, b in pairs if a.plain or a.complete]
+                    covers = {
+                        (c.x, new.origin + c.y, c.month, c.text) for c in plain if c not in accepted
+                    }
+                    if not waiting or covers <= self.waited:
+                        screen.fresh()
+                        self.waited.update(covers)
+                        return screen, new
+                old, last = new, months
             except Stop as exc:
                 reason = str(exc)
-                if reason not in SETTLING:
+                if reason not in SETTLING and not (waiting and reason == "lost_overlap"):
                     raise
                 old = None
             require(time.monotonic() - start < 45, reason)
@@ -898,6 +949,7 @@ class Progress:
         self.samples = []
         self.pictures = False
         self.hole = None
+        self.miss = None
 
     def left(self):
         now = time.monotonic()
@@ -957,17 +1009,22 @@ class Progress:
         return None
 
     def unfinished(self, result):
-        """Length of the only unfinished video, once it grew here and no finished one matched."""
+        """Give a still frame another comparison before blaming a growing preload."""
+        prior, self.miss = self.miss, None
         videos = self.samples[-1][1]
-        first = [self.first[k] for k, item in videos.items() if item["need"] == result["need"]]
+        keys = [k for k, item in videos.items() if item["need"] == result["need"]]
         if (
             result["reason"] in ("size", "hole")
             and result["duration_s"]
             and not self.pictures
-            and len(first) == 1
-            and result["have"] > max(first[0], 5_000_000)
+            and len(keys) == 1
+            and result["have"] > max(self.first[keys[0]], 5_000_000)
         ):
-            return result["duration_s"]
+            key = keys[0], result["need"], result["duration_s"], videos.keys()
+            now = time.monotonic()
+            self.miss = key, now, result["have"]
+            if prior and prior[0] == key and now - prior[1] >= 15 and result["have"] > prior[2]:
+                return result["duration_s"]
         return None
 
     def stuck(self, result):
@@ -1066,9 +1123,11 @@ def playback(tablet, progress, reopened):
 class Run:
     def __init__(self, args):
         self.args = args
+        args.run_month = local_time().strftime("%Y-%m-01")
         self.results = {}
         self.failures = 0
         self.opened = False
+        self.pending = None
 
     def report(self, stop):
         counts = Counter()
@@ -1077,10 +1136,13 @@ class Run:
         for index, (row, result) in enumerate(self.results.values(), 1):
             status = result["status"]
             counts[status] += 1
-            reason = result["reason"] or result["review"]
-            if reason:
+            for reason in dict.fromkeys((result["reason"], row.get("review"))):
+                if not reason:
+                    continue
                 reasons[reason] += 1
                 items.append(dict(card=index, month=row["card_date"][:7], reason=reason))
+        if self.pending:
+            items.append(dict(card=len(self.results) + 1, month=self.pending, reason=stop))
         return dict(
             stop=stop,
             bottom=stop == "bottom",
@@ -1135,11 +1197,6 @@ class Run:
             return True
         return False
 
-    def same_place(self, old):
-        screen, layout = self.tablet.stable()
-        require(old.shift_to(layout) == 0, "lost_overlap")
-        return screen, layout
-
     def process(self, row, card, layout):
         args, tablet = self.args, self.tablet
         fresh = not row.get("attempts")
@@ -1148,11 +1205,11 @@ class Run:
             self.check_count()
             if self.opened:
                 tablet.wait(random.uniform(args.min_pause, args.max_pause))
-            screen, layout = self.same_place(layout)
+            screen, layout = tablet.stable(layout)
             targets = [
                 c
                 for c in layout.cards
-                if c.x == card.x and c.y == card.y and c.complete and c.matches(card)
+                if c.x == card.x and c.y == card.y and c.complete and card.matches(c, aligned=True)
             ]
             require(len(targets) == 1, "lost_overlap")
             target = targets[0]
@@ -1169,9 +1226,10 @@ class Run:
             tablet.expect(GALLERY)
             self.check_count()
             if fresh and not reopened:
-                self.book.rows.append(row)
+                self.book.append(row)
             self.book.reserve(row, args.max_seconds)
             self.results[id(row)] = (row, outcome("failed", "interrupted"))
+            self.pending = None
             tablet.send(
                 GALLERY,
                 screen,
@@ -1197,7 +1255,7 @@ class Run:
             tablet.check()
             require(self.failures < 5, "failures")
             tablet.back()
-            _, layout = self.same_place(layout)
+            _, layout = tablet.stable(layout)
             self.check_count()
             if result:
                 return layout
@@ -1207,43 +1265,47 @@ class Run:
         self.tablet.enter()
         self.ordered = []
         positions = {}
-        origin = still = 0
+        still = 0
         screen, layout = self.tablet.stable()
         while True:
             pending = moved = False
-            for card in layout.cards:
+            for index in range(len(layout.cards)):
+                card = layout.cards[index]
                 if card.y < 258:
+                    self.pending = card.month[:7]
                     require(
                         any(
-                            x == card.x and y + h == origin + card.end
+                            x == card.x and y + h == layout.origin + card.end
                             for (x, y), h in positions.items()
                         ),
                         "cut_top",
                     )
+                    self.pending = None
                     continue
                 if not card.complete:
-                    pending = True
+                    pending = pending or card.month[:7]
                     continue
-                pos = card.x, origin + card.y
+                pos = card.x, layout.origin + card.y
                 if pos in positions:
                     continue
                 if pending:
                     continue
+                self.pending = card.month[:7]
                 row = self.identify(card)
                 positions[pos] = card.end - card.y
                 if not self.completed(row):
                     layout = self.process(row, card, layout)
                     moved = True
+                self.pending = None
             if still >= 3:
+                self.pending = pending
                 require(not pending, "cut_bottom")
                 return
             if moved or time.monotonic() - screen.start > 3:
-                screen, layout = self.same_place(layout)
+                screen, layout = self.tablet.stable(layout)
             self.tablet.send(GALLERY, screen, "swipe", 584, 1450, 584, 880, 900)
-            screen, new = self.tablet.stable()
-            dy = layout.shift_to(new, swiped=True)
-            origin += dy
-            still = 0 if dy else still + 1
+            screen, new = self.tablet.stable(layout, swiped=True)
+            still = still + 1 if new.origin == layout.origin else 0
             layout = new
 
     def execute(self, child):
@@ -1265,6 +1327,7 @@ class Run:
                 self.walk()
                 return "bottom"
             except Takeover:
+                self.pending = None
                 require(attempt < 10, "takeovers")
                 self.tablet.wait(120)
                 self.check_count()
