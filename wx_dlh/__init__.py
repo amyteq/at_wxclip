@@ -20,7 +20,8 @@ Post-processing, on a file that is already playable (M3):
     media       - finding ffmpeg / ffprobe, and what ffprobe says about a file
     frames      - keyframe screenshots, chosen by scene change
     extract     - the text in those stills, by OCR
-    summarize   - transcript + stills -> a written summary, via the Messages API
+    summarize   - Anthropic Messages API (default) or OpenAI-compatible Chat Completions
+    summary_cli - subscription CLIs for Claude Code (claude-cli) and Codex (codex-cli)
     postprocess - the three of them in sequence, one directory per clip
 """
 

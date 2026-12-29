@@ -282,6 +282,23 @@ def token_count(usage: object, name: str) -> int | None:
     return value if type(value) is int and value >= 0 else None
 
 
+def _header_value(source: Mapping[str, str], name: str) -> str:
+    value = (source.get(name) or "").strip()
+    if re.search(r"[\r\n]|[^\x00-\xff]", value):
+        raise SummarizeError(f"Check {name} for line breaks or characters outside Latin-1.")
+    return value
+
+
+def _anthropic_auth(source: Mapping[str, str]) -> tuple[str, str] | None:
+    key = _header_value(source, "ANTHROPIC_API_KEY")
+    if key:
+        return "x-api-key", key
+    token = _header_value(source, "ANTHROPIC_AUTH_TOKEN")
+    if token:
+        return "authorization", f"Bearer {token}"
+    return None
+
+
 def credentials(env: dict[str, str] | None = None) -> tuple[str, str]:
     """`(header_name, value)` for whichever credential is set.
 
@@ -289,14 +306,10 @@ def credentials(env: dict[str, str] | None = None) -> tuple[str, str]:
     additionally needs a beta flag. Getting these two crossed is a 401 that reads like a
     bad key, so they are resolved in one place and in the SDK's own order.
     """
-    source = os.environ if env is None else env
-    key = (source.get("ANTHROPIC_API_KEY") or "").strip()
-    if key:
-        return "x-api-key", key
-    token = (source.get("ANTHROPIC_AUTH_TOKEN") or "").strip()
-    if token:
-        return "authorization", f"Bearer {token}"
-    raise SummarizeError(NO_CREDENTIALS)
+    auth = _anthropic_auth(os.environ if env is None else env)
+    if auth is None:
+        raise SummarizeError(NO_CREDENTIALS)
+    return auth
 
 
 def post_messages(
@@ -616,7 +629,7 @@ def summarize(
         if openai_token_field not in TOKEN_FIELDS:
             raise SummarizeError("set --openai-token-field to max_completion_tokens or max_tokens")
         url, local = _chat_endpoint(openai_base_url)
-        key = source.get("OPENAI_API_KEY", "").strip()
+        key = _header_value(source, "OPENAI_API_KEY")
         if key and any(key in s for s in (model, text, description, nickname, system)):
             raise SummarizeError("OpenAI key detected in the model or input. Remove it first.")
         body = _chat_body(content, model, system, openai_token_field, limit, images)
@@ -624,6 +637,9 @@ def summarize(
             return body
         return _chat_completion(url, local, body, key, timeout, images)
 
+    if dry_run or post is not None:
+        # Only post_messages requires credentials. Validate any supplied for a preview too.
+        _anthropic_auth(source)
     body = build_body(
         content, model=model, max_tokens=limit, effort=effort or DEFAULT_EFFORT, system=system
     )

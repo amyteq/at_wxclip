@@ -7,8 +7,16 @@ and every error path.
 """
 
 import base64
+import io
 import json
+import os
+import signal
+import subprocess
+import sys
+import time
 import urllib.error
+from contextlib import suppress
+from pathlib import Path
 
 import pytest
 
@@ -112,6 +120,43 @@ def test_no_credentials_says_what_to_set():
 def test_a_blank_key_counts_as_absent():
     with pytest.raises(SummarizeError):
         credentials({"ANTHROPIC_API_KEY": "   "})
+
+
+@pytest.mark.parametrize(
+    ("key", "token", "invalid"),
+    [
+        ("bad\r\n key", "valid", "ANTHROPIC_API_KEY"),
+        (" ", "bad中文token", "ANTHROPIC_AUTH_TOKEN"),
+        (" \té-key\r\n", "unused\nbad", None),
+        (" \t", "\n é-token  ", None),
+    ],
+)
+def test_anthropic_header_validation(key, token, invalid):
+    env = {"ANTHROPIC_API_KEY": key, "ANTHROPIC_AUTH_TOKEN": token}
+    sent = []
+
+    def urlopen(request, *, timeout):
+        sent.append({k.lower(): v for k, v in request.header_items()})
+        return io.BytesIO(b"{}")
+
+    if invalid:
+        with pytest.raises(SummarizeError, match=invalid):
+            credentials(env)
+        with pytest.raises(SummarizeError, match=invalid) as exc:
+            post_messages({}, env=env, urlopen=urlopen)
+        assert exc.value.__context__ is None and exc.value.__cause__ is None
+        assert not sent
+        return
+
+    post_messages({}, env=env, urlopen=urlopen)
+    (headers,) = sent
+    if key.strip():
+        assert headers["x-api-key"] == "é-key"
+        assert "authorization" not in headers and "anthropic-beta" not in headers
+    else:
+        assert headers["authorization"] == "Bearer é-token"
+        assert headers["anthropic-beta"] == OAUTH_BETA
+        assert "x-api-key" not in headers
 
 
 # -- the request -----------------------------------------------------------------------------
@@ -372,6 +417,138 @@ def test_text_only_is_allowed(tmp_path):
     summary = summarize("有文字没截图", (), env=KEY_ENV, post=lambda body, **kw: answer())
     assert summary.ok
     assert summary.images == 0
+
+
+# -- real process groups, with only the test CLI on PATH ------------------------------------
+
+
+_FAKE_CLI = """
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+home = Path.home()
+stage = "preflight" if sys.argv[2] == "status" else "summary"
+with (home / "calls").open("a") as log:
+    print(stage, file=log)
+if stage != (home / "target").read_text():
+    assert stage == "preflight"
+    if sys.argv[1] == "auth":
+        print('{"loggedIn":true,"authMethod":"claude.ai"}')
+    else:
+        print("Logged in using ChatGPT")
+    sys.exit(0)
+
+(home / "pid").write_text(str(os.getpid()))
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+root = Path.cwd().parent
+(home / "info").write_text(json.dumps([os.getppid(), child.pid, str(root)]))
+(home / "ready").touch()
+child.wait()
+"""
+
+_RUN_SUMMARY = """
+import os
+import signal
+import sys
+from pathlib import Path
+from wx_dlh.__main__ import main
+from wx_dlh.frames import Shot
+from wx_dlh.summarize import summarize, write_summary
+
+signal.signal(signal.SIGHUP, signal.SIG_DFL)
+provider = sys.argv[1]
+try:
+    if provider == "codex-cli" and Path("target").read_text() == "summary":
+        shot = Shot(index=1, time=0, path=Path("still.jpg"))
+        result = summarize("text", [shot], provider=provider, model="chosen", image_width=0)
+        write_summary(result, Path.cwd())
+    else:
+        args = ["summarize", "--text", "text.txt", "--provider", provider, "--model", "chosen"]
+        raise SystemExit(main(args))
+finally:
+    # Only the direct parent can tell whether the CLI was already reaped.
+    if Path("pid").exists():
+        try:
+            os.waitpid(int(Path("pid").read_text()), os.WNOHANG)
+        except ChildProcessError:
+            Path("reaped").touch()
+"""
+
+
+def _running(pid):
+    try:
+        os.kill(pid, 0)
+        if sys.platform == "linux":
+            # An orphan awaiting init's waitpid is no longer running.
+            return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+        return True
+    except (ProcessLookupError, FileNotFoundError):
+        return False
+
+
+@pytest.mark.skipif(sys.platform not in ("linux", "darwin"), reason="POSIX signal cleanup")
+@pytest.mark.parametrize("provider", ["claude-cli", "codex-cli"])
+@pytest.mark.parametrize("stage", ["preflight", "summary"])
+@pytest.mark.parametrize(("name", "code"), [("SIGHUP", 129), ("SIGTERM", 143)])
+def test_subscription_signal_cleanup(provider, stage, name, code, tmp_path):
+    binary = tmp_path / "bin"
+    binary.mkdir()
+    cli = binary / provider.removesuffix("-cli")
+    fd = os.open(cli, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o700)
+    with os.fdopen(fd, "w", encoding="utf-8") as script:
+        script.write(f"#!{sys.executable}\n" + _FAKE_CLI)
+    (tmp_path / "target").write_text(stage)
+    (tmp_path / "text.txt").write_text("text")
+    (tmp_path / "still.jpg").write_bytes(b"\xff\xd8\xffsample")
+    env = {
+        "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "HOME": str(tmp_path),
+        "TMPDIR": str(tmp_path),
+        "PATH": str(binary),
+    }
+    pid_file = tmp_path / "pid"
+    child = None
+    process = subprocess.Popen(
+        [sys.executable, "-c", _RUN_SUMMARY, provider], env=env, cwd=tmp_path
+    )
+    try:
+        deadline = time.monotonic() + 8
+        while not (tmp_path / "ready").exists():
+            assert process.poll() is None and time.monotonic() < deadline
+            time.sleep(0.02)
+        pid = int(pid_file.read_text())
+        parent, child, folder = json.loads((tmp_path / "info").read_text())
+        assert parent == process.pid
+        assert os.getpgid(pid) == os.getpgid(child) == pid
+        assert _running(pid) and _running(child)
+        root = Path(folder)
+        assert root.parent == tmp_path.resolve() and root.is_dir()
+        if provider == "codex-cli" and stage == "summary":
+            assert (root / "files/0.jpg").read_bytes() == b"\xff\xd8\xffsample"
+
+        process.send_signal(getattr(signal, name))
+        assert process.wait(timeout=5) == code
+        deadline = time.monotonic() + 3
+        while (_running(pid) or _running(child)) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert not _running(pid) and not _running(child)
+        assert (tmp_path / "reaped").exists()
+        assert not root.exists() and not (tmp_path / "summary.md").exists()
+        calls = (tmp_path / "calls").read_text().splitlines()
+        assert calls == (["preflight"] if stage == "preflight" else ["preflight", "summary"])
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=5)
+        if pid_file.exists():
+            pid = int(pid_file.read_text())
+            if _running(pid) or (child is not None and _running(child)):
+                with suppress(ProcessLookupError):
+                    os.killpg(pid, signal.SIGKILL)
 
 
 # -- writing -------------------------------------------------------------------------------
