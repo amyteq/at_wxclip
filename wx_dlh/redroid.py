@@ -433,7 +433,7 @@ def _detail_crop(w, h, x, y, grid=1):
     return filters
 
 
-def similarity(info, screen, *, video, at=None):
+def similarity(info, screen, *, video, at=None, grid=1, spare=0):
     """Compare exactly the same visible rectangle on both sides, excluding controls."""
     if min(info.width, info.height) <= 0:
         raise Stop("unsupported")
@@ -442,7 +442,7 @@ def similarity(info, screen, *, video, at=None):
     x, y = 584 - w // 2, 888 - h // 2
     top, bottom = max(240, y), min(1380, y + h)
     seek = []
-    grid = 3 if at is not None else 1
+    size = grid * grid
     candidate = _detail_crop(w, bottom - top, 0, top - y, grid)
     reference = _detail_crop(w, bottom - top, x, top, grid)
     sync = "eof_action=repeat"
@@ -451,7 +451,7 @@ def similarity(info, screen, *, video, at=None):
             seek = ["-ss", f"{max(0, at - 0.2):.6f}", "-t", "0.4"]
         clock = ",settb=1/1000,setpts=N"
         candidate += clock
-        reference += ",loop=99:9" + clock
+        reference += f",loop=99:{size}" + clock
         sync = "shortest=1"
     filters = (
         f"[0:v:0]scale={w}:{h},{candidate}[c];"
@@ -482,11 +482,12 @@ def similarity(info, screen, *, video, at=None):
     )
     scores = [float(v) for v in re.findall(r"^lavfi\.corr\.corr_avg=(\S+)", stdout, re.M)]
     times = re.findall(r"^frame:.*pts_time:(\S+)", stdout, re.M)
-    size = grid * grid
     if not scores or len(scores) != len(times) or len(scores) % size:
         raise Stop("tool_error")
     scores = [v if math.isfinite(v) else -math.inf for v in scores]
-    samples = ((min(scores[i : i + size]), float(times[i])) for i in range(0, len(scores), size))
+    samples = (
+        (sorted(scores[i : i + size])[spare], float(times[i])) for i in range(0, len(scores), size)
+    )
     # The first equal sample is closest to a held frame's timestamp.
     best = max(samples, key=lambda pair: pair[0])
     return best if math.isfinite(best[0]) else (0.0, 0.0)
@@ -518,8 +519,13 @@ def match(screen, *, pictures=(), videos=(), unread_bar=False):
             raise Stop("multiple_candidates", "pictures")
     if len(ranked) > 1 and best - ranked[1][0] < 0.10 - 1e-12:
         raise Stop("close_scores", "video" if winner in videos else "pictures")
-    score, _ = similarity(winner.info, screen, video=winner in videos, at=at)
-    return winner if score >= 0.50 else None
+    for grid, spare in ((3, 0), (6, 5)):
+        score, _ = similarity(
+            winner.info, screen, video=winner in videos, at=at, grid=grid, spare=spare
+        )
+        if score < 0.50:
+            return None
+    return winner
 
 
 def filename(record):
@@ -896,7 +902,7 @@ def observe(args, temp):
             if not previous or previous["have"] < previous["need"]:
                 videos[item["identity"]] = item
         listing["videos"] = list(videos.values())
-    return listing, screens, count, pages, suspect and not count
+    return listing, screens, count, pages, suspect
 
 
 def decode_image(source, png):
@@ -967,6 +973,8 @@ def choose_pages(pictures, count, pages):
 
 def _save(args, temp):
     listing, screens, count, pages, unread_bar = observe(args, temp)
+    if unread_bar and len(pages) < count:
+        raise Stop("order_unconfirmed", "pictures")
     with ExitStack() as stack:
         pictures = []
         decode_error = None

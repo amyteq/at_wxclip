@@ -94,6 +94,7 @@ class Tablet:
         self.details = {}
         self.scores = {}
         self.cells = {}
+        self.fine_cells = {}
         self.match_timeouts = []
         self.best_time = 1.25
         self.on_screen = lambda index: None
@@ -239,8 +240,12 @@ class Tablet:
                 if "untile=" in filters:
                     assert "corr=shortest=1,metadata=print:file=-" in filters
                     assert ("-ss" in argv) == ("-t" in argv) == (source.suffix == ".mp4")
-                    assert filters.count("untile=3x3,drawbox=0:0:1:1:0x979797:fill") == 2
-                    values = self.cells.get(index, [0.50] * 9)
+                    if "untile=6x6" in filters:
+                        assert filters.count("untile=6x6,drawbox=0:0:1:1:0x8c8c8c:fill") == 2
+                        values = self.fine_cells.get(index, [0.50] * 36)
+                    else:
+                        assert filters.count("untile=3x3,drawbox=0:0:1:1:0x979797:fill") == 2
+                        values = self.cells.get(index, [0.50] * 9)
                 else:
                     assert "corr=eof_action=repeat,metadata=print:file=-" in filters
                     assert filters.count("scale=108:142:flags=area,format=gray,convolution=") == 2
@@ -461,14 +466,15 @@ def test_video_sampling_rate(tablet, capsys, duration):
     tablet.tools.rules[0] = ("-show_streams", PROBE_OUTPUT.replace("7.476009", str(duration)))
     invoke(capsys)
     calls = [a for a in tablet.calls if "-filter_complex" in a]
-    assert len(calls) == 2 * len(tablet.screens)
+    assert len(calls) == 3 * len(tablet.screens)
     assert tablet.match_timeouts == [max(180, duration)] * len(calls)
-    for whole, cells in zip(calls[::2], calls[1::2], strict=True):
-        assert "-ss" not in whole and "-t" not in whole
-        assert "-r" not in whole and "-r" not in cells
-        seek = cells[cells.index("-ss") : cells.index("-i")]
-        assert seek == ["-ss", f"{max(0, tablet.best_time - 0.2):.6f}", "-t", "0.4"]
-        assert "loop=99:9" in cells[cells.index("-filter_complex") + 1]
+    for whole, coarse, fine in zip(calls[::3], calls[1::3], calls[2::3], strict=True):
+        assert "-ss" not in whole and "-t" not in whole and "-r" not in whole
+        for cells, size in ((coarse, 9), (fine, 36)):
+            assert "-r" not in cells
+            seek = cells[cells.index("-ss") : cells.index("-i")]
+            assert seek == ["-ss", f"{max(0, tablet.best_time - 0.2):.6f}", "-t", "0.4"]
+            assert f"loop=99:{size}," in cells[cells.index("-filter_complex") + 1]
 
 
 @pytest.mark.parametrize("clear", [0, 4])
@@ -746,6 +752,8 @@ def test_redroid_conflict_and_failed_log(tablet, capsys, monkeypatch, error):
         "video-quarter",
         "picture-half",
         "picture-quarter",
+        "video-window",
+        "picture-window",
         "video-soft",
         "picture-soft",
         "video-black",
@@ -786,8 +794,12 @@ def test_redroid_real_ssim(tmp_path, case):
     if case.startswith(("video-", "picture-")):
         picture = case.startswith("picture")
         soft = case.endswith(("-soft", "-black"))
-        if soft:
-            template = "color=black:s=584x600:r=4:d=2,drawgrid=w=24:h=24:t=4:c=white[bg];"
+        template = "color=black:s=584x600:r=4:d=2,drawgrid=w=24:h=24:t=4:c=white[bg];"
+        if case.endswith("-window"):
+            # Straddle the lower grid line so every 3x3 cell includes some shared pattern.
+            content = "testsrc2=s=584x272:r=4:d=2"
+            overlay = "[fg];[bg][fg]overlay=0:228"
+        elif soft:
             content = (
                 "nullsrc=s=584x272:r=4:d=2,geq=lum='45+4*sin(X/7)*sin(Y/7)':cb=128:cr=128,"
                 "format=yuv420p"
@@ -1224,6 +1236,35 @@ def test_missing_page_with_unrelated_originals(tablet, capsys, seen):
     assert not logs() and not list(Path("process").glob("*"))
 
 
+@pytest.mark.parametrize("unreadable", [False, True])
+def test_unseen_page_number(tablet, capsys, unreadable):
+    for page in range(1, 5):
+        tablet.picture(page)
+    tablet.frames = [bar(4, page) for page in (2, 3, 4)]
+    if unreadable:
+        tablet.frames.append(unreadable_bar())
+    picture_scores(tablet, [2, 3, 4] + [1 if unreadable else 4] * 30)
+    result = invoke(capsys, 4 if unreadable else 3)
+    assert result["kind"] == "pictures"
+    if unreadable:
+        assert result["reason"] == "order_unconfirmed"
+    else:
+        assert (result["reason"], result["have"], result["need"]) == ("missing_pages", 3, 4)
+    assert not logs() and not list(Path("process").glob("*"))
+
+
+@pytest.mark.parametrize("misses", [5, 6])
+def test_fine_cell_limit(tablet, capsys, misses):
+    picture_post(tablet)
+    tablet.fine_cells[1] = [0.50] * (36 - misses) + [0.49] * misses
+    result = invoke(capsys, 0 if misses == 5 else 3)
+    if misses == 5:
+        assert result["status"] == "saved"
+    else:
+        assert (result["reason"], result["have"], result["need"]) == ("missing_pages", 2, 3)
+        assert not logs() and not list(Path("process").glob("*"))
+
+
 @pytest.mark.parametrize("pages", [False, True])
 def test_picture_cell_mismatch(tablet, capsys, pages):
     if pages:
@@ -1263,9 +1304,10 @@ def test_single_picture_without_bar(tablet, capsys, case):
 def test_picture_bar_retry(tablet, capsys):
     picture_post(tablet)
     tablet.frames.insert(0, bytes(1168 * 25))
-    picture_scores(tablet, (2, 2, 3, 1))
+    tablet.frames.insert(2, unreadable_bar())
+    picture_scores(tablet, (2, 2, 3, 3, 1))
     assert invoke(capsys)["kind"] == "pictures"
-    assert len(tablet.screens) >= 4
+    assert len(tablet.screens) == 5
 
 
 def test_picture_page_change_is_skipped(tablet, capsys):
