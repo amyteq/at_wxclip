@@ -47,7 +47,9 @@ m5vm sudo docker info
 
 [配置](../scripts/redroid-m5/redroid-m5.yaml)使用 `vz`、`aarch64`、4 核、6 GiB 内存、40 GiB 磁盘，无宿主挂载，关闭 SSH 代理转发。Lima 校验 Ubuntu 24.04 ARM64 `release-20260926` 的 `sha256:1d6bffe64b848468ac97f821d369a4846d983de1800ccf6b5ec8853e85cefc55`。确认架构、4096 字节页、当前内核的模块路径、binderfs（`nodev binder`）和 Docker 服务都正常。
 
-旧机 Ubuntu 24.04.5 运行 `6.8.0-147-generic`，下次启动指向 `6.8.0-155`，只有 `6.8.0-142` 和 `6.8.0-147` 有 `binder_linux`。`linux-image-virtual` 只跟进版本化镜像，启动新内核后可能要等联网补包。现在用 `linux-modules-extra-$(uname -r)` 补齐当前内核，另装 `linux-image-generic` 让后续镜像、额外模块和 `linux-firmware` 一起升级。未固定旧内核，冷启动效果待验。
+首次冷启动前，现有虚拟机（Ubuntu 24.04.5）运行 `6.8.0-147-generic`，下次启动指向 `6.8.0-155`，只有 `6.8.0-142` 和 `6.8.0-147` 有 `binder_linux`。第一次冷启动时，内核从 `6.8.0-147` 升至 `6.8.0-155`，启动脚本补装了 `binder_linux`，容器重启 9 次后稳定。第二次冷启动时，内核版本不变，模块已安装，容器重启 0 次。
+
+`linux-image-virtual` 只跟进版本化镜像，启动新内核后可能要等联网补包。本指南用 `linux-modules-extra-$(uname -r)` 补齐当前内核的模块，另装 `linux-image-generic` 让后续镜像、额外模块和 `linux-firmware` 一起升级，不固定旧内核。这套内核升级方案和冷启动效果仍需在按本指南新建的虚拟机上验证。
 
 ## 2. 从虚拟机的基础镜像取原库
 
@@ -228,10 +230,25 @@ m5vm sudo docker exec -u 0 "$tablet" /system/bin/sh -c '
 
 4. **退出和停机。** 已登录时由机主在 `scrcpy -s "$serial"` 窗口内退出微信并关闭投屏。Mac 只断开本次 ADB，随后只停止本次新建的容器和虚拟机。跳过未创建的资源，尤其不要停止造成重名冲突的旧实例。保留数据盘。
 
+执行前先核对三个变量。Bash 逐行检查目标。`serial` 未定义或为空时不会调用 `adb disconnect`，以免断开所有 ADB 网络连接。`tablet` 未定义或为空时不会调用 `m5vm sudo docker stop`。`vm` 未定义或为空时，最后一行不会调用 `limactl stop`，但上一行的 `m5vm` 就会读取 `$vm`。
+
+在交互式 Bash 中逐行粘贴时，变量展开报错只会跳过该行，下一行仍可执行。看到报错就停下，恢复并核对变量后再继续。非交互式 Bash 脚本会在首次展开报错时以非零状态退出。两种情况下，已执行的命令都不会撤销。
+
 ```bash
-adb disconnect "$serial" </dev/null
-m5vm sudo docker stop "$tablet"
-limactl stop "$vm"
+adb disconnect "${serial:?}" </dev/null
+m5vm sudo docker stop "${tablet:?}"
+limactl stop "${vm:?}"
+```
+
+### 重新启动保留的平板
+
+第 5 步创建的容器使用 `--restart unless-stopped`。按第 8 步用 `docker stop` 主动停止容器后，即使 Docker 服务随虚拟机重启，容器也会保持停止。下面的恢复步骤尚未实测。
+
+如果换了终端，先在 Mac 上打开 Bash，只重跑第 1 步的第一个代码块，恢复 `vm`、`tablet`、`serial` 三个变量和 `m5vm`、`tablet_adb` 两个函数。核对目标确实是本轮保留的虚拟机和平板，再启动原虚拟机和容器，无需重新创建。
+
+```bash
+limactl start --tty=false "$vm" </dev/null &&
+  m5vm sudo docker start "$tablet"
 ```
 
 ## 已有证据和待验证项
@@ -239,4 +256,6 @@ limactl stop "$vm"
 - [2026-10-13 的记录](https://github.com/amyteq/at_wxclip/issues/30#issuecomment-6122601206)覆盖编译、旧容器就地修复及重启、另建派生镜像和检查内容。仍在用的是从原镜像创建后就地修复的容器。图形库修复针对 YUV 布局。
 - 仍在用的修复库摘要是 `aa49a1cfad325be990b5b619b1dafbab1857a57c5f3d6ba867289f6f539b8d37`，其中带有当时的编译目录和调试信息。2026-12-28 用同一条 `llvm-strip` 命令处理它，得到第 3 步的固定值。用 Linux 版 NDK r30 在另外的目录重新编译，结果相同，Android 会加载的 22 个节逐字节一致。macOS 版 NDK 尚未按新脚本编译过，处理后的库也没有在 Android 里运行过。
 - [2026-12-29 的显示记录](https://github.com/amyteq/at_wxclip/issues/82)中，后来加的 `debug.egl.finish=1` 消除了黑屏。开、关、再开、重启后的亮度依次为 185、16、185、200。原分辨率约 2 帧/秒，调整后约 13 帧/秒。这些读数只供参照。
-- 尚未从派生镜像启动 Android，也未在干净虚拟机按本指南跑通。新端口映射和内核升级方案均未实测。仓库根目录的 `python -m pytest -q -rs tests/test_redroid_m5.py` 只做离线检查。AC6 要由机主连续两次冷启动虚拟机，逐次记录内核、模块、自动恢复和人工干预情况。AC1–AC6、AC8 仍由机主在 #82 补证，只公开脱敏结果。
+- **验证 #82 的 AC6 时，从平板正在运行的状态开始。** 只用 `limactl stop` 和 `limactl start` 停启虚拟机，不执行第 8 步的 `docker stop`，也不用 `docker start` 帮容器恢复。连续冷启动两次，每次记录内核版本、`binder_linux` 模块是否已安装、容器是否自行恢复以及需要哪些人工干预。
+- [2026-12-29 的两次冷启动记录](https://github.com/amyteq/at_wxclip/issues/82#issuecomment-8165931582)只覆盖现有虚拟机，内核和模块的变化见第 1 步。两次容器都自行恢复，但每次都要手工恢复原来的宿主端口转发。后来在同一台虚拟机上改用第 1 步的固定转发，再次停启虚拟机后就能直接连接。
+- 尚未从派生镜像启动 Android，也未在干净虚拟机按本指南跑通。仓库根目录的 `python -m pytest -q -rs tests/test_redroid_m5.py` 只做离线检查。其余验收进度见 [#82](https://github.com/amyteq/at_wxclip/issues/82)，只公开脱敏结果。
