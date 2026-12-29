@@ -974,14 +974,25 @@ def test_redroid_repeated_page_contradiction(tablet, capsys):
     assert not logs()
 
 
-def test_redroid_missed_segments(tablet, capsys):
-    tablet.picture(1)
+def unreadable_bar():
     damaged = bytearray(bar(4, 1))
     for y in (11, 12, 13):
         damaged[y * 1168 + 100 : y * 1168 + 140] = bytes([100]) * 40
-    tablet.frames = [bytes(damaged)]
+    return bytes(damaged)
+
+
+def test_redroid_missed_segments(tablet, capsys):
+    tablet.picture(1)
+    tablet.frames = [unreadable_bar()]
     assert invoke(capsys, 4)["reason"] == "order_unconfirmed"
     assert not logs()
+
+
+def test_video_with_progress_line_over_text(tablet, capsys):
+    tablet.picture(1)
+    tablet.add()
+    tablet.frames = [unreadable_bar()]
+    assert invoke(capsys)["kind"] == "video"
 
 
 def test_redroid_late_competing_video(tablet, capsys):

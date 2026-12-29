@@ -279,7 +279,7 @@ printf '退出码 %s\n' "$?"
 | 0 | `saved`、`already_saved` | 已保存或已校验原件。用 `path` 打开本地文件或目录，`sha256` 为完整摘要。再核对画面。 |
 | 3 | `incomplete` | 视频的 `have/need` 是从头连续可读的字节数和声明末端，`size` 表示长度不足，`hole` 表示中途有洞。图文的 `missing_pages` 给出已确认页数和总页数。留在当前卡片继续播放，等缓存补齐后再查。 |
 | 4 | `ambiguous` | `no_match`、`close_scores`、`order_unconfirmed` 或 `multiple_candidates`。画面、页序或来源无法唯一确认，不保存。核对分辨率，等转场结束、遮挡消失后再试。 |
-| 5 | `nothing_playing` | `no_active_media` 表示没有活动媒体线索。确认机主已打开播放页。 |
+| 5 | `nothing_playing` | `no_active_media` 表示没有活动媒体线索。确认机主已打开播放页并在播放，暂停时也可能是这个结果。 |
 | 1 | `error` | 工具或权限失败、路径不安全、格式不支持、来源变化、传输校验失败或成品冲突。按 `reason` 检查，勿覆盖旧成品。 |
 | 2 | 参数错误 | 看标准错误里的用法，修正后再运行。帮助用 `wx-dlh redroid-save --help`。 |
 

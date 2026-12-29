@@ -801,8 +801,6 @@ def observe(args, temp):
             if elapsed >= 7 * count + 4:
                 break
         elif len(screens) > 1 and captured - start >= 4:
-            if suspect:
-                raise Stop("order_unconfirmed", "pictures")
             break
         time.sleep(min(1, 7 * count + 4 - elapsed) if count else 1)
     if not listing:
@@ -819,7 +817,7 @@ def observe(args, temp):
         listing["pictures"] = latest["pictures"]
         tokens = {v["token"] for v in listing["videos"]}
         listing["videos"].extend(v for v in latest["videos"] if v["token"] not in tokens)
-    return listing, screens, count, pages
+    return listing, screens, count, pages, suspect and not count
 
 
 def decode_image(source, png):
@@ -889,10 +887,12 @@ def choose_pages(pictures, count, pages):
 
 
 def _save(args, temp):
-    listing, screens, count, pages = observe(args, temp)
+    # An unreadable bar may be a video's own progress line over text, or a picture post on
+    # a busy background: a video may still match, one picture must not pass for the post.
+    listing, screens, count, pages, unread_bar = observe(args, temp)
     with ExitStack() as stack:
         selected = []
-        if count or listing["pictures"]:
+        if count or (listing["pictures"] and not unread_bar):
             directory = staging(stack, args.settings.process_dir)
             pictures = picture_candidates(args, listing["pictures"], directory)
             if count:
@@ -931,4 +931,6 @@ def _save(args, temp):
             )
         if partial:
             raise Stop("multiple_candidates", "video")
+        if unread_bar:
+            raise Stop("order_unconfirmed", "pictures")
         raise Stop("no_match", "video" if videos else "pictures")
