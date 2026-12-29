@@ -406,10 +406,11 @@ def receive(args, item, path):
     return expected
 
 
-def _detail_crop(w, h, x, y):
+def _detail_crop(w, h, x, y, grid=1):
     width, height = round(w / 8), round(h / 8)
     if min(width, height) < 8:
         raise Stop("unsupported")
+    width, height = (round(d / grid) * grid for d in (width, height))
     # Mixed differences cancel straight horizontal and vertical bar edges.
     return (
         f"crop={w}:{h}:{x}:{y}:exact=1,"
@@ -418,7 +419,7 @@ def _detail_crop(w, h, x, y):
     )
 
 
-def similarity(info, screen, *, video):
+def similarity(info, screen, *, video, at=None):
     """Compare exactly the same visible rectangle on both sides, excluding controls."""
     if min(info.width, info.height) <= 0:
         raise Stop("unsupported")
@@ -427,10 +428,27 @@ def similarity(info, screen, *, video):
     x, y = 584 - w // 2, 888 - h // 2
     top, bottom = max(240, y), min(1380, y + h)
     fps = f"fps={max(10, min(30, 1800 / info.duration)):g}," if video else ""
+    seek = []
+    grid = 3 if at is not None else 1
+    candidate = _detail_crop(w, bottom - top, 0, top - y, grid)
+    reference = _detail_crop(w, bottom - top, x, top, grid)
+    sync = "eof_action=repeat"
+    if at is not None:
+        if video:
+            # A still may have started seconds before the best sample.
+            start = max(0, at - 30)
+            seek = ["-ss", f"{start:.6f}", "-t", f"{at - start + 0.2:.6f}"]
+            fps = f"fps=30,trim=start={max(0, at - start - 0.2):.6f},"
+        # One white pixel stabilizes blank cells against NaN and noise without masking detail.
+        cells = ",untile=3x3,drawbox=0:0:1:1:white:fill,format=gray"
+        clock = ",settb=1/1000,setpts=N"
+        candidate += cells + clock
+        reference += cells + ",loop=-1:9" + clock
+        sync = "shortest=1"
     filters = (
-        f"[0:v:0]{fps}scale={w}:{h},{_detail_crop(w, bottom - top, 0, top - y)}[c];"
-        f"[1:v:0]{_detail_crop(w, bottom - top, x, top)}[s];"
-        "[c][s]corr=eof_action=repeat,metadata=print:file=-"
+        f"[0:v:0]{fps}scale={w}:{h},{candidate}[c];"
+        f"[1:v:0]{reference}[s];"
+        f"[c][s]corr={sync},metadata=print:file=-"
     )
     stdout = media.run_tool(
         "ffmpeg",
@@ -439,6 +457,7 @@ def similarity(info, screen, *, video):
             "-v",
             "error",
             "-xerror",
+            *seek,
             "-i",
             str(info.path),
             "-i",
@@ -454,9 +473,13 @@ def similarity(info, screen, *, video):
         timeout=180,
     )
     scores = [float(v) for v in re.findall(r"^lavfi\.corr\.corr_avg=(\S+)", stdout, re.M)]
-    if not scores:
+    times = re.findall(r"^frame:.*pts_time:(\S+)", stdout, re.M)
+    size = grid * grid
+    if not scores or len(scores) != len(times) or len(scores) % size:
         raise Stop("tool_error")
-    return max((v for v in scores if math.isfinite(v)), default=0.0)
+    scores = [v if math.isfinite(v) else -math.inf for v in scores]
+    best = max((min(scores[i : i + size]), float(times[i])) for i in range(0, len(scores), size))
+    return best if math.isfinite(best[0]) else (0.0, 0.0)
 
 
 @dataclass(frozen=True)
@@ -471,21 +494,23 @@ def match(screen, *, pictures=(), videos=(), unread_bar=False):
     for candidates, video in ((pictures, False), (videos, True)):
         for item in candidates:
             if item.digest not in scores:
-                scores[item.digest] = similarity(item.info, screen, video=video), item
+                score, at = similarity(item.info, screen, video=video)
+                scores[item.digest] = score, item, at
     ranked = sorted(scores.values(), key=lambda pair: pair[0], reverse=True)
     if not ranked or ranked[0][0] < 0.50:
         return None
-    best, winner = ranked[0]
+    best, winner, at = ranked[0]
     if winner in pictures:
         if unread_bar:
             raise Stop("order_unconfirmed", "pictures")
-        if any(score >= 0.50 and item in videos for score, item in ranked):
+        if any(score >= 0.50 and item in videos for score, item, _ in ranked):
             raise Stop("multiple_candidates")
         if sum(c.digest == winner.digest for c in pictures) > 1:
             raise Stop("multiple_candidates", "pictures")
     if len(ranked) > 1 and best - ranked[1][0] < 0.10 - 1e-12:
         raise Stop("close_scores", "video" if winner in videos else "pictures")
-    return winner
+    score, _ = similarity(winner.info, screen, video=winner in videos, at=at)
+    return winner if score >= 0.50 else None
 
 
 def filename(record):
@@ -969,9 +994,9 @@ def _save(args, temp):
                 raise Stop("multiple_candidates")
             if all(m or nearly_plain(s) for m, s in zip(matches, screens, strict=True)):
                 return publish(args, [winner], video=True)
-        if decode_error:
+        elif decode_error:
             raise decode_error
-        if any(m in pictures for m in matches):
+        elif any(m in pictures for m in matches):
             if any(item != matches[0] for item in matches):
                 raise Stop("order_unconfirmed", "pictures")
             if partial:
@@ -984,6 +1009,6 @@ def _save(args, temp):
             )
         if partial:
             raise Stop("multiple_candidates", "video")
-        if unread_bar:
+        if unread_bar and not winner:
             raise Stop("order_unconfirmed", "pictures")
         raise Stop("no_match", "video" if videos else "pictures")

@@ -90,6 +90,8 @@ class Tablet:
         self.frames = [bytes(1168 * 25)]
         self.details = {}
         self.scores = {}
+        self.cells = {}
+        self.best_time = 1.25
         self.on_screen = lambda index: None
         self.hevc = []
         self.tools_langs = "langs\nchi_sim\neng\n"
@@ -225,16 +227,23 @@ class Tablet:
             if "-filter_complex" in argv:
                 assert kw["stdin"] == subprocess.DEVNULL and "-nostdin" in argv
                 filters = argv[argv.index("-filter_complex") + 1]
-                assert "corr=eof_action=repeat,metadata=print:file=-" in filters
-                assert filters.count("scale=108:142:flags=area,format=gray,convolution=") == 2
                 source = Path(argv[argv.index("-i") + 1])
                 assert ("fps=" in filters) == (source.suffix == ".mp4")
-                score = self.scores.get(source.read_bytes(), 0.90)
-                if isinstance(score, list):
-                    score = score[
-                        Path(argv[argv.index("-i", argv.index("-i") + 1) + 1]).read_bytes()[-1] - 1
-                    ]
-                stdout = "".join(f"lavfi.corr.corr_avg={v}\n" for v in ("nan", score, 0.01))
+                screen = Path(argv[argv.index("-i", argv.index("-i") + 1) + 1])
+                index = screen.read_bytes()[-1] - 1
+                if "untile=" in filters:
+                    assert "corr=shortest=1,metadata=print:file=-" in filters
+                    assert ("-ss" in argv) == (source.suffix == ".mp4")
+                    values = self.cells.get(index, [0.50] * 9)
+                else:
+                    assert "corr=eof_action=repeat,metadata=print:file=-" in filters
+                    assert filters.count("scale=108:142:flags=area,format=gray,convolution=") == 2
+                    score = self.scores.get(source.read_bytes(), 0.90)
+                    values = ("nan", score[index] if isinstance(score, list) else score, 0.01)
+                stdout = "".join(
+                    f"frame:{i} pts:{i} pts_time:{i * self.best_time}\nlavfi.corr.corr_avg={v}\n"
+                    for i, v in enumerate(values)
+                )
                 return subprocess.CompletedProcess(argv, 0, stdout, "")
             return self.tools(argv, **kw)
         else:
@@ -436,11 +445,20 @@ def test_match_current_video(tablet, capsys):
 @pytest.mark.parametrize("duration,fps", [(7.476009, 30), (150, 12), (1200, 10)])
 def test_video_sampling_rate(tablet, capsys, duration, fps):
     tablet.add()
+    tablet.best_time = duration / 2
+    tablet.cells[0] = [0.1] * 9 + [0.5] * 9 + [0.1] * 9
     tablet.tools.rules[0] = ("-show_streams", PROBE_OUTPUT.replace("7.476009", str(duration)))
     invoke(capsys)
-    filters = [a[a.index("-filter_complex") + 1] for a in tablet.calls if "-filter_complex" in a]
-    assert len(filters) == len(tablet.screens)
-    assert all(f"fps={fps}," in f for f in filters)
+    calls = [a for a in tablet.calls if "-filter_complex" in a]
+    assert len(calls) == 2 * len(tablet.screens)
+    for whole, cells in zip(calls[::2], calls[1::2], strict=True):
+        assert f"fps={fps}," in whole[whole.index("-filter_complex") + 1]
+        start = max(0, tablet.best_time - 30)
+        assert cells.index("-ss") < cells.index("-t") < cells.index("-i")
+        assert float(cells[cells.index("-ss") + 1]) == pytest.approx(start)
+        assert float(cells[cells.index("-t") + 1]) == pytest.approx(tablet.best_time - start + 0.2)
+        filters = cells[cells.index("-filter_complex") + 1]
+        assert f"fps=30,trim=start={tablet.best_time - start - 0.2:.6f}," in filters
 
 
 @pytest.mark.parametrize("clear", [0, 4])
@@ -458,6 +476,42 @@ def test_shared_intro_does_not_confirm_video(tablet, capsys, partials):
         tablet.add(f"partial-{i}", clip()[:-2])
     tablet.scores[clip()] = [0.9, 0.06, 0.04, 0.05, 0.02]
     tablet.details = {i: bytes([124, 132]) * (146 * 142 // 2) for i in range(1, 5)}
+    result = invoke(capsys, 3 if partials == 1 else 4)
+    assert result["kind"] == "video"
+    assert result["reason"] == ("no_match", "size", "multiple_candidates")[partials]
+    if partials == 1:
+        assert (result["have"], result["need"]) == (len(clip()) - 2, len(clip()))
+    assert not logs() and not list(Path("download").glob("*"))
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_video_cell_mismatch(tablet, capsys, partial):
+    tablet.add()
+    if partial:
+        tablet.add("partial", clip()[:-2])
+    # Each frame fails a different cell. Combining the best cells would pass.
+    tablet.cells[4] = [0.9] * 8 + [0.49, 0.49] + [0.9] * 8
+    tablet.details[4] = bytes([124, 132]) * (146 * 142 // 2)
+    result = invoke(capsys, 3 if partial else 4)
+    assert result["kind"] == "video"
+    assert result["reason"] == ("size" if partial else "no_match")
+    if partial:
+        assert (result["have"], result["need"]) == (len(clip()) - 2, len(clip()))
+    assert not logs() and not list(Path("download").glob("*"))
+
+
+@pytest.mark.parametrize("case", ["old", "bar"])
+@pytest.mark.parametrize("partials", [0, 1, 2])
+def test_unconfirmed_video_reason(tablet, capsys, case, partials):
+    tablet.add()
+    for i in range(partials):
+        tablet.add(f"partial-{i}", clip()[:-2])
+    tablet.scores[clip()] = [0.9] * 4 + [0.05]
+    tablet.details[4] = bytes([124, 132]) * (146 * 142 // 2)
+    if case == "old":
+        tablet.picture(1).write_bytes(b"RIFF")
+    else:
+        tablet.frames = [unreadable_bar()]
     result = invoke(capsys, 3 if partials == 1 else 4)
     assert result["kind"] == "video"
     assert result["reason"] == ("no_match", "size", "multiple_candidates")[partials]
@@ -678,18 +732,51 @@ def test_redroid_conflict_and_failed_log(tablet, capsys, monkeypatch, error):
         "sides-white",
         "border-black",
         "border-white",
+        "video-half",
+        "video-quarter",
+        "picture-half",
+        "picture-quarter",
+        "slideshow",
+        "2fps",
+        "first-frame",
     ],
 )
 def test_redroid_real_ssim(tmp_path, case):
-    def render(name, source):
-        video, screen = tmp_path / f"{name}.mp4", tmp_path / f"{name}.png"
+    def render(name, source, *, picture=False, at="1"):
+        path = tmp_path / (name + (".png" if picture else ".mp4"))
+        screen = tmp_path / f"{name}-screen.png"
         display = "scale=1168:1200,pad=1168:1866:0:288"
+        encode = ["-frames:v", "1"] if picture else ["-c:v", "mpeg4"]
+        seek = [] if picture else ["-ss", at]
         for args in [
-            ["-f", "lavfi", "-i", source, "-c:v", "mpeg4", str(video)],
-            ["-ss", "1", "-i", str(video), "-vf", display, "-frames:v", "1", str(screen)],
+            ["-f", "lavfi", "-i", source, *encode, str(path)],
+            [*seek, "-i", str(path), "-vf", display, "-frames:v", "1", str(screen)],
         ]:
             subprocess.run(["ffmpeg", "-nostdin", "-v", "error", *args], check=True, timeout=20)
-        return video, screen
+        return path, screen
+
+    if case.endswith(("-half", "-quarter")):
+        picture = case.startswith("picture")
+        size = "416x384" if case.endswith("-half") else "292x272"
+        template = (
+            "testsrc2=s=584x600:r=4:d=2,drawgrid=w=24:h=24:t=4:c=white[bg];"
+            f"testsrc2=s={size}:r=4:d=2"
+        )
+        overlay = "[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2"
+        right, screen = render("right", template + overlay, picture=picture)
+        wrong, _ = render("wrong", template + ",hflip" + overlay, picture=picture)
+        for path in (right, wrong):
+            candidate = redroid.Candidate(media.probe(path), path.stem, 0)
+            pool = {"pictures" if picture else "videos": [candidate]}
+            assert redroid.match(screen, **pool) == (candidate if path == right else None)
+        return
+
+    if case in {"slideshow", "2fps", "first-frame"}:
+        rate, at = {"slideshow": ("1/4", "4"), "2fps": ("2", "1"), "first-frame": ("30", "0")}[case]
+        video, screen = render("slow", f"testsrc2=s=584x600:r={rate}:d=12", at=at)
+        candidate = redroid.Candidate(media.probe(video), "video", 0)
+        assert redroid.match(screen, videos=[candidate]) == candidate
+        return
 
     if case.startswith(("sides-", "border-")):
         layout, ink = case.split("-")
@@ -706,10 +793,10 @@ def test_redroid_real_ssim(tmp_path, case):
             video, screen = render(name, background + shapes + pad)
             clips.append((media.probe(video), screen))
         (left, first), (right, second) = clips
-        assert redroid.similarity(left, first, video=True) >= 0.50
-        assert redroid.similarity(right, second, video=True) >= 0.50
-        assert redroid.similarity(left, second, video=True) < 0.50
-        assert redroid.similarity(right, first, video=True) < 0.50
+        assert redroid.similarity(left, first, video=True)[0] >= 0.50
+        assert redroid.similarity(right, second, video=True)[0] >= 0.50
+        assert redroid.similarity(left, second, video=True)[0] < 0.50
+        assert redroid.similarity(right, first, video=True)[0] < 0.50
         return
 
     source = "testsrc2=s=584x600:r=4:d=2"
@@ -724,12 +811,14 @@ def test_redroid_real_ssim(tmp_path, case):
                 source += f",drawbox={box}:{ink}:fill"
     video, screen = render("clip", source)
     info = media.probe(video)
-    score = redroid.similarity(info, screen, video=True)
+    score, _ = redroid.similarity(info, screen, video=True)
     assert redroid.nearly_plain(screen) == (case == "blank")
     if case == "blank":
         assert score < 0.50
         return
     assert score > 0.95
+    candidate = redroid.Candidate(info, "clip", 0)
+    assert redroid.match(screen, videos=[candidate]) == candidate
     if case != "motion":
         other = tmp_path / "other.png"
         subprocess.run(
@@ -737,7 +826,7 @@ def test_redroid_real_ssim(tmp_path, case):
             check=True,
             timeout=20,
         )
-        assert redroid.similarity(info, other, video=True) < 0.50
+        assert redroid.similarity(info, other, video=True)[0] < 0.50
         return
     for ext in ("png", "jpg"):
         original = tmp_path / ("original." + ext)
@@ -763,7 +852,7 @@ def test_redroid_real_ssim(tmp_path, case):
         redroid.decode_image(raw, decoded)
         info = media.probe(decoded)
         assert (info.width, info.height) == (584, 600)
-        assert redroid.similarity(info, screen, video=False) > 0.9
+        assert redroid.similarity(info, screen, video=False)[0] > 0.9
 
 
 @pytest.mark.parametrize(
@@ -1035,6 +1124,22 @@ def test_missing_page_with_unrelated_originals(tablet, capsys, seen):
         picture_scores(tablet, [1] + [2] * 25)
     result = invoke(capsys, 3)
     assert (result["reason"], result["have"], result["need"]) == ("missing_pages", 2, 3)
+    assert not logs() and not list(Path("process").glob("*"))
+
+
+@pytest.mark.parametrize("pages", [False, True])
+def test_picture_cell_mismatch(tablet, capsys, pages):
+    if pages:
+        picture_post(tablet)
+    else:
+        tablet.picture(1)
+    tablet.cells[1] = [0.9] * 4 + [0.49] + [0.9] * 4
+    result = invoke(capsys, 3 if pages else 4)
+    assert result["kind"] == "pictures"
+    if pages:
+        assert (result["reason"], result["have"], result["need"]) == ("missing_pages", 2, 3)
+    else:
+        assert result["reason"] == "order_unconfirmed"
     assert not logs() and not list(Path("process").glob("*"))
 
 
