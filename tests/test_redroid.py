@@ -9,8 +9,10 @@ import shutil
 import struct
 import subprocess
 import sys
+from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
+from statistics import pstdev
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -230,13 +232,13 @@ class Tablet:
                 source = Path(argv[argv.index("-i") + 1])
                 screen = Path(argv[argv.index("-i", argv.index("-i") + 1) + 1])
                 index = screen.read_bytes()[-1] - 1
+                assert "fps=" not in filters and "trim=" not in filters
                 if "untile=" in filters:
                     assert "corr=shortest=1,metadata=print:file=-" in filters
                     assert ("-ss" in argv) == ("-t" in argv) == (source.suffix == ".mp4")
-                    assert "fps=" not in filters and "trim=" not in filters
+                    assert filters.count("untile=3x3,drawbox=0:0:1:1:0x979797:fill") == 2
                     values = self.cells.get(index, [0.50] * 9)
                 else:
-                    assert ("fps=" in filters) == (source.suffix == ".mp4")
                     assert "corr=eof_action=repeat,metadata=print:file=-" in filters
                     assert filters.count("scale=108:142:flags=area,format=gray,convolution=") == 2
                     score = self.scores.get(source.read_bytes(), 0.90)
@@ -444,8 +446,8 @@ def test_match_current_video(tablet, capsys):
     assert len(tablet.transfers) == 4
 
 
-@pytest.mark.parametrize("duration,fps", [(7.476009, 30), (150, 12), (1200, 10)])
-def test_video_sampling_rate(tablet, capsys, duration, fps):
+@pytest.mark.parametrize("duration", [7.476009, 150, 1200])
+def test_video_sampling_rate(tablet, capsys, duration):
     tablet.add()
     tablet.best_time = 0.1 if duration < 10 else duration / 2
     tablet.cells[0] = [0.1] * 9 + [0.5] * 9 + [0.1] * 9
@@ -454,7 +456,8 @@ def test_video_sampling_rate(tablet, capsys, duration, fps):
     calls = [a for a in tablet.calls if "-filter_complex" in a]
     assert len(calls) == 2 * len(tablet.screens)
     for whole, cells in zip(calls[::2], calls[1::2], strict=True):
-        assert f"fps={fps}," in whole[whole.index("-filter_complex") + 1]
+        assert "-ss" not in whole and "-t" not in whole
+        assert "-r" not in whole and "-r" not in cells
         seek = cells[cells.index("-ss") : cells.index("-i")]
         assert seek == ["-ss", f"{max(0, tablet.best_time - 0.2):.6f}", "-t", "0.4"]
         assert "loop=99:9" in cells[cells.index("-filter_complex") + 1]
@@ -735,6 +738,10 @@ def test_redroid_conflict_and_failed_log(tablet, capsys, monkeypatch, error):
         "video-quarter",
         "picture-half",
         "picture-quarter",
+        "video-soft",
+        "picture-soft",
+        "video-black",
+        "fast-motion",
         "slideshow",
         "2fps",
         "first-frame",
@@ -754,16 +761,47 @@ def test_redroid_real_ssim(tmp_path, case):
             subprocess.run(["ffmpeg", "-nostdin", "-v", "error", *args], check=True, timeout=20)
         return path, screen
 
-    if case.endswith(("-half", "-quarter")):
-        picture = case.startswith("picture")
-        size = "416x384" if case.endswith("-half") else "292x272"
-        template = (
-            "testsrc2=s=584x600:r=4:d=2,drawgrid=w=24:h=24:t=4:c=white[bg];"
-            f"testsrc2=s={size}:r=4:d=2"
+    overlay = "[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2"
+    if case == "fast-motion":
+        source = (
+            "color=black:s=584x600:r=30:d=2,drawgrid=w=24:h=24:t=4:c=white[bg];"
+            "color=black:s=1320x272:r=30:d=2,drawgrid=w=128:h=48:t=8:c=white,"
+            "crop=584:272:12*n:0"
         )
-        overlay = "[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2"
-        right, screen = render("right", template + overlay, picture=picture)
-        wrong, _ = render("wrong", template + ",hflip" + overlay, picture=picture)
+        video, screen = render("fast", source + overlay)
+        # At 10 fps the scan skips frame 30 and favors a similar grid at 0.6 s.
+        info = replace(media.probe(video), duration=190)
+        candidate = redroid.Candidate(info, "video", 0)
+        assert redroid.match(screen, videos=[candidate]) == candidate
+        return
+
+    if case.startswith(("video-", "picture-")):
+        picture = case.startswith("picture")
+        soft = case.endswith(("-soft", "-black"))
+        if soft:
+            template = "color=black:s=584x600:r=4:d=2,drawgrid=w=24:h=24:t=4:c=white[bg];"
+            content = (
+                "nullsrc=s=584x272:r=4:d=2,geq=lum='45+4*sin(X/7)*sin(Y/7)':cb=128:cr=128,"
+                "format=yuv420p"
+            )
+        else:
+            size = "416x384" if case.endswith("-half") else "292x272"
+            template = "testsrc2=s=584x600:r=4:d=2,drawgrid=w=24:h=24:t=4:c=white[bg];"
+            content = f"testsrc2=s={size}:r=4:d=2"
+        other = content + ",hflip"
+        if case == "video-black":
+            other = "testsrc2=s=584x272:r=4:d=2,drawbox=c=black:t=fill:enable='eq(n,4)'"
+        right, screen = render("right", template + content + overlay, picture=picture)
+        wrong, second = render("wrong", template + other + overlay, picture=picture)
+        if soft:
+            detail = redroid._detail_crop(1168, 1092, 0, 288, grid=3).split(",untile=")[0]
+            for shot in (screen, second):
+                for x in (0, 49, 98):
+                    cell = redroid._gray_crop(shot, f"{detail},crop=49:45:{x}:45", 49 * 45)
+                    if shot == second and case == "video-black":
+                        assert pstdev(cell) < 1
+                    else:
+                        assert pstdev(cell) > 1
         for path in (right, wrong):
             candidate = redroid.Candidate(media.probe(path), path.stem, 0)
             pool = {"pictures" if picture else "videos": [candidate]}

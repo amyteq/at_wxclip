@@ -412,11 +412,18 @@ def _detail_crop(w, h, x, y, grid=1):
         raise Stop("unsupported")
     width, height = (round(d / grid) * grid for d in (width, height))
     # Mixed differences cancel straight horizontal and vertical bar edges.
-    return (
+    filters = (
         f"crop={w}:{h}:{x}:{y}:exact=1,"
         f"scale={width}:{height}:flags=area,format=gray,"
         "convolution=0m='1 0 -1 0 0 0 -1 0 1':0rdiv=0.5:0bias=128"
     )
+    if grid > 1:
+        # One shared pixel stabilizes blank cells with ~1/3 variance at the σ=1 detail cutoff.
+        pixels = (width // grid) * (height // grid)
+        gray = 128 + int(math.sqrt(pixels / 3))
+        color = f"{gray:02x}" * 3
+        filters += f",untile={grid}x{grid},drawbox=0:0:1:1:0x{color}:fill,format=gray"
+    return filters
 
 
 def similarity(info, screen, *, video, at=None):
@@ -427,7 +434,6 @@ def similarity(info, screen, *, video, at=None):
     w, h = round(info.width * scale), round(info.height * scale)
     x, y = 584 - w // 2, 888 - h // 2
     top, bottom = max(240, y), min(1380, y + h)
-    fps = f"fps={max(10, min(30, 1800 / info.duration)):g}," if video and at is None else ""
     seek = []
     grid = 3 if at is not None else 1
     candidate = _detail_crop(w, bottom - top, 0, top - y, grid)
@@ -436,14 +442,12 @@ def similarity(info, screen, *, video, at=None):
     if at is not None:
         if video:
             seek = ["-ss", f"{max(0, at - 0.2):.6f}", "-t", "0.4"]
-        # One white pixel stabilizes blank cells against NaN and noise without masking detail.
-        cells = ",untile=3x3,drawbox=0:0:1:1:white:fill,format=gray"
         clock = ",settb=1/1000,setpts=N"
-        candidate += cells + clock
-        reference += cells + ",loop=99:9" + clock
+        candidate += clock
+        reference += ",loop=99:9" + clock
         sync = "shortest=1"
     filters = (
-        f"[0:v:0]{fps}scale={w}:{h},{candidate}[c];"
+        f"[0:v:0]scale={w}:{h},{candidate}[c];"
         f"[1:v:0]{reference}[s];"
         f"[c][s]corr={sync},metadata=print:file=-"
     )
