@@ -162,8 +162,12 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def distance(a, b):
+    return sum(abs(x - y) for x, y in zip(a, b, strict=True))
+
+
 def similar(a, b):
-    return sum(abs(x - y) for x, y in zip(a, b, strict=True)) < 12 * 128
+    return distance(a, b) < 12 * 128
 
 
 def private(path, *, directory=False):
@@ -299,7 +303,6 @@ class Journal:
                     raise ValueError
             except (ValueError, TypeError, KeyError, AttributeError, RecursionError, OverflowError):
                 raise Stop("conflict") from None
-        self.prior = {id(row) for row in self.rows}
         self.library = library(args.settings)
         for row in self.rows:
             if row["status"] in SUCCESS:
@@ -460,9 +463,12 @@ class Gallery:
     cards: list[Card]
     labels: list[int]
     origin: int = 0
+    fixed: int = 223
 
     def stable(self, other):
-        if self.labels != other.labels or len(self.cards) != len(other.cards):
+        if self.fixed != other.fixed or self.labels != other.labels:
+            return False
+        if len(self.cards) != len(other.cards):
             return False
         for a, b in zip(self.cards, other.cards, strict=True):
             if (a.x, a.y, a.end) != (b.x, b.y, b.end):
@@ -512,7 +518,17 @@ class Gallery:
                     valid.append((dy, pairs, any(matches)))
         require(len(valid) == 1, "lost_overlap")
         dy, pairs, anchored = valid[0]
-        require(anchored and dy <= END - TOP - 894, "lost_overlap")
+        require((anchored or not swiped) and dy <= END - TOP - 894, "lost_overlap")
+        if not swiped:
+            for a, b in pairs:
+                if not a.complete or a.cover == b.cover:
+                    continue
+                # A closer match across positions can reveal a swap despite identical text.
+                change = distance(a.cover, b.cover)
+                for c, d in pairs:
+                    if a.text == c.text and a.plain == d.plain:
+                        moved = distance(a.cover, d.cover)
+                        require(moved >= min(change, distance(c.cover, d.cover)), "lost_overlap")
         return dy, pairs
 
     def shared(self, a, new, b, dy):
@@ -527,14 +543,13 @@ class Gallery:
             j = i + dy * WIDTH
             before.extend(self.gray[j : j + 400 : 23])
             after.extend(new.gray[i : i + 400 : 23])
-        if sum(abs(x - y) for x, y in zip(before, after, strict=True)) >= len(before) * 12:
+        if distance(before, after) >= len(before) * 12:
             return False
         return True if all(max(s) - min(s) >= 4 for s in (before, after)) else None
 
 
 def geometry(gray):
     require(fraction(gray, BG, 580, TOP, 8, END - TOP) >= 0.999, "column_gap")
-    require(fraction(gray, DARK, 12, 215, 146, 32) > 0.015, "month")
     cards = []
     for x in (12, 590):
         # Leave the month column out. A cover can have a few gray scan lines.
@@ -564,21 +579,30 @@ def geometry(gray):
     cards.sort(key=lambda c: (c.y, c.x))
     require(cards, "empty_gallery")
     # Small glyphs can occupy only a few pixels per line, even in a legible label.
-    margin = crop(gray, 10, TOP, 155, END - TOP).translate(DARK)
+    top = 195
+    margin = crop(gray, 10, top, 155, END - top).translate(DARK)
     ink = [margin.count(1, i, i + 155) >= 2 for i in range(0, len(margin), 155)]
     for card in cards:
         if card.x == 12:
-            ink[card.y - TOP : card.end - TOP] = [False] * (card.end - card.y)
+            ink[card.y - top : card.end - top] = [False] * (card.end - card.y)
+    fixed = None
     labels = []
     for start, stop in spans(ink):
-        y = TOP + start
+        y = top + start
+        # The incoming month pushes the pinned one up. Only the lowest whole line applies.
+        if y < cards[0].y:
+            if start and 15 <= stop - start <= 20:
+                require(fixed or y <= 275, "month")
+                fixed = y
+            continue
         if labels and y - labels[-1] < 32:
             continue
         require(stop - start <= 42 and not any(c.y <= y < c.end for c in cards), "month")
         labels.append(y)
     if labels and ink[-1] and END - labels[-1] <= 42:
         labels.pop()
-    return Gallery(gray, cards, labels)
+    require(fixed, "month")
+    return Gallery(gray, cards, labels, fixed=fixed)
 
 
 def month_label(value, current):
@@ -672,11 +696,15 @@ class Screen:
         self.fresh(2)
         require(self.read(492, 54, 130, 38) == "Channels")
         require(self.read(1015, 48, 148, 54) == "Select")
-        months = [month_label(self.read(5, 209, 170, 40), self.current)]
-        for y in layout.labels:
-            months.append(
-                None if y == TOP else month_label(self.read(5, y - 6, 171, 40), self.current)
-            )
+        months = []
+        latest = self.current
+        for y in [layout.fixed, *layout.labels]:
+            box = (5, y - 14, 170, 40) if y == layout.fixed else (5, y - 6, 171, 40)
+            month = month_label(self.read(*box), self.current)
+            if month > latest:
+                month = ""
+            months.append(month)
+            latest = month or latest
         return layout, months
 
     def player(self):
@@ -861,30 +889,25 @@ class Tablet:
         self.send(FILTERS, s, "tap", 584, 429)
 
     def gallery(self):
-        for attempt in range(3):
-            s = self.screen(GALLERY)
-            layout, months = s.gallery()
-            if "" not in months or attempt == 2:
-                return s, layout, months
-            self.wait(1)
+        screen = self.screen(GALLERY)
+        return screen, *screen.gallery()
 
     def date_cards(self, layout, months, last, pairs):
         previous = self.last_month
         for index, value in enumerate(months):
             cards = [c for c in layout.cards if sum(y < c.y for y in layout.labels) == index]
-            known = next((a for a, b in pairs if b in cards), None)
-            month = value or last[index] or (known.month if known else previous)
-            require(month, "month")
-            require(not index or value is None or month <= previous, "month")
+            known = [a for a, b in pairs if b in cards]
+            confirmed = value or next((a.month for a in known if a.precision == "month"), "")
+            previous = confirmed or last[index] or previous
+            month = confirmed or (known[0].month if known else previous)
             for card in cards:
                 card.month = month
                 card.precision = "month" if value else "month_assumed"
-                if value is None and known:
-                    card.precision = known.precision
-            previous = month
-        require(
-            all(a.month == b.month for a, b in pairs if a.complete and b.complete), "lost_overlap"
-        )
+        for a, b in pairs:
+            if a.complete and a.precision == "month_assumed":
+                b.month, b.precision = a.month, a.precision
+            elif a.complete and b.complete:
+                require(a.month == b.month, "lost_overlap")
         self.last_month = previous
 
     def stable(self, prior=None, *, swiped=False):
@@ -895,9 +918,13 @@ class Tablet:
             waiting = False
             try:
                 screen, new, months = self.gallery()
+                same = old and old.stable(new)
+                if not same:
+                    last, unclear = months, 0
+                unclear = unclear + 1 if "" in months else 0
                 if (
-                    old
-                    and old.stable(new)
+                    same
+                    and (not unclear or unclear >= 3)
                     and all(not m or last[i] == m for i, m in enumerate(months))
                 ):
                     plain = [c for c in new.cards if c.plain]
@@ -905,6 +932,8 @@ class Tablet:
                     dy, pairs = prior.shift_to(new, swiped=swiped) if prior else (0, [])
                     new.origin = prior.origin + dy if prior else 0
                     self.date_cards(new, months, last, pairs)
+                    if not all(c.month for c in new.cards):
+                        break
                     accepted = [b for a, b in pairs if a.plain or a.complete]
                     covers = {
                         (c.x, new.origin + c.y, c.month, c.text) for c in plain if c not in accepted
@@ -913,7 +942,7 @@ class Tablet:
                         screen.fresh()
                         self.waited.update(covers)
                         return screen, new
-                old, last = new, months
+                old, last = new, [m or last[i] for i, m in enumerate(months)]
             except Stop as exc:
                 reason = str(exc)
                 if reason not in SETTLING and not (waiting and reason == "lost_overlap"):
@@ -921,6 +950,7 @@ class Tablet:
                 old = None
             require(time.monotonic() - start < 45, reason)
             self.wait(1)
+        raise Stop("month")
 
     def player(self):
         screen, (notice, pictures) = self.arrive(PLAYER, Screen.player)
@@ -1136,7 +1166,7 @@ class Run:
         for index, (row, result) in enumerate(self.results.values(), 1):
             status = result["status"]
             counts[status] += 1
-            for reason in dict.fromkeys((result["reason"], row.get("review"))):
+            for reason in dict.fromkeys((result["reason"], row.get("review"), result["review"])):
                 if not reason:
                     continue
                 reasons[reason] += 1
@@ -1263,6 +1293,7 @@ class Run:
 
     def walk(self):
         self.tablet.enter()
+        self.book.prior = {id(row) for row in self.book.rows}
         self.ordered = []
         positions = {}
         still = 0

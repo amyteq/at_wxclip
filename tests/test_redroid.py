@@ -2522,7 +2522,7 @@ def gallery(cards, labels=()):
     paint(data, (440, 44, 288, 60, 255), (492, 60, 130, 24, 40), (1015, 60, 148, 24, 40))
     for dx in range(8):
         paint(data, (630 + dx, 70 + dx, 2, 2, 40), (645 - dx, 70 + dx, 2, 2, 40))
-    paint(data, (24, 130, 1120, 65, 255), (17, 220, 115, 20, 130))
+    paint(data, (24, 130, 1120, 65, 255), (17, 223, 115, 18, 130))
     for y in labels:
         paint(data, (17, y, 115, 20, 130))
     for x, y, height, shade in cards:
@@ -3391,7 +3391,7 @@ def test_run_gallery_late_and_assumed_month(replay, capsys):
         if command == "screencap -p" and replay.reads[LIST] >= 4:
             replay.month = ""
         if command == "input tap 295 552":
-            assert replay.reads[LIST] >= 10
+            assert replay.reads[LIST] == 4 + 3
 
     replay.before = load
     assert batch(replay, capsys)["saved"] == 1
@@ -3643,11 +3643,47 @@ def test_run_group_grew(replay, capsys, same_video):
         replay.inputs.clear()
         report = batch(replay, capsys)
         assert report["bottom"] and report["already_saved"] == 2
-        assert report["reasons"] == {"group_grew": 2}
-        assert [item["card"] for item in report["items"]] == [1, 2]
+        expected = [(1, "group_grew"), (2, "group_grew")]
+        if first:
+            expected.append((2, "first_already_saved"))
+        assert report["reasons"] == Counter(reason for _, reason in expected)
+        assert report["items"] == [
+            dict(card=card, month="2024-02", reason=reason) for card, reason in expected
+        ]
         assert [row["review"] for row in rows()] == ["group_grew"] * 2
         assert replay.inputs == ROUTE + (["tap 873 552", BACK] if first else []) + [SWIPE] * 3
         assert len(logs()) == 1
+
+
+@pytest.mark.parametrize("case", ["new", "complete", "partial"])
+def test_run_group_takeover(replay, capsys, case):
+    source = replay.t.add()
+    pair = gallery([(12, 270, 700, 60), (590, 270, 700, 65)])
+    if case != "new":
+        replay.pages = [pair]
+    complete = case == "complete"
+
+    def take(action):
+        if action == BACK and replay.inputs.count(BACK) == (2 if complete else 1):
+            replay.page = CHAT
+            replay.pages = [pair]
+        if replay.page == PLAYER:
+            if case == "new":
+                other = replay.inputs.count(ROUTE[0]) == 2 and action == "tap 295 552"
+            else:
+                other = action == "tap 873 552"
+            source.write_bytes(clip(b"other") if other else clip())
+
+    replay.on_input = take
+    report = batch(replay, capsys)
+    assert report["bottom"] and report["saved"] == (1 if case == "new" else 2)
+    right = ["tap 873 552", BACK]
+    resumed = right + ROUTE if complete else ROUTE + right
+    assert replay.inputs == ROUTE + ["tap 295 552", BACK] + resumed + [SWIPE] * 3
+    assert report["reasons"].get("group_grew", 0) == (0 if complete else 2)
+    assert [r["review"] for r in rows()] == ([None] * 2 if complete else ["group_grew"] * 2)
+    if complete:
+        assert not report["items"] and not report["reasons"]
 
 
 def test_run_nontransitive_covers(replay, capsys):
@@ -3723,46 +3759,155 @@ def test_run_cut_top_item(replay, capsys):
     assert not report["seen"] and replay.inputs == ROUTE
 
 
+def month_page(cards, labels, offset):
+    page = gallery([(x, y - offset, h, shade) for x, y, h, shade in cards])
+    paint(page, (17, 223, 115, 18, 237))
+    headings = [(223, 129)]
+    for shade, y in enumerate(labels, 130):
+        y -= offset
+        if y <= 223:
+            headings = [(223, shade)]
+        else:
+            if len(headings) == 1:
+                headings[0] = (min(223, y - 56), headings[0][1])
+            headings.append((y, shade))
+    for y, shade in headings:
+        top = max(195, y)
+        paint(page, (17, top, 115, min(y + 20, 1780) - top, shade))
+    return page
+
+
+def month_ocr(replay, bad):
+    read = replay.read
+    readings = []
+
+    def ocr(pgm):
+        if not pgm.startswith((b"P5\n170 ", b"P5\n171 ")):
+            return read(pgm)
+        pixels = pgm.split(b"\n", 3)[-1]
+        shades = [shade for shade in range(129, 133) if shade in pixels]
+        if len(shades) == 1 and pixels.count(shades[0]) == 115 * 20:
+            value = f"2024-0{133 - shades[0]}"
+        else:
+            value = bad
+        readings.append((replay.index, value))
+        return value
+
+    replay.read = ocr
+    return readings
+
+
+@pytest.mark.parametrize("y", range(223, 281))
+def test_run_month_push(replay, y):
+    replay.page = LIST
+    replay.pages = [month_page([(12, y + 40, 700, 60)], [y], 0)]
+    readings = month_ocr(replay, "garbage" if y % 2 else "2023-11")
+    screen = redroid_run.Screen(SimpleNamespace(serial="fake", run_month="2024-04-01"))
+    layout, months = screen.gallery()
+    assert readings == [(0, "2024-03")] and months == ["2024-03-01"]
+    assert not layout.labels
+
+
 @pytest.mark.parametrize("cut", [0, 1, 10, 19])
 def test_run_month_edges(replay, capsys, cut):
     replay.t.add()
-    replay.month = "2024-04"
     labels = [1000, 1760 + cut, 2540]
     cards = [(12, y, 700, 60 + 30 * i) for i, y in enumerate([270, 1040, 1820, 2580])]
-    replay.pages.clear()
-    for offset in (0, 430, 746 + cut, 1200, 1526, 1900):
-        page = gallery([(x, y - offset, h, shade) for x, y, h, shade in cards])
-        for i, y in enumerate(labels):
-            top = max(254, y - offset)
-            bottom = min(1780, y - offset + 20)
-            paint(page, (17, top, 115, bottom - top, 130 + i))
-            if y == labels[1] and not offset and cut == 1:
-                paint(page, (17, top + 9, 115, 1, 237))
-        replay.pages.append(page)
-    read = replay.read
-    clipped = []
-
-    def ocr(pgm):
-        if pgm.startswith(b"P5\n170 "):
-            if replay.index == 2 and cut == 10:
-                return "2024-0X"
-            return ["2024-04", "2024-04", "2024-04", "2024-03", "2024-02", "2024-02"][replay.index]
-        if pgm.startswith(b"P5\n171 "):
-            pixels = pgm.split(b"\n", 3)[-1]
-            shade = pixels[6 * 171 + 20]
-            if pixels.count(shade) != 115 * 20 or (replay.index, shade) in [(0, 131), (2, 130)]:
-                clipped.append(shade)
-                return "garbage"
-            return f"2024-0{133 - shade}"
-        return read(pgm)
-
-    replay.read = ocr
+    replay.pages = [
+        month_page(cards, labels, offset) for offset in (0, 430, 746 + cut, 1200, 1526, 1900)
+    ]
+    if cut == 1:
+        paint(replay.pages[0], (17, 1770, 115, 1, 237))
+    bad = "garbage" if cut % 2 else "2023-11"
+    readings = month_ocr(replay, bad)
     assert batch(replay, capsys)["bottom"]
-    assert not clipped
+    assert (0, "2024-02") not in readings and all(m != bad for _, m in readings)
     assert [r["card_date"] for r in rows()] == [f"2024-0{m}-01" for m in (4, 3, 2, 1)]
 
 
-@pytest.mark.parametrize("bad", ["2024-1I", "2024-13", "Last week"])
+def test_run_month_empty_section(replay, capsys):
+    replay.t.add()
+    cards = [(12, 270, 560, 60), (12, 920, 700, 90), (12, 1680, 690, 150)]
+    replay.pages = [month_page(cards, [880, 1640], dy) for dy in (0, 600)]
+    month_ocr(replay, "garbage")
+    read = replay.read
+
+    def obscure(pgm):
+        value = read(pgm)
+        return "" if replay.index and value == "2024-04" else value
+
+    replay.read = obscure
+    assert batch(replay, capsys)["bottom"]
+    assert [r["card_date"] for r in rows()] == ["2024-04-01", "2024-03-01", "2024-02-01"]
+
+
+def test_run_month_assumed_overlap(replay, capsys):
+    replay.t.add()
+    cards = [(12, 270, 700, 60), (12, 1040, 700, 90), (590, 1040, 800, 150)]
+    replay.pages = [
+        gallery([(x, y - dy, h, v) for x, y, h, v in cards], [1000 - dy]) for dy in (0, 550)
+    ]
+    replay.inline = ""
+
+    def clarify(action):
+        if action == SWIPE:
+            replay.inline = "2024-01"
+
+    replay.on_input = clarify
+    assert batch(replay, capsys)["bottom"]
+    assert [(r["card_date"], r["date_precision"]) for r in rows()] == [
+        ("2024-02-01", "month"),
+        ("2024-02-01", "month_assumed"),
+        ("2024-01-01", "month"),
+    ]
+
+
+def test_run_month_overlap_before_last(replay, capsys):
+    replay.t.add()
+    cards = [(12, 270, 700, 60), (12, 1040, 800, 90)]
+    replay.pages = [
+        gallery([(x, y - dy, h, v) for x, y, h, v in cards], [1000 - dy]) for dy in (0, 550)
+    ]
+
+    first = True
+
+    def obscure(command):
+        nonlocal first
+        if replay.index and command == "screencap -p":
+            replay.inline = "2023-11" if first else ""
+            first = False
+
+    replay.before = obscure
+    assert batch(replay, capsys)["bottom"]
+    assert rows()[1]["card_date"] == "2024-01-01"
+    assert rows()[1]["date_precision"] == "month_assumed"
+
+
+@pytest.mark.parametrize("bad", ["9096-11", "2096-11"])
+def test_run_month_future_first(replay, capsys, bad):
+    replay.month = bad
+    assert batch(replay, capsys, code=1)["stop"] == "month"
+    assert replay.reads[LIST] == 3
+    assert replay.inputs == ROUTE and not BOOK.exists()
+
+
+@pytest.mark.parametrize("clear", [True, False])
+def test_run_month_out_of_order(replay, capsys, clear):
+    replay.pages = [gallery([(12, 270, 700, 60), (12, 1040, 700, 120)], [1000])]
+    replay.t.add()
+    replay.inline = "2024-03"
+
+    def correct(command):
+        if replay.reads[LIST] == 2 and command == "screencap -p" and clear:
+            replay.inline = "2024-01"
+
+    replay.before = correct
+    assert batch(replay, capsys)["bottom"]
+    assert rows()[1]["card_date"] == ("2024-01-01" if clear else "2024-02-01")
+    assert rows()[1]["date_precision"] == ("month" if clear else "month_assumed")
+
+
+@pytest.mark.parametrize("bad", ["2024-1I", "2024-13", "9096-11", "2096-11", "Last week"])
 @pytest.mark.parametrize("fixed", [True, False])
 def test_run_month_ocr(replay, capsys, fixed, bad):
     replay.t.add()
@@ -3776,7 +3921,7 @@ def test_run_month_ocr(replay, capsys, fixed, bad):
 
         replay.on_input = change
     else:
-        replay.pages = [gallery([(12, 310, 700, 60)], [270])]
+        replay.pages = [gallery([(12, 270, 700, 60), (12, 1040, 700, 120)], [1000])]
         replay.inline = bad
     if bad == "Last week":
         assert batch(replay, capsys, code=1)["stop"] == "month"
@@ -3867,6 +4012,57 @@ def test_run_edge_strip(replay, capsys, shade):
         paint(page, (12, 1740 - dy, 560, 40, shade))
         replay.pages.append(page)
     assert batch(replay, capsys)["seen"] == 2
+
+
+@pytest.mark.parametrize("case", ["single", "late", "mixed", "swipe"])
+def test_run_plain_screen(replay, capsys, case):
+    replay.t.add()
+    cards = [(12, 270, 700, 255)]
+    if case != "single":
+        cards.append((590, 270, 700, 255))
+    replay.pages = [gallery(cards)]
+    late = case in ("late", "mixed")
+    if case == "mixed":
+        paint(replay.pages[0], (590, 270, 560, 564, 0))
+    if case == "swipe":
+        replay.pages.append(gallery([(x, y - 550, h, v) for x, y, h, v in cards]))
+    taps = []
+    loaded = gallery([(12, 270, 700, 60), (590, 270, 700, 110)])
+
+    def load(command):
+        if late and replay.t.now >= 44:
+            replay.pages[0] = loaded
+        if replay.page == LIST and command.startswith("input tap"):
+            taps.append(replay.t.now)
+
+    replay.before = load
+    report = batch(replay, capsys, code=int(not late))
+    assert report["seen"] == len(taps) == len(cards)
+    assert 18 <= taps[0] <= 20
+    if late:
+        assert report["bottom"] and taps[1] > 44
+    else:
+        assert report["stop"] == "lost_overlap" and replay.inputs[-1:] == [SWIPE]
+
+
+@pytest.mark.parametrize("shades", [(0, 255), (60, 65), (60, 150)])
+def test_run_same_text_swapped(replay, capsys, shades):
+    replay.t.add()
+
+    def pair(left, right):
+        page = gallery([(12, 270, 700, left), (590, 270, 700, right)])
+        if 0 in shades:
+            paint(page, (12 if left == 0 else 590, 270, 560, 564, 0))
+        return page
+
+    def change(action):
+        if action == BACK:
+            replay.pages[0] = pair(*reversed(shades))
+
+    replay.pages = [pair(*shades)]
+    replay.on_input = change
+    assert batch(replay, capsys, code=1)["stop"] == "lost_overlap"
+    assert replay.inputs == ROUTE + ["tap 295 552", BACK]
 
 
 def test_run_plain_only_overlap(replay, capsys):
