@@ -617,6 +617,7 @@ def fake_cli(monkeypatch, provider, usage=USAGE):
         hang=None,
         interrupt=None,
         held_pipe=False,
+        wait_hangs=False,
         killed=[],
     )
 
@@ -668,6 +669,9 @@ def fake_cli(monkeypatch, provider, usage=USAGE):
         def wait(self, timeout):
             assert fake.killed
             assert timeout == 1
+            if fake.wait_hangs:
+                self.wait_timed_out = True
+                raise subprocess.TimeoutExpired(self.argv, timeout)
             self.reaped = True
 
     monkeypatch.setattr(subprocess, "Popen", Child)
@@ -1346,11 +1350,21 @@ def test_subscription_in_worker_thread(provider, windows, monkeypatch):
 @pytest.mark.parametrize("step", [0, 1])
 @pytest.mark.parametrize("windows", [False, True])
 @pytest.mark.parametrize(
-    "failure", ["timeout", "held_pipe", "interrupt", "drain_interrupt", "error"]
+    ("failure", "wait_hangs"),
+    [
+        ("timeout", False),
+        ("held_pipe", False),
+        ("held_pipe", True),
+        ("interrupt", False),
+        ("interrupt", True),
+        ("drain_interrupt", False),
+        ("error", False),
+    ],
 )
-def test_cli_timeout_kills_process_group(provider, step, windows, failure, monkeypatch):
+def test_cli_timeout_kills_process_group(provider, step, windows, failure, wait_hangs, monkeypatch):
     fake = fake_cli(monkeypatch, provider)
     fake.hang = step
+    fake.wait_hangs = wait_hangs
     fake.held_pipe = failure in ("held_pipe", "drain_interrupt")
     if failure in ("interrupt", "drain_interrupt"):
         fake.interrupt = KeyboardInterrupt()
@@ -1387,7 +1401,11 @@ def test_cli_timeout_kills_process_group(provider, step, windows, failure, monke
         assert child.stdout.closed and child.stderr.closed
         assert child.stdin is None or child.stdin.closed
     for call in fake.calls:
-        assert call.reaped and not call.cwd.exists()
+        if wait_hangs and call.step == step:
+            assert call.wait_timed_out and not call.reaped
+        else:
+            assert call.reaped
+        assert not call.cwd.exists()
         if hasattr(call, "output"):
             assert not call.output.parent.exists()
 
