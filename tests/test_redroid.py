@@ -51,6 +51,7 @@ def test_redroid_arguments(monkeypatch, capsys):
 
 
 CACHE = "data/com.tencent.mm/cache/" + "a" * 32 + "/finder"
+OTHER_LINK = f"/data/{CACHE}/tmp/odd..name"
 PNG = b"\x89PNG\r\n\x1a\n" + struct.pack(">I4sII", 13, b"IHDR", 1168, 1866)
 FULL = "finder_image_full_image_"
 
@@ -363,19 +364,22 @@ def test_growing_video_between_scans(tablet, capsys, complete):
     assert not any(token.startswith("video-") for token in tablet.transfers)
 
 
-@pytest.mark.parametrize("replace", [False, True])
-def test_complete_video_changed_between_scans(tablet, capsys, replace):
+@pytest.mark.parametrize("change", ["write", "replace", "mtime"])
+def test_complete_video_changed_between_scans(tablet, capsys, change):
     path = tablet.add()
     tablet.picture(1)
     tablet.scores[PNG + b"\1"] = 0.1
 
-    def change(n):
+    def mutate(n):
         if n == 2:
-            if replace:
+            if change == "mtime":
+                os.utime(path, (10, 10))
+                return
+            if change == "replace":
                 path.rename(path.with_name("old"))
             path.write_bytes(clip(b"new"))
 
-    tablet.on_screen = change
+    tablet.on_screen = mutate
     assert failed_copy(capsys) == "source_changed"
 
 
@@ -423,9 +427,10 @@ def test_bad_boundaries_or_no_hole_support(tablet, capsys, data):
 
 
 def test_nothing_playing(tablet, capsys):
-    tablet.links.extend(["/data/" + CACHE + "/tmp/secret", "/other/" + CACHE + "/video/secret"])
+    tablet.picture(1)
+    tablet.links = [OTHER_LINK, "/other/" + CACHE + "/video/secret"]
     assert invoke(capsys, 5)["reason"] == "no_active_media"
-    assert not tablet.transfers
+    assert not tablet.transfers and not logs() and not list(Path("process").glob("*"))
     assert ["-s", "127.0.0.1:15557", "exec-out", "screencap", "-p"] in [a[1:] for a in tablet.calls]
     assert any(
         a[4] == "redroid-m5-rebuild" and a[9] == "redroid-wechat-galaxy"
@@ -774,7 +779,7 @@ def test_redroid_real_ssim(tmp_path, case):
         video, screen = render("fast", source + overlay)
         # At 10 fps the scan skips frame 30 and favors a similar grid at 0.6 s.
         info = replace(media.probe(video), duration=190)
-        candidate = redroid.Candidate(info, "video", 0)
+        candidate = redroid.Candidate(info, "video")
         assert redroid.match(screen, videos=[candidate]) == candidate
         return
 
@@ -806,7 +811,7 @@ def test_redroid_real_ssim(tmp_path, case):
                     else:
                         assert pstdev(cell) > 1
         for path in (right, wrong):
-            candidate = redroid.Candidate(media.probe(path), path.stem, 0)
+            candidate = redroid.Candidate(media.probe(path), path.stem)
             pool = {"pictures" if picture else "videos": [candidate]}
             assert redroid.match(screen, **pool) == (candidate if path == right else None)
         return
@@ -815,7 +820,7 @@ def test_redroid_real_ssim(tmp_path, case):
         rate, at = {"slideshow": ("1/40", "40"), "2fps": (2, "1"), "first-frame": (30, "0")}[case]
         duration = 80 if case == "slideshow" else 2
         video, screen = render("slow", f"testsrc2=s=584x600:r={rate}:d={duration}", at=at)
-        candidate = redroid.Candidate(media.probe(video), "video", 0)
+        candidate = redroid.Candidate(media.probe(video), "video")
         assert redroid.match(screen, videos=[candidate]) == candidate
         return
 
@@ -858,7 +863,7 @@ def test_redroid_real_ssim(tmp_path, case):
         assert score < 0.50
         return
     assert score > 0.95
-    candidate = redroid.Candidate(info, "clip", 0)
+    candidate = redroid.Candidate(info, "clip")
     assert redroid.match(screen, videos=[candidate]) == candidate
     if case != "motion":
         other = tmp_path / "other.png"
@@ -947,9 +952,11 @@ def test_vm_reader_scope(tablet, case, monkeypatch):
     before = snapshot()
     opened = []
     listed = []
+    inspected = []
     writes = []
     original = os.open
     original_list = os.listdir
+    original_stat = os.stat
     unlink = os.unlink
     symlink = os.symlink
 
@@ -973,10 +980,16 @@ def test_vm_reader_scope(tablet, case, monkeypatch):
         listed.append(os.fstat(fd).st_ino)
         return original_list(fd)
 
+    def record_stat(*args, **kwargs):
+        st = original_stat(*args, **kwargs)
+        inspected.append(st.st_ino)
+        return st
+
     script = redroid.vm_script()
     with monkeypatch.context() as m:
         m.setattr(os, "open", record)
         m.setattr(os, "listdir", listing)
+        m.setattr(os, "stat", record_stat)
         for operation in [
             "rename",
             "replace",
@@ -997,10 +1010,13 @@ def test_vm_reader_scope(tablet, case, monkeypatch):
                 0,
                 clip() + hashlib.sha256(clip()).digest(),
             )
+            tablet.links = [str(sentinel)]
+            result = scan(tablet)
+            assert result["videos"] == result["pictures"] == []
         else:
             assert code != 0 and not out and not opened
     assert not writes
-    assert sentinel.stat().st_ino not in opened
+    assert sentinel.stat().st_ino not in opened + inspected
     if case == "swap":
         assert item.is_symlink() and sentinel.read_bytes() == b"private"
     else:
@@ -1010,9 +1026,10 @@ def test_vm_reader_scope(tablet, case, monkeypatch):
         assert opened == [item.stat().st_ino] * 2
 
 
-def test_vm_reader_multiple_roots(tablet, capsys):
+@pytest.mark.parametrize("link", [f"/data/{CACHE}/video/xWT111", OTHER_LINK])
+def test_vm_reader_multiple_roots(tablet, capsys, link):
     tablet.add()
-    tablet.links.append(tablet.links[0].replace("a" * 32, "B" * 32))
+    tablet.links.append(link.replace("a" * 32, "B" * 32))
     assert invoke(capsys, 4)["reason"] == "multiple_candidates"
     assert not tablet.transfers
 
@@ -1088,11 +1105,20 @@ def picture_scores(t, order):
 
 def picture_post(t, order=(2, 3, 1), times=(1, 2, 3)):
     t.frames = [bar(3, p) for p in order]
-    for i, stamp in enumerate(times, 1):
-        t.picture(i, stamp)
+    originals = [t.picture(i, stamp) for i, stamp in enumerate(times, 1)]
     picture_scores(t, order)
     t.add("finder_video_img_bgm_audio", b"invalid")
     (t.image / "finder_image_thumb_image_1").write_bytes(b"invalid")
+    return originals
+
+
+def test_picture_post_without_open_media(tablet, capsys):
+    originals = picture_post(tablet)
+    tablet.links = [OTHER_LINK]
+    result = invoke(capsys)
+    assert result["status"] == "saved"
+    for page, original in enumerate(originals, 1):
+        assert (Path(result["path"]) / f"page-{page:03d}.png").read_bytes() == original.read_bytes()
 
 
 def test_picture_post_order(tablet, capsys):
@@ -1127,14 +1153,44 @@ def test_picture_post_order(tablet, capsys):
     assert invoke(capsys, 1)["reason"] == "conflict"
 
 
-@pytest.mark.parametrize(
-    "case", ["reverse", "same", "wrong", "missing", "count", "unclear", "duplicate"]
-)
-def test_picture_post_not_confirmed(tablet, capsys, case):
-    times = {"reverse": (2, 1, 3), "same": (1, 1, 3), "missing": (1, 2)}.get(case, (1, 2, 3))
-    picture_post(tablet, times=times)
+@pytest.mark.parametrize("case", ["reverse", "same", "wrong", "rewrite", "replay"])
+def test_picture_post_ignores_times(tablet, capsys, case):
+    times = {"reverse": (2, 1, 3), "same": (1, 1, 3), "replay": (4, 5, 3)}.get(case, (1, 2, 3))
+    originals = picture_post(tablet, times=times)
+    expected = (1, 2, 3)
     if case == "wrong":
         picture_scores(tablet, (1, 3, 2))
+        expected = (2, 1, 3)
+    elif case == "replay":
+        tablet.picture(4, 1)
+        tablet.picture(5, 2)
+    elif case == "rewrite":
+
+        def rewrite(n):
+            if n == 3:  # Pages 2 and 3 have already been shown.
+                for stamp, path in enumerate(originals[1:], 10):
+                    os.utime(path, (stamp, stamp))
+
+        tablet.on_screen = rewrite
+    result = invoke(capsys)
+    assert result["status"] == "saved"
+    directory = Path(result["path"])
+    for page, original in enumerate(expected, 1):
+        assert (directory / f"page-{page:03d}.png").read_bytes() == PNG + bytes([original])
+
+
+def test_listed_picture_replaced_between_scans(tablet, capsys):
+    page = tablet.picture(1)
+    replacement = tablet.image / "replacement"
+    replacement.write_bytes(PNG + b"\2")
+    tablet.on_screen = lambda n: replacement.replace(page) if n == 2 else None
+    assert invoke(capsys, 1)["reason"] == "source_changed"
+    assert not logs()
+
+
+@pytest.mark.parametrize("case", ["missing", "count", "unclear", "duplicate"])
+def test_picture_post_not_confirmed(tablet, capsys, case):
+    picture_post(tablet, times=(1, 2) if case == "missing" else (1, 2, 3))
     if case == "count":
         tablet.frames[1] = bar(4, 3)
     if case == "unclear":

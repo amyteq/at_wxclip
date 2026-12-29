@@ -79,9 +79,10 @@ def _vm_reader(tablet, request, output):
     if not data.startswith("/") or data == "/":
         raise SystemExit(21)
 
+    roots = set()
     active = set()
     base = "/data/com.tencent.mm/cache/"
-    pattern = re.compile(r"([a-fA-F0-9]{32})/finder/(video|image)/(.*)", re.S)
+    pattern = re.compile(r"([a-fA-F0-9]{32})/finder/([^/]+)/(.*)", re.S)
     for pid in docker("top", tablet, "-eo", "pid").decode().split()[1:]:
         if not pid.isdecimal():
             raise SystemExit(21)
@@ -100,9 +101,11 @@ def _vm_reader(tablet, request, output):
             for prefix in (data + base, "/data" + base):
                 if link.startswith(prefix) and (match := pattern.fullmatch(link[len(prefix) :])):
                     root, folder, name = match.groups()
-                    active.add((root, folder, safe(name)))
+                    if folder in ("video", "image"):
+                        active.add((folder, safe(name)))
+                    if name and folder not in (".", ".."):
+                        roots.add(root)
 
-    roots = {root for root, _, _ in active}
     if len(roots) > 1:
         raise SystemExit(24)
     if not roots:
@@ -129,7 +132,10 @@ def _vm_reader(tablet, request, output):
     def version(folder, name, st):
         if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
             raise SystemExit(21)
-        fields = (root, name, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+        fields = (root, name, st.st_dev, st.st_ino, st.st_size)
+        # WeChat updates picture timestamps in batches as pages are shown.
+        if folder == "video":
+            fields += (st.st_mtime_ns, st.st_ctime_ns)
         return folder + "-" + hashlib.sha256(ascii(fields).encode()).hexdigest()
 
     def header(fd, start, limit):
@@ -192,7 +198,7 @@ def _vm_reader(tablet, request, output):
         token = version(folder, name, st)
         if request != "scan" and request != token:
             return None
-        item = dict(token=token, size=st.st_size, mtime_ns=st.st_mtime_ns)
+        item = dict(token=token, size=st.st_size)
         if folder == "image" and request == "scan":
             return item
 
@@ -237,7 +243,7 @@ def _vm_reader(tablet, request, output):
 
     videos, pictures = [], []
     music = "finder_video_img_bgm_"
-    opened = [n for _, f, n in active if f == "video" and not n.startswith(music)]
+    opened = [n for f, n in active if f == "video" and not n.startswith(music)]
     for folder, items in (("video", videos), ("image", pictures)):
         if request != "scan" and not request.startswith(folder + "-"):
             continue
@@ -263,7 +269,7 @@ def _vm_reader(tablet, request, output):
                 folder != "image"
                 or exc.filename != "image"
                 or request != "scan"
-                or any(f == "image" for _, f, _ in active)
+                or any(f == "image" for f, _ in active)
             ):
                 raise
     if request != "scan":
@@ -271,6 +277,7 @@ def _vm_reader(tablet, request, output):
     result = dict(
         videos=videos,
         pictures=pictures,
+        media_open=bool(active),
         root=hashlib.sha256(root.encode()).hexdigest(),
     )
     output.write(json.dumps(result).encode())
@@ -489,7 +496,6 @@ def similarity(info, screen, *, video, at=None):
 class Candidate:
     info: media.MediaInfo
     digest: str
-    mtime_ns: int
 
 
 def match(screen, *, pictures=(), videos=(), unread_bar=False):
@@ -805,7 +811,11 @@ def scan(args):
     listing = json.loads(guest(args))
     if listing is None:
         return None
-    if not isinstance(listing, dict) or not is_digest(listing.get("root")):
+    if (
+        not isinstance(listing, dict)
+        or not is_digest(listing.get("root"))
+        or not isinstance(listing.get("media_open"), bool)
+    ):
         raise Stop("tool_error")
     for key in ("videos", "pictures"):
         entries = listing.get(key)
@@ -815,7 +825,7 @@ def scan(args):
             if (
                 not isinstance(item, dict)
                 or not isinstance(item.get("token"), str)
-                or not all(type(item.get(k)) is int for k in ("size", "mtime_ns"))
+                or type(item.get("size")) is not int
             ):
                 raise Stop("tool_error")
             if key == "videos" and (
@@ -867,7 +877,7 @@ def observe(args, temp):
         elif len(screens) > 1 and captured - start >= 4:
             break
         time.sleep(min(1, 7 * count + 4 - elapsed) if count else 1)
-    if not listing:
+    if not listing or (not count and not listing["media_open"]):
         raise Stop("no_active_media")
     if count or listing["pictures"]:
         # Newly cached originals can join, but never replace listed versions.
@@ -924,13 +934,13 @@ def decode_image(source, png):
 def picture_candidates(args, items, directory, *, strict):
     pictures = []
     error = None
-    for i, item in enumerate(sorted(items, key=lambda p: p["mtime_ns"])):
+    for i, item in enumerate(sorted(items, key=lambda p: p["token"])):
         raw = directory / f"{i}.raw"
         digest = receive(args, item, raw)
         png = directory / f"{i}.png"
         try:
             decode_image(raw, png)
-            pictures.append(Candidate(media.probe(png, run=text_run), digest, item["mtime_ns"]))
+            pictures.append(Candidate(media.probe(png, run=text_run), digest))
         except (Stop, media.MediaError) as exc:
             if strict:
                 raise
@@ -947,9 +957,7 @@ def choose_pages(pictures, count, pages):
             raise Stop("order_unconfirmed", "pictures")
         if page is None:
             continue
-        if (chosen and page.mtime_ns <= chosen[-1].mtime_ns) or sum(
-            c.mtime_ns == page.mtime_ns for c in pictures
-        ) > 1:
+        if page in chosen:
             raise Stop("order_unconfirmed", "pictures")
         chosen.append(page)
     if len(chosen) < count:
@@ -982,7 +990,7 @@ def _save(args, temp):
             info = media.probe(path, run=text_run)
             if not math.isfinite(info.duration) or info.duration <= 0:
                 raise Stop("unsupported", "video")
-            videos.append(Candidate(info, digest, item["mtime_ns"]))
+            videos.append(Candidate(info, digest))
         if count:
             if any(match(screen, videos=videos) for screen in screens):
                 raise Stop("multiple_candidates")
