@@ -6,6 +6,7 @@ that tries to climb out of the download directory. The downloader itself is a st
 `tests/test_downloader.py` covers the real one.
 """
 
+import hashlib
 import io
 import json
 import os
@@ -18,6 +19,7 @@ import urllib.error
 import urllib.request
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -28,7 +30,7 @@ from wx_dlh.config import Settings
 from wx_dlh.downloader import DownloadResult, suggest_filename
 from wx_dlh.inject import asset_source
 from wx_dlh.keystream import keystream
-from wx_dlh.server import Dashboard, Job, make_server, parse_byte_range
+from wx_dlh.server import Dashboard, DashboardHandler, Job, make_server, parse_byte_range
 
 KEY = "1234567890"
 #: The key from the background notes: 20 digits, and a float rounds it to
@@ -158,6 +160,7 @@ def settings(captures: Path, downloads: Path) -> Settings:
         server_host="127.0.0.1",
         server_port=0,  # the OS picks, so the suite never fights for a port
         download_dir=downloads,
+        process_dir=downloads.parent / "processed",
         capture_dir=captures,
     )
 
@@ -962,3 +965,249 @@ def test_preload_recovery_partial_moved_during_dashboard_listing(dashboard, down
 
     monkeypatch.setattr(Path, "is_file", move_during_poll)
     assert dashboard.downloads() == []
+
+
+def offline_get(dashboard, path, headers=None):
+    """Drive the GET dispatcher including Range handling, without creating a socket."""
+    handler = object.__new__(DashboardHandler)
+    handler.server = SimpleNamespace(dashboard=dashboard)
+    handler.headers = headers or {}
+    handler.path = path
+    handler.wfile = io.BytesIO()
+    status = []
+    fields = {}
+    handler.send_response = status.append
+    handler.send_header = fields.__setitem__
+    handler.end_headers = lambda: None
+    handler.do_GET()
+    return status[0], fields, handler.wfile.getvalue()
+
+
+@pytest.fixture
+def redroid_feed(settings, dashboard):
+    write_log(settings.capture_dir, "captures-test.jsonl", [media_payload(1)])
+    settings.download_dir.mkdir()
+    stage = settings.download_dir / ".redroid-work"
+    stage.mkdir()
+    (stage / "0.mp4").write_bytes(b"not public")
+    base = dict(
+        source="Redroid",
+        card_date="2024-02-29",
+        author="<作者>",
+        saved_at="2025-12-01T12:00:00.835295+00:00",
+    )
+    digest = hashlib.sha256(MP4_HEAD).hexdigest()
+    video = dict(
+        **base,
+        title="视频",
+        name=f"2024-02-29-视频-{digest[:10]}.mp4",
+        kind="video",
+        sha256=digest,
+        duration_s=12.5,
+    )
+    (settings.download_dir / video["name"]).write_bytes(MP4_HEAD)
+    contents = [b"png1", b"png2"]
+    group = hashlib.sha256(b"".join(hashlib.sha256(c).digest() for c in contents)).hexdigest()
+    pictures = dict(
+        **base,
+        title="<图文>",
+        name=f"2024-02-29-图文-{group[:10]}",
+        kind="pictures",
+        sha256=group,
+        duration_s=None,
+        pages=[],
+    )
+    directory = settings.process_dir / pictures["name"]
+    directory.mkdir(parents=True)
+    for i, c in enumerate(contents, 1):
+        name = f"page-{i:03d}.png"
+        (directory / name).write_bytes(c)
+        digest = hashlib.sha256(c).hexdigest()
+        pictures["pages"].append(dict(file=name, sha256=digest, png_sha256=digest))
+    (directory / "text.txt").write_text("<script>合成</script>\n", encoding="utf-8")
+    (directory / "shots.json").write_text("{}")
+    (directory / "text.json").write_text("{}")
+    (directory / "page-003.png").write_bytes(b"unregistered")
+    log = CaptureLog(settings.capture_dir, name="redroid")
+    log.append(video)
+    return dashboard, log, video, pictures, directory
+
+
+def test_redroid_dashboard_mixed(redroid_feed):
+    dashboard, log, video, pictures, _ = redroid_feed
+    line = json.dumps(pictures, ensure_ascii=False).encode() + b"\n"
+    cut = line.index("文".encode()) + 1
+    with log.path.open("ab") as stream:
+        stream.write(line[:cut])
+    assert [entry["name"] for entry in dashboard.state()["downloads"]] == [video["name"]]
+    with log.path.open("ab") as stream:
+        stream.write(line[cut:])
+    state = dashboard.state()
+    assert len(state["logs"]) == 1 and "redroid-" not in str(state["logs"])
+    assert [item["url"] for item in state["media"]] == [media_payload(1)["url"]]
+    rows = {item["kind"]: item for item in state["downloads"]}
+    assert len(state["downloads"]) == 2
+    for expected in [video, pictures]:
+        row = rows[expected["kind"]]
+        assert "url" not in row and "decode_key" not in row
+        assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+00:00", row["modified"])
+        for field in ["title", "author", "card_date", "duration_s", "source"]:
+            assert row[field] == expected[field]
+        with pytest.raises(LookupError):
+            dashboard.start_download(row["name"])
+    assert rows["pictures"]["page_count"] == 2
+    assert rows["pictures"]["modified"] == "2025-12-01T12:00:00+00:00"
+    code, headers, body = offline_get(dashboard, "/files/" + video["name"], {"range": "bytes=4-7"})
+    assert (code, body, headers["content-range"]) == (206, b"ftyp", "bytes 4-7/12")
+    prefix = "/pictures/" + pictures["sha256"] + "/"
+    assert [offline_get(dashboard, prefix + str(i))[2] for i in (1, 2)] == [b"png1", b"png2"]
+    code, headers, body = offline_get(dashboard, prefix + "text")
+    assert code == 200 and headers["content-type"].startswith("text/plain")
+    assert body.decode() == "<script>合成</script>\n"
+    (dashboard.settings.download_dir / video["name"]).unlink()
+    dashboard.settings.download_dir.rename(dashboard.settings.download_dir.with_name("moved"))
+    assert [row["kind"] for row in dashboard.downloads()] == ["pictures"]
+
+
+@pytest.mark.parametrize("linked_root", [False, True])
+def test_redroid_dashboard_paths(redroid_feed, linked_root):
+    dashboard, log, video, pictures, directory = redroid_feed
+    if linked_root:
+        root = directory.parent
+        external = root.rename(root.with_name("external"))
+        root.symlink_to(external, target_is_directory=True)
+    log.append(pictures)
+    assert any(row["kind"] == "pictures" for row in dashboard.downloads())
+    prefix = "/pictures/" + pictures["sha256"] + "/"
+    assert offline_get(dashboard, prefix + "1")[0] == 200
+    for tail in (
+        "0",
+        "3",
+        "/1",
+        "../1",
+        "%2e%2e%2f1",
+        "..\\1",
+        "1%2F..",
+        "text.txt",
+        "shots.json",
+        "page-003.png",
+        "text.json",
+        "1/2",
+        "%252e%252e",
+    ):
+        assert offline_get(dashboard, prefix + tail)[0] == 404
+    assert offline_get(dashboard, "/pictures/" + "f" * 64 + "/1")[0] == 404
+    for name in [".redroid-work%2F0.mp4", "%2Fsecret", "..%5Csecret", log.path.name]:
+        assert offline_get(dashboard, "/files/" + name)[0] == 404
+    for name, route in [("page-001.png", "1"), ("text.txt", "text")]:
+        page = directory / name
+        original = page.rename(directory / ("other-" + name))
+        page.symlink_to(original)
+        assert offline_get(dashboard, prefix + route)[0] == 404
+        page.unlink()
+        original.rename(page)
+    moved = directory.rename(directory.with_name("elsewhere"))
+    directory.symlink_to(moved, target_is_directory=True)
+    assert offline_get(dashboard, prefix + "1")[0] == 404
+    directory.unlink()
+    moved.rename(directory)
+    for bad in ("../elsewhere", "/secret", "..\\secret", "%2e%2e"):
+        log.path.write_text(json.dumps(pictures | {"name": bad}) + "\n")
+        assert offline_get(dashboard, prefix + "text")[0] == 404
+    pictures["pages"][0]["file"] = "shots.json"
+    log.path.write_text(json.dumps(pictures) + "\n")
+    assert offline_get(dashboard, prefix + "1")[0] == 404
+    link = dashboard.settings.download_dir / "link.mp4"
+    link.symlink_to(link.parent / video["name"])
+    assert dashboard.file_path(link.name) is None
+
+
+def test_redroid_dashboard_render(redroid_feed):
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node is needed for the simulated dashboard DOM")
+    dashboard, log, video, pictures, _ = redroid_feed
+    log.append(pictures)
+    script = r"""
+    const fs = require("fs"), assert = require("assert");
+    class Element {
+      constructor(tag) { this.tag = tag; }
+      children = [];
+      textContent = "";
+      appendChild(e) { this.children.push(e); }
+      append(...items) { this.children.push(...items); }
+      addEventListener(name, fn) { this[name] = fn; }
+      scrollIntoView() {}
+      pause() {}
+      set innerHTML(value) { throw Error("unsafe HTML"); }
+    }
+    const nodes = {};
+    const get = id => nodes[id] ??= new Element(id);
+    const {state, text, prefix} = JSON.parse(fs.readFileSync(0,"utf8"));
+    const page = {
+      document: {getElementById:get,createElement:tag=>new Element(tag)},
+      fetch: url => {
+        if (url==="/api/state") return new Promise(()=>{});
+        assert.equal(url,prefix+"text");
+        return Promise.resolve({ok:true,text:async()=>text});
+      }
+    };
+    require("vm").runInNewContext(fs.readFileSync(process.argv[1],"utf8"),page);
+    page.render(state);
+    const walk = n => [n,...(n.children||[]).flatMap(walk)];
+    const byTag = (n,tag) => walk(n).filter(x=>x.tag===tag);
+    const label = n => walk(n).map(x=>x.textContent).join(" ");
+    assert.equal(byTag(get("media"),"button")[0].textContent,"下载");
+    const rows=get("files").children;
+    assert.equal(rows.length,2);
+    for(const row of rows) {
+      assert(!label(row).includes("下载"));
+      for(const field of ["Redroid","<作者>","2024-02-29"]) assert(label(row).includes(field));
+    }
+    const video=rows.find(row=>label(row).includes("视频"));
+    assert(label(video).includes("12.5"));
+    const [a]=byTag(video,"a");
+    assert.equal(a.textContent,"另存为");
+    assert.equal(a.href,"/files/"+encodeURIComponent(a.download));
+    byTag(video,"button")[0].click();
+    assert.equal(get("video").src,a.href);
+    const post=rows.find(row=>label(row).includes("<图文>"));
+    assert(label(post).includes("不适用"));
+    assert.equal(byTag(post,"a").length,0);
+    (async()=>{
+      await byTag(post,"button")[0].click();
+      assert.deepEqual(byTag(get("pictures"),"img").map(e=>e.src),[prefix+"1",prefix+"2"]);
+      assert(label(get("pictures")).includes(text));
+    })().catch(e=>{console.error(e);process.exitCode=1});
+    """
+    prefix = "/pictures/" + pictures["sha256"] + "/"
+    payload = dict(state=dashboard.state(), prefix=prefix, text="<script>合成</script>")
+    subprocess.run(
+        [node, "-e", script, str(asset_source("dashboard.js"))],
+        input=json.dumps(payload),
+        text=True,
+        check=True,
+        timeout=10,
+    )
+
+
+def test_redroid_serve_process_directory(tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setenv("WX_DLH_PROCESS_DIR", str(tmp_path))
+    monkeypatch.setattr("wx_dlh.server.serve", lambda settings: seen.append(settings) or 0)
+    assert main(["serve"]) == 0
+    assert seen[0].process_dir == tmp_path
+
+
+def test_proxy_names_unchanged(dashboard, captures, downloads):
+    item = media_payload(5, token="?temporary") | {"description": "猫 in a box!"}
+    write_log(captures, "captures-one.jsonl", [item])
+    digest = hashlib.sha1(item["url"].encode(), usedforsecurity=False).hexdigest()[:10]
+    name = f"猫-in-a-box-{digest}.mp4"
+    assert dashboard.destination(dashboard.find(item["url"])) == downloads / name
+    assert suggest_filename(item["url"], description=item["description"]) == name
+    assert dashboard.start_download(item["url"]).name == name
+    dashboard.close()
+    assert (downloads / name).read_bytes() == MP4_HEAD
+    with pytest.raises(LookupError):
+        dashboard.start_download(item["url"] + "?other")
