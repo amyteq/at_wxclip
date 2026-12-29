@@ -187,21 +187,31 @@ def _add_ocr_options(parser: argparse.ArgumentParser) -> None:
 def _add_model_options(parser: argparse.ArgumentParser) -> None:
     """Options shared by `summarize` and `process`."""
     parser.add_argument(
+        "--provider",
+        choices=summarize_module.MODEL_VARS,
+        help="summary service (WX_DLH_PROVIDER, default anthropic)",
+    )
+    parser.add_argument(
         "--model",
-        default=summarize_module.DEFAULT_MODEL,
-        help=f"which model to ask (default {summarize_module.DEFAULT_MODEL})",
+        help=f"model name (Anthropic default {summarize_module.DEFAULT_MODEL}, required elsewhere)",
+    )
+    parser.add_argument(
+        "--openai-base-url", help="OpenAI-compatible API base including version (OPENAI_BASE_URL)"
+    )
+    parser.add_argument(
+        "--openai-token-field",
+        choices=summarize_module.TOKEN_FIELDS,
+        help="OpenAI response limit field (default max_completion_tokens)",
     )
     parser.add_argument(
         "--effort",
-        default=summarize_module.DEFAULT_EFFORT,
         choices=["low", "medium", "high", "xhigh", "max"],
-        help=f"how hard it should think (default {summarize_module.DEFAULT_EFFORT})",
+        help=f"Anthropic effort only (default {summarize_module.DEFAULT_EFFORT})",
     )
     parser.add_argument(
         "--max-tokens",
         type=int,
-        default=summarize_module.DEFAULT_MAX_TOKENS,
-        help=f"response ceiling (default {summarize_module.DEFAULT_MAX_TOKENS})",
+        help=f"API response ceiling (default {summarize_module.DEFAULT_MAX_TOKENS}, APIs only)",
     )
     parser.add_argument(
         "--max-images",
@@ -464,11 +474,9 @@ def build_parser(defaults: Settings | None = None) -> argparse.ArgumentParser:
         "summarize",
         help="ask a model what the clip was about",
         description=(
-            "Sends the extracted text and a few of the stills to the Messages API and "
-            "writes summary.md. Give it a video and it runs the two earlier steps first; "
-            "give it a directory and it reuses what is in there, which is what makes "
-            "iterating on the prompt cheap. Needs ANTHROPIC_API_KEY (or "
-            "ANTHROPIC_AUTH_TOKEN); --dry-run prints the request instead of sending it."
+            "Sends extracted text and selected stills to one API or subscription CLI and "
+            "writes summary.md. A video runs the earlier steps, a directory reuses them. "
+            "Use --dry-run to preview without calling the model or checking login."
         ),
     )
     summarize.add_argument(
@@ -921,6 +929,10 @@ def _ocr_kwargs(args: argparse.Namespace) -> dict:
 
 def _model_kwargs(args: argparse.Namespace) -> dict:
     return {
+        "env": _env(),
+        "provider": args.provider,
+        "openai_base_url": args.openai_base_url,
+        "openai_token_field": args.openai_token_field,
         "model": args.model,
         "effort": args.effort,
         "max_tokens": args.max_tokens,
@@ -988,11 +1000,20 @@ def _redact(body: dict) -> dict:
     `--dry-run` is for reading the prompt, and four base64 jpegs would bury it.
     """
     shown = json.loads(json.dumps(body))
-    for message in shown.get("messages") or []:
-        for block in message.get("content") or []:
-            source = block.get("source") if isinstance(block, dict) else None
-            if isinstance(source, dict) and "data" in source:
+    envelope = json.loads(shown["stdin"]) if shown.get("provider") == "claude-cli" else None
+    for message in [envelope["message"]] if envelope else shown.get("messages", []):
+        content = message["content"]
+        if isinstance(content, str):
+            continue
+        for block in content:
+            if block["type"] == "image":
+                source = block["source"]
                 source["data"] = f"<{len(source['data'])} base64 chars>"
+            elif block["type"] == "image_url":
+                url = block["image_url"]
+                url["url"] = f"<{len(url['url'].partition(',')[2])} base64 chars>"
+    if envelope:
+        shown["stdin"] = json.dumps(envelope, ensure_ascii=False) + "\n"
     return shown
 
 
@@ -1021,27 +1042,12 @@ def cmd_summarize(args: argparse.Namespace) -> int:
                 shots, directory, redo=args.redo, **_ocr_kwargs(args)
             ).text
 
-        if args.dry_run:
-            # Built with the same arguments the real call would use, so what is printed
-            # is the request itself and not an approximation of it.
-            content = summarize_module.build_content(
-                text,
-                summarize_module.pick_images(shots.shots if shots else (), args.max_images),
-                info=info,
-                image_width=args.image_width or None,
-            )
-            body = summarize_module.build_body(
-                content,
-                model=args.model,
-                max_tokens=args.max_tokens,
-                effort=args.effort,
-            )
-            print(json.dumps(_redact(body), ensure_ascii=False, indent=2))
-            return 0
-
         summary = summarize_module.summarize(
-            text, shots or (), info=info, env=_env(), **_model_kwargs(args)
+            text, shots or (), info=info, dry_run=args.dry_run, **_model_kwargs(args)
         )
+        if args.dry_run:
+            print(json.dumps(_redact(summary), ensure_ascii=False, indent=2))
+            return 0
     except (MediaError, SummarizeError, FileNotFoundError, OSError) as exc:
         return _fail(str(exc))
 
@@ -1058,7 +1064,7 @@ def cmd_process(args: argparse.Namespace) -> int:
             args.out,
             shot_options=_shot_kwargs(args),
             extract_options=_ocr_kwargs(args),
-            summarize_options={**_model_kwargs(args), "env": _env()},
+            summarize_options=None if args.no_summary else _model_kwargs(args),
             with_summary=not args.no_summary,
             redo=args.redo,
         )

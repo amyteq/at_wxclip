@@ -23,20 +23,23 @@ httpx, both to keep mitmproxy the only runtime dependency. One POST to a documen
 is less code than either of those, and it keeps the whole tool installable as one thing.
 If mitmproxy ever loosens that pin, this is about thirty lines to replace with the SDK.
 
-Credentials come from the environment the same way the SDK would read them:
-`ANTHROPIC_API_KEY`, or `ANTHROPIC_AUTH_TOKEN` for an OAuth token. wx-dlh does not store
-or log either one.
+The default Messages API and OpenAI-compatible Chat Completions each use their own
+environment credentials. Subscription calls use the official tools via summary_cli.
 """
 
 from __future__ import annotations
 
 import base64
+import http.client
+import ipaddress
 import json
 import os
+import re
 import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -45,6 +48,14 @@ from wx_dlh.frames import Shot, ShotSet
 from wx_dlh.media import FFMPEG, MediaInfo, Runner, run_default, run_tool
 
 API_URL = "https://api.anthropic.com/v1/messages"
+OPENAI_BASE_URL = "https://api.openai.com/v1"
+TOKEN_FIELDS = ("max_completion_tokens", "max_tokens")
+MODEL_VARS = {
+    "anthropic": "WX_DLH_ANTHROPIC_MODEL",
+    "openai": "WX_DLH_OPENAI_MODEL",
+    "claude-cli": "WX_DLH_CLAUDE_CLI_MODEL",
+    "codex-cli": "WX_DLH_CODEX_CLI_MODEL",
+}
 
 #: The Messages API version header. Not a model version - it pins the request/response
 #: shape, and is required on every call.
@@ -150,6 +161,12 @@ def encode_image(
     if not path.is_file():
         raise SummarizeError(f"{path} is not a file")
     data = path.read_bytes()
+    if data.startswith(b"\xff\xd8\xff"):
+        media_type = "image/jpeg"
+    elif data.startswith(b"\x89PNG\r\n\x1a\n"):
+        media_type = "image/png"
+    else:
+        raise SummarizeError("expected a JPEG or PNG still")
     if width:
         with tempfile.TemporaryDirectory(prefix="wx-dlh-img-") as tmp:
             smaller = Path(tmp) / "small.jpg"
@@ -172,7 +189,8 @@ def encode_image(
             )
             if smaller.is_file():
                 data = smaller.read_bytes()
-    return "image/jpeg", base64.standard_b64encode(data).decode("ascii")
+                media_type = "image/jpeg"
+    return media_type, base64.standard_b64encode(data).decode("ascii")
 
 
 def describe_clip(info: MediaInfo | None, *, description: str = "", nickname: str = "") -> str:
@@ -235,10 +253,11 @@ class Summary:
     text: str
     model: str = DEFAULT_MODEL
     images: int = 0
-    input_tokens: int = 0
-    output_tokens: int = 0
+    input_tokens: int | None = None
+    output_tokens: int | None = None
     #: Set when the model declined rather than answered, so the caller can say so.
     refusal: str = ""
+    provider: str = "anthropic"
 
     @property
     def ok(self) -> bool:
@@ -247,9 +266,20 @@ class Summary:
     def summary(self) -> str:
         head = (
             f"{self.model}: {len(self.text)} chars from {self.images} still(s), "
-            f"{self.input_tokens} in / {self.output_tokens} out"
+            f"{_display(self.input_tokens)} in / {_display(self.output_tokens)} out"
         )
+        if self.provider != "anthropic":
+            head = f"{self.provider} {head}"
         return head if self.ok else f"{head}\n  !! {self.refusal or 'the model returned no text'}"
+
+
+def _display(count: int | None) -> str:
+    return "未知" if count is None else str(count)
+
+
+def token_count(usage: object, name: str) -> int | None:
+    value = usage.get(name) if isinstance(usage, dict) else None
+    return value if type(value) is int and value >= 0 else None
 
 
 def credentials(env: dict[str, str] | None = None) -> tuple[str, str]:
@@ -278,8 +308,7 @@ def post_messages(
 ) -> dict:
     """POST to the Messages API and return the parsed response.
 
-    The one network call this module makes. Failures are translated by `_explain`, which
-    is where "what do I do about this" lives; this function only classifies by status.
+    Messages API failures are translated by `_explain_status`.
     """
     header, value = credentials(env)
     headers = {
@@ -313,6 +342,208 @@ def post_messages(
     return parsed
 
 
+def _chat_endpoint(base: str) -> tuple[str, bool]:
+    """Validate the authority before urllib can normalize it or use a proxy."""
+    invalid = SummarizeError("invalid OpenAI base URL. Use HTTPS or a loopback HTTP address.")
+    if re.search(r"[\s\x00-\x1f\x7f-\x9f\\?#]", base):
+        raise invalid
+    try:
+        parts = urllib.parse.urlsplit(base)
+        host, port = parts.hostname, parts.port
+    except ValueError:
+        raise invalid from None
+    if not host or port == 0 or parts.scheme not in ("https", "http"):
+        raise invalid
+    if not re.fullmatch(r"(?:\[[0-9a-fA-F:.]+\]|[a-zA-Z0-9.-]+)(?::[0-9]+)?", parts.netloc):
+        raise invalid
+    try:
+        local = ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        labels = host.removesuffix(".").split(".")
+        if (
+            len(host) > 254
+            or re.fullmatch(r"[0-9.]+", host)
+            or any(
+                not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label) for label in labels
+            )
+        ):
+            raise invalid from None
+        local = host == "localhost"
+    if parts.scheme == "http" and not local:
+        raise invalid
+    return base.rstrip("/") + "/chat/completions", local
+
+
+def _chat_body(
+    content: list[dict], model: str, system: str, field: str, limit: int, images: int
+) -> dict:
+    if images:
+        user = []
+        for block in content:
+            if block["type"] == "text":
+                user.append(block)
+            else:
+                source = block["source"]
+                url = f"data:{source['media_type']};base64,{source['data']}"
+                user.append({"type": "image_url", "image_url": {"url": url}})
+    else:
+        user = "\n".join(block["text"] for block in content)
+    return {
+        "model": model,
+        field: limit,
+        "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+    }
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+def _chat_status(status: int) -> SummarizeError:
+    hints = {
+        400: "request rejected. Check the model, token field and image support",
+        401: "authentication failed. Check OPENAI_API_KEY",
+        403: "access denied. Check model permissions",
+        404: "endpoint not found. Check the base URL and deployment",
+        413: "request too large. Lower --max-images or --image-width",
+        429: "rate limited. Check quota or try later",
+    }
+    if 300 <= status < 400:
+        hint = "redirect refused. Check the base URL"
+    elif status >= 500:
+        hint = "server error. Try later"
+    else:
+        hint = hints.get(status, "unexpected status. Check the endpoint")
+    return SummarizeError(f"OpenAI HTTP {status} {hint}")
+
+
+def json_object(raw: str) -> dict:
+    """Reject ambiguous JSON, including duplicate status or authentication fields."""
+
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError
+        return obj
+
+    def invalid(value):
+        raise ValueError
+
+    obj = json.loads(raw, object_pairs_hook=unique, parse_constant=invalid)
+    if not isinstance(obj, dict):
+        raise ValueError
+    return obj
+
+
+def valid_text(value: object) -> bool:
+    """JSON can contain lone surrogates that would fail after opening summary.md."""
+    return (
+        isinstance(value, str) and bool(value.strip()) and not re.search(r"[\ud800-\udfff]", value)
+    )
+
+
+def _chat_completion(
+    url: str, local: bool, body: dict, key: str, timeout: float, images: int
+) -> Summary:
+    if not key:
+        raise SummarizeError("set OPENAI_API_KEY for the selected OpenAI-compatible API")
+    handlers = [_NoRedirect()]
+    if local:
+        handlers.append(urllib.request.ProxyHandler({}))
+    try:
+        request = urllib.request.Request(
+            url,
+            data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
+            method="POST",
+        )
+        with urllib.request.build_opener(*handlers).open(request, timeout=timeout) as response:
+            if response.status != 200:
+                raise _chat_status(response.status)
+            media = response.headers.get("Content-Type", "").partition(";")[0].strip().lower()
+            if media != "application/json":
+                raise SummarizeError(
+                    "OpenAI HTTP 200 expected application/json. Check the endpoint."
+                )
+            raw = response.read()
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        raise _chat_status(exc.code) from None
+    except (OSError, http.client.HTTPException, ValueError) as exc:
+        if isinstance(getattr(exc, "reason", exc), TimeoutError):
+            raise SummarizeError(
+                "OpenAI request timed out. Check the connection and try later."
+            ) from None
+        raise SummarizeError("OpenAI connection failed. Check the base URL and network.") from None
+
+    try:
+        payload = json_object(raw.decode("utf-8"))
+    except (ValueError, RecursionError):
+        raise SummarizeError("OpenAI HTTP 200 invalid JSON. Check the endpoint.") from None
+    return _read_chat(payload, body["model"], images, key)
+
+
+def _read_chat(payload: dict, model: str, images: int, key: str) -> Summary:
+    invalid = SummarizeError(
+        "OpenAI HTTP 200 invalid Chat Completions response. Check the model and endpoint."
+    )
+    choices = payload.get("choices")
+    if (
+        "error" in payload
+        or not isinstance(choices, list)
+        or not choices
+        or not isinstance(choices[0], dict)
+    ):
+        raise invalid
+    choice = choices[0]
+    message = choice.get("message")
+    reason = choice.get("finish_reason")
+    if reason == "length":
+        raise SummarizeError("OpenAI response truncated. Check --max-tokens.")
+    if reason == "content_filter":
+        raise SummarizeError("OpenAI content filtered. Check the input.")
+    if reason == "refusal" or (isinstance(message, dict) and message.get("refusal")):
+        raise SummarizeError("OpenAI model refused. Check the input.")
+    if reason != "stop" or not isinstance(message, dict):
+        raise invalid
+    if (
+        message.get("role", "assistant") != "assistant"
+        or message.get("tool_calls") not in (None, [])
+        or message.get("function_call") is not None
+        or message.get("refusal") not in (None, "")
+    ):
+        raise invalid
+    text = message.get("content")
+    model = payload.get("model", model)
+    if not all(valid_text(s) and key not in s for s in (text, model)):
+        raise invalid
+    usage = payload.get("usage")
+    return Summary(
+        text=text.strip(),
+        model=model.strip(),
+        images=images,
+        provider="openai",
+        input_tokens=token_count(usage, "prompt_tokens"),
+        output_tokens=token_count(usage, "completion_tokens"),
+    )
+
+
+def _select_model(provider: str, model: str | None, env: Mapping[str, str]) -> str:
+    if provider not in MODEL_VARS:
+        raise SummarizeError(f"set WX_DLH_PROVIDER to one of {', '.join(MODEL_VARS)}")
+    name = MODEL_VARS[provider]
+    if model is None:
+        model = env.get(name, DEFAULT_MODEL if provider == "anthropic" else "")
+    if not model.strip():
+        raise SummarizeError(f"set --model or {name} for {provider}")
+    if provider.endswith("-cli") and (
+        model.strip().startswith("-") or re.search(r"[\x00-\x1f\x7f-\x9f]", model)
+    ):
+        raise SummarizeError("CLI --model cannot start with '-' or contain control characters")
+    return model.strip()
+
+
 def summarize(
     text: str,
     shots: ShotSet | Sequence[Shot] = (),
@@ -320,27 +551,44 @@ def summarize(
     info: MediaInfo | None = None,
     description: str = "",
     nickname: str = "",
-    model: str = DEFAULT_MODEL,
-    max_tokens: int = DEFAULT_MAX_TOKENS,
-    effort: str = DEFAULT_EFFORT,
+    provider: str | None = None,
+    model: str | None = None,
+    openai_base_url: str | None = None,
+    openai_token_field: str | None = None,
+    max_tokens: int | None = None,
+    effort: str | None = None,
     max_images: int = DEFAULT_MAX_IMAGES,
     image_width: int | None = DEFAULT_IMAGE_WIDTH,
     system: str = SYSTEM_PROMPT,
     env: dict[str, str] | None = None,
     timeout: float = DEFAULT_TIMEOUT,
+    dry_run: bool = False,
     #: Resolved at call time rather than bound as a default, so replacing
     #: `wx_dlh.summarize.post_messages` works - which is how a caller that does not
     #: thread this parameter through, the CLI included, gets tested without a network.
     post: Callable[..., dict] | None = None,
     run: Runner = run_default,
-) -> Summary:
-    """One model call: transcript plus stills in, a written summary out."""
-    post = post or post_messages
+) -> Summary | dict:
+    """Build one request and either return it for preview or send it once."""
+    source = os.environ if env is None else env
+    if provider is None:
+        provider = source.get("WX_DLH_PROVIDER", "anthropic").strip()
+    model = _select_model(provider, model, source)
+    if provider != "openai" and (openai_base_url is not None or openai_token_field is not None):
+        raise SummarizeError("--openai-base-url and --openai-token-field require --provider openai")
+    if provider != "anthropic" and effort is not None:
+        raise SummarizeError("--effort is supported only by anthropic")
+    if max_tokens is not None:
+        if provider.endswith("-cli"):
+            raise SummarizeError("--max-tokens is not supported by subscription CLIs")
+        if type(max_tokens) is not int or max_tokens <= 0:
+            raise SummarizeError("--max-tokens must be a positive integer")
+
     entries = shots.shots if isinstance(shots, ShotSet) else tuple(shots)
-    if not text.strip() and not entries:
+    stills = pick_images(entries, max_images)
+    if not dry_run and not text.strip() and not stills:
         raise SummarizeError("nothing to summarize: no text was extracted and no stills exist")
 
-    stills = pick_images(entries, max_images)
     content = build_content(
         text,
         stills,
@@ -350,8 +598,39 @@ def summarize(
         image_width=image_width,
         run=run,
     )
-    body = build_body(content, model=model, max_tokens=max_tokens, effort=effort, system=system)
-    return read_response(post(body, env=env, timeout=timeout), model=model, images=len(stills))
+    images = len(stills)
+    if provider.endswith("-cli"):
+        from wx_dlh import summary_cli
+
+        stdin = summary_cli.build_input(provider, system, content)
+        if dry_run:
+            return {"provider": provider, "model": model, "stdin": stdin, "images": images}
+        return summary_cli.run_subscription(provider, model, stdin, content, timeout)
+
+    limit = max_tokens or DEFAULT_MAX_TOKENS
+    if provider == "openai":
+        if openai_base_url is None:
+            openai_base_url = source.get("OPENAI_BASE_URL", OPENAI_BASE_URL)
+        if openai_token_field is None:
+            openai_token_field = source.get("WX_DLH_OPENAI_TOKEN_FIELD", TOKEN_FIELDS[0]).strip()
+        if openai_token_field not in TOKEN_FIELDS:
+            raise SummarizeError("set --openai-token-field to max_completion_tokens or max_tokens")
+        url, local = _chat_endpoint(openai_base_url)
+        key = source.get("OPENAI_API_KEY", "").strip()
+        if key and any(key in s for s in (model, text, description, nickname, system)):
+            raise SummarizeError("OpenAI key detected in the model or input. Remove it first.")
+        body = _chat_body(content, model, system, openai_token_field, limit, images)
+        if dry_run:
+            return body
+        return _chat_completion(url, local, body, key, timeout, images)
+
+    body = build_body(
+        content, model=model, max_tokens=limit, effort=effort or DEFAULT_EFFORT, system=system
+    )
+    if dry_run:
+        return body
+    post = post or post_messages
+    return read_response(post(body, env=env, timeout=timeout), model=model, images=images)
 
 
 def build_body(
@@ -380,6 +659,8 @@ def read_response(payload: dict, *, model: str = DEFAULT_MODEL, images: int = 0)
     `stop_reason` is checked before the content is trusted: a refusal comes back as a
     perfectly ordinary HTTP 200 with no usable text in it.
     """
+    if payload.get("stop_reason") in ("max_tokens", "model_context_window_exceeded"):
+        raise SummarizeError("Anthropic response truncated. Check --max-tokens and input size.")
     refusal = ""
     if payload.get("stop_reason") == "refusal":
         details = payload.get("stop_details") or {}
@@ -394,18 +675,12 @@ def read_response(payload: dict, *, model: str = DEFAULT_MODEL, images: int = 0)
     ]
     usage = payload.get("usage") or {}
 
-    def count(name: str) -> int:
-        try:
-            return int(usage.get(name) or 0)
-        except (TypeError, ValueError):
-            return 0
-
     return Summary(
         text="\n".join(parts).strip(),
         model=str(payload.get("model") or model),
         images=images,
-        input_tokens=count("input_tokens"),
-        output_tokens=count("output_tokens"),
+        input_tokens=token_count(usage, "input_tokens"),
+        output_tokens=token_count(usage, "output_tokens"),
         refusal=refusal,
     )
 
@@ -444,6 +719,12 @@ def render(summary: Summary, *, video: Path | None = None, source: str = "") -> 
     if source:
         lines.append(f"- 文字来源：{source}")
     lines.append(f"- 模型：{summary.model}，截图 {summary.images} 张")
+    if summary.provider != "anthropic":
+        lines.append(f"- 服务：{summary.provider}")
+        lines.append(
+            f"- 用量：输入 {_display(summary.input_tokens)}，"
+            f"输出 {_display(summary.output_tokens)} token"
+        )
     if summary.refusal:
         lines.append(f"- 注意：{summary.refusal}")
     return "\n".join(lines) + "\n"
