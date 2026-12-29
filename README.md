@@ -284,7 +284,7 @@ wx-dlh process downloads/xxx.mp4 --provider openai --model your-openai-model --m
 **本项目的限制**
 
 - 两个 API 都接受正整数 `--max-tokens`（默认 16000）。Anthropic 使用 `max_tokens`，仅它支持 `--effort`（默认 `medium`）。OpenAI 兼容接口默认使用 `max_completion_tokens`，只支持旧字段的服务加 `--openai-token-field max_tokens` 或设置 `WX_DLH_OPENAI_TOKEN_FIELD=max_tokens`。程序只发送一个上限字段，失败后不改字段重试。基址末尾会自动追加 `/chat/completions`。只接受 HTTPS，直连本机的 `localhost` 和回环 IP 可用 HTTP，不跟随重定向。
-- 两种订阅入口都不接受 `--effort` 或 `--max-tokens`。程序只通过本机官方 CLI 检查已有登录，拒绝密钥登录和无法确认的状态。预检限时 10 秒，无法检查剩余额度或锁定账号，请勿中途切换。遇到额度错误立即停止，不切换到 API。模型调用默认限时 120 秒。Windows 下请让 `PATH` 指向官方可执行程序，程序会拒绝可能调用命令解释器的 `.cmd` 和 `.bat` 包装脚本。
+- 两种订阅入口都不接受 `--effort` 或 `--max-tokens`。程序只通过本机官方 CLI 检查已有登录，拒绝密钥登录和无法确认的状态。wx-dlh 不向订阅 CLI 传递 `HTTPS_PROXY` 等代理变量，依赖这些变量联网的 CLI 单独运行时可用，通过 wx-dlh 调用时却可能失败。预检限时 10 秒，无法检查剩余额度或锁定账号，请勿中途切换。遇到额度错误立即停止，不切换到 API。模型调用默认限时 120 秒。Windows 下请让 `PATH` 指向官方可执行程序，程序会拒绝可能调用命令解释器的 `.cmd` 和 `.bat` 包装脚本。
 - 默认从全片均匀选最多 4 张截图，宽度最多 768 像素。用 `--max-images 0` 只发文字，适合不支持图片的模型。用 `--image-width 0` 保留原图尺寸。没有文字也没有可发送的截图时，只能预览。
 - `summary.md` 保留原有的模型和截图数，`process` 还写入视频路径和文字来源。Anthropic 的文件格式不变，另外三种服务在模型行下方增加服务名、输入和输出 token 数。终端也会显示用量，缺失或无效的计数显示“未知”，实际为 0 时显示 0。输入用量只取服务返回的输入计数，Claude Code 从缓存读写的部分另计，所以显示的数字可能很小。拒答或截断会返回失败。Anthropic 仍会写入拒答提示，新服务失败及任何已识别的截断都不会覆盖旧总结。
 

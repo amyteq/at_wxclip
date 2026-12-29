@@ -527,6 +527,8 @@ def fake_cli(monkeypatch, provider, usage=USAGE):
         code=0,
         stderr=b"",
         hang=None,
+        interrupt=None,
+        held_pipe=False,
         killed=[],
     )
 
@@ -541,6 +543,8 @@ def fake_cli(monkeypatch, provider, usage=USAGE):
             self.step = len(fake.calls)
             fake.calls.append(self)
             self.reaped = False
+            self.stdin = io.BytesIO() if kwargs["stdin"] == subprocess.PIPE else None
+            self.stdout, self.stderr = io.BytesIO(), io.BytesIO()
             self.images = []
             if "-o" in argv:
                 self.output = Path(argv[argv.index("-o") + 1])
@@ -553,12 +557,16 @@ def fake_cli(monkeypatch, provider, usage=USAGE):
                 ]
 
         def communicate(self, input=None, timeout=None):
-            if timeout is None:
-                assert fake.killed
+            if fake.killed:
+                self.drain_timeout = timeout
+                if fake.held_pipe and timeout is not None:
+                    raise fake.interrupt or subprocess.TimeoutExpired(self.argv, timeout)
                 self.reaped = True
                 return b"", b""
             self.input, self.timeout = input, timeout
             if self.step == fake.hang:
+                if fake.interrupt and not fake.held_pipe:
+                    raise fake.interrupt
                 raise subprocess.TimeoutExpired(self.argv, timeout, stderr=SECRET.encode())
             self.reaped = True
             if self.step == 0:
@@ -568,6 +576,10 @@ def fake_cli(monkeypatch, provider, usage=USAGE):
                 self.output.write_text(fake.result, encoding="utf-8")
             self.returncode = fake.code
             return fake.events, fake.stderr
+
+        def wait(self):
+            assert fake.killed
+            self.reaped = True
 
     monkeypatch.setattr(subprocess, "Popen", Child)
     monkeypatch.setattr(
@@ -665,6 +677,7 @@ def test_subscription_environment_and_quota(provider, diagnostic, monkeypatch, c
         "AZURE_OPENAI_API_KEY",
         "AWS_SECRET_ACCESS_KEY",
         "GOOGLE_CLOUD_PROJECT",
+        "HTTPS_PROXY",
         "OTHER_AUTH",
         "CUSTOM_BASE_URL",
     ]:
@@ -840,12 +853,20 @@ def test_cli_untrusted_input_and_cleanup(provider, images, monkeypatch):
 @pytest.mark.parametrize("provider", CLIS)
 @pytest.mark.parametrize("step", [0, 1])
 @pytest.mark.parametrize("windows", [False, True])
-def test_cli_timeout_kills_process_group(provider, step, windows, monkeypatch):
+@pytest.mark.parametrize(
+    "failure", ["timeout", "held_pipe", "interrupt", "drain_interrupt", "error"]
+)
+def test_cli_timeout_kills_process_group(provider, step, windows, failure, monkeypatch):
     import signal
     import sys
 
     fake = fake_cli(monkeypatch, provider)
     fake.hang = step
+    fake.held_pipe = failure in ("held_pipe", "drain_interrupt")
+    if failure in ("interrupt", "drain_interrupt"):
+        fake.interrupt = KeyboardInterrupt()
+    elif failure == "error":
+        fake.interrupt = RuntimeError()
     if windows:
         monkeypatch.setattr(sys, "platform", "win32")
         monkeypatch.setattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 512, raising=False)
@@ -858,9 +879,12 @@ def test_cli_timeout_kills_process_group(provider, step, windows, monkeypatch):
     else:
         monkeypatch.setattr(sys, "platform", "linux")
         monkeypatch.setattr(signal, "SIGKILL", 9, raising=False)
-    with pytest.raises(sm.SummarizeError, match="timed out") as exc:
+    with pytest.raises(type(fake.interrupt) if fake.interrupt else sm.SummarizeError) as exc:
         subscription(provider, 2)
-    assert SECRET not in str(exc.value)
+    if fake.interrupt:
+        assert exc.value is fake.interrupt
+    else:
+        assert "timed out" in str(exc.value) and SECRET not in str(exc.value)
     assert len(fake.calls) == step + 1
     if windows:
         assert fake.calls[-1].options["creationflags"] == 512
@@ -868,6 +892,11 @@ def test_cli_timeout_kills_process_group(provider, step, windows, monkeypatch):
     else:
         assert fake.calls[-1].options["start_new_session"] is True
         assert fake.killed == [(45678, signal.SIGKILL)]
+    if fake.held_pipe:
+        child = fake.calls[-1]
+        assert child.drain_timeout is not None and 0 < child.drain_timeout <= 2
+        assert child.stdout.closed and child.stderr.closed
+        assert child.stdin is None or child.stdin.closed
     for call in fake.calls:
         assert call.reaped and not call.cwd.exists()
         if hasattr(call, "output"):
@@ -882,6 +911,9 @@ def test_cli_timeout_kills_process_group(provider, step, windows, monkeypatch):
         jsonl(SUCCESS),
         jsonl(INIT),
         jsonl(INIT, SUCCESS, INIT),
+        jsonl(INIT, {"type": "system", "subtype": "unknown"}, SUCCESS),
+        jsonl({"type": "system", "subtype": "thinking_tokens"}, INIT, SUCCESS),
+        jsonl(INIT, SUCCESS, {"type": "system", "subtype": "api_retry", "error": "overloaded"}),
         jsonl({**INIT, "tools": ["Bash"]}, SUCCESS),
         jsonl({**INIT, "mcp_servers": ["bad"]}, SUCCESS),
         jsonl({**INIT, "apiKeySource": "other"}, SUCCESS),
@@ -903,6 +935,21 @@ def test_claude_stream_result(events, monkeypatch):
     fake.events = events
     with pytest.raises(sm.SummarizeError):
         subscription("claude-cli")
+
+
+@pytest.mark.parametrize(
+    "progress",
+    [
+        {"subtype": "thinking_tokens", "estimated_tokens": 50, "estimated_tokens_delta": 50},
+        {"subtype": "api_retry", "attempt": 1, "error_status": 529, "error": "overloaded"},
+        {"subtype": "api_retry", "attempt": 1, "error_status": 429, "error": "rate_limit"},
+    ],
+)
+def test_claude_progress_before_success(progress, monkeypatch):
+    fake = fake_cli(monkeypatch, "claude-cli")
+    fake.events = jsonl(INIT, {"type": "system", **progress}, SUCCESS)
+    assert subscription("claude-cli").text == "总结"
+    assert len(fake.calls) == 2
 
 
 @pytest.mark.parametrize(("models", "expected"), [(["only"], "only"), (["a", "b"], "chosen")])
@@ -980,6 +1027,19 @@ def test_cli_unsupported_options_never_retried(provider, monkeypatch):
     with pytest.raises(sm.SummarizeError) as exc:
         subscription(provider)
     assert SECRET not in str(exc.value)
+    assert len(fake.calls) == 2
+
+
+@pytest.mark.parametrize("provider", CLIS)
+def test_cli_failure_hint_hides_diagnostics(provider, monkeypatch, capsys):
+    fake = fake_cli(monkeypatch, provider)
+    fake.code = 1
+    fake.events = jsonl({"type": "error", "message": f"unknown model {SECRET}"})
+    fake.stderr = f"connection failed {SECRET}".encode()
+    assert main([*TRANSCRIPT, "--provider", provider, "--model", "chosen"]) == 1
+    out, err = capsys.readouterr()
+    assert "model name" in err and "network" in err and "CLI version" in err
+    assert SECRET not in out + err and not SUMMARY.exists()
     assert len(fake.calls) == 2
 
 
@@ -1111,6 +1171,60 @@ def test_claude_quota_event_takes_priority(monkeypatch):
     )
     with pytest.raises(sm.SummarizeError, match=QUOTA):
         subscription("claude-cli")
+
+
+@pytest.mark.parametrize(
+    ("provider", "events"),
+    [
+        (
+            "claude-cli",
+            jsonl(
+                INIT,
+                {"type": "rate_limit_event", "rate_limit_info": {"status": "allowed"}},
+                {"type": "error", "message": "server error"},
+            ),
+        ),
+        ("claude-cli", jsonl(INIT, {**SUCCESS, "result": "usage limit"})),
+        (
+            "claude-cli",
+            jsonl(INIT, {"type": "system", "subtype": "api_retry", "error": "rate_limit"}),
+        ),
+        (
+            "codex-cli",
+            jsonl(
+                {"type": "turn.started"},
+                {"type": "item.completed", "item": {"type": "agent_message", "text": "rate limit"}},
+                {"type": "turn.failed", "error": {"message": "disconnected"}},
+            ),
+        ),
+        ("codex-cli", b"usage limit\n"),
+        ("codex-cli", jsonl({"type": "error", "message": "rate limit"}) + b"{"),
+    ],
+)
+def test_cli_failure_ignores_non_quota_output(provider, events, monkeypatch):
+    fake = fake_cli(monkeypatch, provider)
+    fake.code, fake.events = 1, events
+    with pytest.raises(sm.SummarizeError, match="failed") as exc:
+        subscription(provider)
+    assert QUOTA not in str(exc.value)
+    assert len(fake.calls) == 2
+
+
+@pytest.mark.parametrize(
+    ("provider", "event"),
+    [
+        ("claude-cli", {"type": "rate_limit_event", "rate_limit_info": {"status": "rejected"}}),
+        ("claude-cli", {"type": "result", "is_error": True, "result": "usage limit reached"}),
+        ("codex-cli", {"type": "error", "message": "rate limit"}),
+        ("codex-cli", {"type": "turn.failed", "error": {"code": "usage_limit_reached"}}),
+    ],
+)
+def test_nonzero_cli_exit_reports_quota(provider, event, monkeypatch):
+    fake = fake_cli(monkeypatch, provider)
+    fake.code, fake.events = 1, jsonl(event)
+    with pytest.raises(sm.SummarizeError, match=QUOTA):
+        subscription(provider)
+    assert len(fake.calls) == 2
 
 
 @pytest.mark.parametrize("provider", ["openai", *CLIS])

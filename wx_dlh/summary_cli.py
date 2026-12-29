@@ -9,6 +9,7 @@ import shutil
 import signal
 import subprocess
 import sys
+from contextlib import suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -137,7 +138,7 @@ def _run(
     )
     try:
         stdout, stderr = child.communicate(input=data, timeout=timeout)
-    except subprocess.TimeoutExpired:
+    except BaseException as exc:
         try:
             if windows:
                 subprocess.run(
@@ -153,7 +154,18 @@ def _run(
                 os.killpg(child.pid, signal.SIGKILL)
         except (OSError, subprocess.CalledProcessError):
             child.kill()
-        child.communicate()
+        try:
+            if not isinstance(exc, subprocess.TimeoutExpired):
+                raise
+            # A descendant outside the group may still hold the write end.
+            with suppress(subprocess.TimeoutExpired, OSError):
+                child.communicate(timeout=1)
+        finally:
+            for pipe in (child.stdin, child.stdout, child.stderr):
+                if pipe is not None:
+                    with suppress(OSError):
+                        pipe.close()
+            child.wait()
         raise SummarizeError(f"subscription CLI timed out after {timeout:g}s") from None
     return child.returncode, stdout, stderr
 
@@ -242,13 +254,10 @@ def run_subscription(
                 output = files / "last.json"
                 args = _codex_args(files, model, images, output)
             code, stdout, stderr = _run([executable, *args], cwd, env, timeout, stdin)
-            if code:
-                _check_quota(stderr + b"\n" + stdout)
-                raise SummarizeError(
-                    f"{product} failed. Check the version and required safety options."
-                )
             try:
                 events = _read_events(stdout)
+                if code:
+                    raise ValueError
                 if claude:
                     text, model, usage = _claude_result(events, model)
                 else:
@@ -256,7 +265,11 @@ def run_subscription(
                 if not valid_text(text) or not valid_text(model):
                     raise ValueError
             except (ValueError, OSError, RecursionError):
-                _check_quota(stderr)
+                _check_quota(stderr.decode("utf-8", errors="replace"))
+                if code:
+                    raise SummarizeError(
+                        f"{product} failed. Check the model name, network and CLI version."
+                    ) from None
                 raise
             return Summary(
                 text=text.strip(),
@@ -272,33 +285,31 @@ def run_subscription(
         ) from None
 
 
-def _check_quota(diagnostic: bytes) -> None:
-    # A normal Claude stream can include an allowed rate_limit_event.
-    diagnostic = diagnostic.lower().replace(b"rate_limit_event", b"")
-    normalized = diagnostic.replace(b"_", b" ").replace(b"-", b" ")
-    if b"usage limit" in normalized or b"rate limit" in normalized:
+def _check_quota(diagnostic: str) -> None:
+    normalized = diagnostic.lower().replace("_", " ").replace("-", " ")
+    if "usage limit" in normalized or "rate limit" in normalized:
         raise SummarizeError(QUOTA)
 
 
 def _read_events(stdout: bytes) -> list[dict]:
-    events = []
-    for line in stdout.splitlines():
-        if not line.strip():
-            continue
-        event = json_object(line.decode("utf-8"))
-        if event.get("type") == "rate_limit_event":
+    events = [json_object(line.decode("utf-8")) for line in stdout.splitlines() if line.strip()]
+    errors = []
+    for event in events:
+        kind = event.get("type")
+        if kind == "rate_limit_event":
             info = event.get("rate_limit_info")
             if isinstance(info, dict) and info.get("status") == "rejected":
                 raise SummarizeError(QUOTA)
-        if (
-            event.get("type") in ("error", "turn.failed")
-            or event.get("is_error")
-            or event.get("error")
-            or event.get("errors")
-        ):
-            _check_quota(line)
-            raise ValueError
-        events.append(event)
+        error = event.get("error")
+        if kind == "system" and event.get("subtype") == "api_retry":
+            error = None
+        if kind in ("error", "turn.failed") or event.get("is_error"):
+            errors.append(event)
+        elif error or event.get("errors"):
+            errors.extend((error, event.get("errors")))
+    if errors:
+        _check_quota(json.dumps(errors))
+        raise ValueError
     return events
 
 
@@ -315,9 +326,12 @@ def _claude_result(events: list[dict], model: str) -> tuple[str, str, object]:
     ):
         raise ValueError
     for event in intermediate:
-        if event.get("type") == "rate_limit_event":
+        kind = event.get("type")
+        if kind == "rate_limit_event":
             continue
-        if event.get("type") != "assistant":
+        if kind == "system" and event.get("subtype") in ("thinking_tokens", "api_retry"):
+            continue
+        if kind != "assistant":
             raise ValueError
         message = event.get("message")
         if not isinstance(message, dict) or message.get("stop_reason") not in (None, "end_turn"):
