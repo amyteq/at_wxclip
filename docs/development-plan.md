@@ -139,7 +139,7 @@ SDK 是第一选择，但它**装不进同一个 venv**：`anthropic>=1` 要 htt
 | 下载 | **已定：标准库 `urllib.request`** | 流式 + `Range` 续传够用，不加运行时依赖；`.part` 里是已解密字节，续传按偏移接 keystream |
 | web server | **已定：标准库 `http.server`** | 面板很薄，不值得为它引入大框架；`ThreadingHTTPServer` 够用，不加运行时依赖 |
 | 截屏/提取 | **已定：`ffmpeg` 场景检测 + `tesseract` OCR** | 两个都是外部命令，不进 Python 依赖；OCR 只是给已有的截屏多调一次，不下模型、不要 GPU。语音转写留作下一条路 |
-| 总结 | **已定：标准库 `urllib` 直发 Messages API** | anthropic SDK 与 mitmproxy 的 h11 版本冲突，装了就会把 capture 和 summarize 拆成两个环境；prompt 跟着包走，样本在 `evals/summarize/` |
+| 总结 | 默认使用 Anthropic Messages API（`anthropic`），也可选 OpenAI 兼容的 Chat Completions 接口（`openai`）或订阅 CLI（Claude Code 的 `claude-cli`、Codex 的 `codex-cli`） | 两个 API 都用标准库 `urllib` 发请求，避开 Anthropic SDK 与 mitmproxy 的 h11 版本冲突。订阅方式调用本机官方 CLI。提示词随包安装，样本在 `evals/summarize/` |
 
 **运行时依赖只有 `mitmproxy` 一个。** 原先连它也是 optional（`.[proxy]`），运行时依赖是零。为发 PyPI（`docs/pypi-publishing.md`），2026-10 在 [#24 的 review](https://github.com/amyteq/at_wxclip/pull/24#discussion_r4244264446) 里定下把它挪进 `dependencies`：`pip install wx-dlh` 一条命令就能 `capture`，和 `pip install yt-dlp` 一样，不用再记 `[proxy]`。代价是 CI 和 `make setup` 都会装上它，原来跳过的那几条要 mitmproxy 的测试现在每次都跑。其余取舍不变：下载、面板、总结仍走标准库，截屏和 OCR 仍是外部命令；再加任何第三方运行时依赖，都要在 PR 里写明理由。
 

@@ -4,9 +4,13 @@ import base64
 import io
 import json
 import os
+import signal
 import subprocess
+import sys
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from email.message import Message
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.response import addinfourl
@@ -238,6 +242,86 @@ def fake_http(monkeypatch):
     monkeypatch.setattr(urllib.request.HTTPHandler, "http_open", send)
     monkeypatch.setattr(urllib.request.HTTPSHandler, "https_open", send)
     return http
+
+
+@pytest.mark.parametrize("name", ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY"])
+@pytest.mark.parametrize("bad", ["\r", "\n", "\r\n", "\n ", "\r\n\t", "中文"])
+@pytest.mark.parametrize("command", ["summarize", "process", "preview"])
+@pytest.mark.parametrize("old", [False, True])
+def test_invalid_header_credentials_are_private(
+    name, bad, command, old, monkeypatch, video, capsys, caplog
+):
+    http = fake_http(monkeypatch)
+
+    def urlopen(request, *, timeout):
+        http.requests.append(request)
+        return io.BytesIO(json.dumps(ANSWER).encode())
+
+    monkeypatch.setattr(sm, "post_messages", partial(post_messages, urlopen=urlopen))
+    monkeypatch.setenv(name, f"unique-prefix{bad}unique-suffix")
+    provider = "openai" if name == "OPENAI_API_KEY" else "anthropic"
+    args, output = TRANSCRIPT, SUMMARY
+    if command == "process":
+        args = ["process", str(video)]
+        output = Path("processed") / video.stem / SUMMARY
+    elif command == "preview":
+        args = [*TRANSCRIPT, "--dry-run"]
+    if old:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_bytes(b"previous")
+
+    assert main([*args, "--provider", provider, "--model", "chosen"]) == 1
+    out, err = capsys.readouterr()
+    assert err == f"Check {name} for line breaks or characters outside Latin-1.\n"
+    for marker in ("unique-prefix", "unique-suffix", "Traceback"):
+        assert marker not in out + err + caplog.text
+    assert not http.requests
+    if old:
+        assert output.read_bytes() == b"previous"
+    else:
+        assert not output.exists()
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_preview_ignores_unselected_credentials(provider, monkeypatch, capsys):
+    if provider != "anthropic":
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "unused\nkey")
+        monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "unused中文token")
+    if provider != "openai":
+        monkeypatch.setenv("OPENAI_API_KEY", "unused\rkey")
+    assert main([*TRANSCRIPT, "--provider", provider, "--model", "chosen", "--dry-run"]) == 0
+    out, err = capsys.readouterr()
+    assert json.loads(out)["model"] == "chosen" and not err
+    assert not SUMMARY.exists()
+
+
+@pytest.mark.parametrize(
+    ("base", "failure", "message"),
+    [
+        ("http://api.test", None, "invalid OpenAI base URL. Use HTTPS or a loopback HTTP address."),
+        ("https://api.test", OSError, "OpenAI connection failed. Check the base URL and network."),
+        (
+            "https://api.test",
+            TimeoutError,
+            "OpenAI request timed out. Check the connection and try later.",
+        ),
+        ("https://api.test", None, ""),
+    ],
+)
+def test_openai_key_and_connection_errors(base, failure, message, monkeypatch, capsys):
+    http = fake_http(monkeypatch)
+    if failure:
+        http.payload = failure(SECRET)
+    monkeypatch.setenv("OPENAI_API_KEY", "  é-key \n")
+    monkeypatch.setenv("OPENAI_BASE_URL", base)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "bad\nkey")
+    assert main([*TRANSCRIPT, "--provider", "openai", "--model", "chosen"]) == (1 if message else 0)
+    assert capsys.readouterr().err == (message + "\n" if message else "")
+    if base == "http://api.test":
+        assert not http.requests
+    else:
+        (request,) = http.requests
+        assert request.get_header("Authorization") == "Bearer é-key"
 
 
 def chat(**options):
@@ -601,6 +685,21 @@ def subscription(provider, images=0):
     )
 
 
+def test_subscription_start_failure(monkeypatch, capsys):
+    roots = []
+
+    def fail_start(argv, *, cwd, **kwargs):
+        roots.append(cwd.parent)
+        raise OSError(SECRET)
+
+    monkeypatch.setattr(subprocess, "Popen", fail_start)
+    assert main([*TRANSCRIPT, "--provider", "claude-cli", "--model", "chosen"]) == 1
+    message = "Claude Code failed or returned an incomplete or unsafe result\n"
+    assert capsys.readouterr() == ("", message)
+    (root,) = roots
+    assert not root.exists() and not SUMMARY.exists()
+
+
 @pytest.mark.parametrize("provider", CLIS)
 @pytest.mark.parametrize(
     "case", ["missing", "failed", "empty", "ambiguous", "api_key", "unknown", "bad_json"]
@@ -659,10 +758,7 @@ def test_claude_requires_boolean_login(logged, monkeypatch):
     assert len(fake.calls) == 1
 
 
-@pytest.mark.parametrize("provider", CLIS)
-@pytest.mark.parametrize("diagnostic", ["usage limit", "rate_limit_error", "usage_limit_reached"])
-def test_subscription_environment_and_quota(provider, diagnostic, monkeypatch, capsys, caplog):
-    fake = fake_cli(monkeypatch, provider)
+def set_private_environment(monkeypatch):
     for name in [
         "ANTHROPIC_API_KEY",
         "ANTHROPIC_AUTH_TOKEN",
@@ -677,14 +773,23 @@ def test_subscription_environment_and_quota(provider, diagnostic, monkeypatch, c
         "AZURE_OPENAI_API_KEY",
         "AWS_SECRET_ACCESS_KEY",
         "GOOGLE_CLOUD_PROJECT",
-        "HTTPS_PROXY",
+        "WX_DLH_OUTBOUND_PROXY",
+        "CUSTOM_PROXY",
         "OTHER_AUTH",
         "CUSTOM_BASE_URL",
     ]:
         monkeypatch.setenv(name, SECRET)
-    Path(".env").write_text(f"USER={SECRET}\nTMP={SECRET}\n", encoding="utf-8")
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", "/claude")
     monkeypatch.setenv("CODEX_HOME", "/codex")
+
+
+@pytest.mark.parametrize("provider", CLIS)
+@pytest.mark.parametrize("diagnostic", ["usage limit", "rate_limit_error", "usage_limit_reached"])
+def test_subscription_environment_and_quota(provider, diagnostic, monkeypatch, capsys, caplog):
+    fake = fake_cli(monkeypatch, provider)
+    set_private_environment(monkeypatch)
+    Path(".env").write_text(f"USER={SECRET}\nTMP={SECRET}\n", encoding="utf-8")
+    monkeypatch.setenv("HTTPS_PROXY", "https://proxy.test")
     monkeypatch.setenv("LANG", "C")
     before = dict(os.environ)
     if diagnostic == "usage limit":
@@ -698,11 +803,136 @@ def test_subscription_environment_and_quota(provider, diagnostic, monkeypatch, c
     assert len(fake.calls) == 2 and not SUMMARY.exists()
     config = "CLAUDE_CONFIG_DIR" if provider == "claude-cli" else "CODEX_HOME"
     for call in fake.calls:
-        assert call.options["env"] == {k: before[k] for k in ("PATH", "HOME", "LANG", config)}
+        assert call.options["env"] == {
+            k: before[k] for k in ("PATH", "HOME", "LANG", "HTTPS_PROXY", config)
+        }
         assert not call.cwd.exists()
         if hasattr(call, "output"):
             assert not call.output.parent.exists()
     assert before == dict(os.environ)
+
+
+@pytest.mark.parametrize("provider", CLIS)
+@pytest.mark.parametrize("windows", [False, True])
+@pytest.mark.parametrize("case", ["upper", "lower", "both", "empty", "unset", "file"])
+def test_subscription_proxy_environment(provider, windows, case, monkeypatch):
+    fake = fake_cli(monkeypatch, provider)
+    set_private_environment(monkeypatch)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "unused\nkey")
+    monkeypatch.setenv("OPENAI_API_KEY", "unused中文key")
+    config = "CLAUDE_CONFIG_DIR" if provider == "claude-cli" else "CODEX_HOME"
+    expected = {k: os.environ[k] for k in ("PATH", "HOME", config)}
+    for name in (
+        "USER",
+        "LOGNAME",
+        "LANG",
+        "LC_ALL",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "SystemRoot",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "PATHEXT",
+    ):
+        expected[name] = f"value-{name}"
+    upper = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY")
+    lower = tuple(name.lower() for name in upper)
+    if case == "file":
+        Path(".env").write_text("".join(f"{k}=file\n" for k in upper + lower), encoding="utf-8")
+    elif case != "unset":
+        names = {"upper": upper, "lower": lower}.get(case, upper + lower)
+        expected.update({k: "" if case == "empty" else f"from-{k}" for k in names})
+    os.environ.update(expected)
+
+    if windows:
+        # Windows stores one uppercase key and accepts either spelling on lookup.
+        class WindowsEnvironment(dict):
+            def __contains__(self, name):
+                return super().__contains__(name.upper())
+
+            def __getitem__(self, name):
+                return super().__getitem__(name.upper())
+
+        monkeypatch.setattr(sys, "platform", "win32")
+        monkeypatch.setattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 512, raising=False)
+        normalized = WindowsEnvironment((k.upper(), v) for k, v in os.environ.items())
+        monkeypatch.setattr(os, "environ", normalized)
+        expected = {k.upper(): v for k, v in expected.items()}
+    else:
+        monkeypatch.setattr(sys, "platform", "linux")
+        monkeypatch.setattr(signal, "SIGKILL", 9, raising=False)
+        monkeypatch.setenv("Http_Proxy", SECRET)
+    before = dict(os.environ)
+    assert main([*TRANSCRIPT, "--provider", provider, "--model", "chosen"]) == 0
+    preflight, summary = fake.calls
+    assert preflight.options["env"] is summary.options["env"]
+    for call in fake.calls:
+        actual = call.options["env"]
+        if windows:
+            assert len(actual) == len(expected)
+            actual = {k.upper(): v for k, v in actual.items()}
+        assert actual == expected
+    assert dict(os.environ) == before
+
+
+@pytest.mark.parametrize("provider", CLIS)
+@pytest.mark.parametrize("command", ["summarize", "process"])
+@pytest.mark.parametrize("case", ["ok", "login", "event", "stderr", "quota", "text", "model"])
+def test_subscription_proxy_output_is_private(
+    provider, command, case, video, monkeypatch, capsys, caplog
+):
+    fake = fake_cli(monkeypatch, provider)
+    password = "unique-proxy-password"
+    address = f"http://user:{password}@proxy.test:8080"
+    proxy = "HTTPS_PROXY" if sys.platform == "win32" or command == "process" else "https_proxy"
+    monkeypatch.setenv(proxy, address)
+    monkeypatch.setenv("ALL_PROXY", "")
+    monkeypatch.setenv("NO_PROXY", "*")
+    claude = provider == "claude-cli"
+    product = "Claude Code" if claude else "Codex CLI"
+    model = "chosen"
+    expected = f"{product} failed or returned an incomplete or unsafe result"
+    fake.stderr = address.encode()
+    if case == "login":
+        fake.status = (1, address.encode(), address.encode())
+        login = "claude auth login" if claude else "codex login"
+        expected = f"run {login} yourself with a subscription and try again"
+    elif case == "event":
+        fake.events = jsonl({"type": "error", "message": address})
+    elif case == "stderr":
+        fake.code = 1
+        expected = f"{product} failed. Check the model name, network and CLI version."
+    elif case == "quota":
+        fake.events = jsonl({"type": "error", "message": f"usage limit {address}"})
+        expected = QUOTA
+    elif case == "model":
+        if claude:
+            fake.events = jsonl(INIT, {**SUCCESS, "modelUsage": {address: {}}})
+        else:
+            model = address
+    else:
+        text = "summary *" if case == "ok" else f"echo {address} here"
+        if claude:
+            fake.events = jsonl(INIT, {**SUCCESS, "result": text})
+        else:
+            fake.result = json.dumps({**OK, "text": text})
+
+    args = TRANSCRIPT if command == "summarize" else ["process", str(video)]
+    output = SUMMARY if command == "summarize" else Path("processed") / video.stem / SUMMARY
+    code = main([*args, "--provider", provider, "--model", model])
+    out, err = capsys.readouterr()
+    assert len(fake.calls) == (1 if case == "login" else 2)
+    assert all(call.options["env"][proxy] == address for call in fake.calls)
+    body = output.read_text(encoding="utf-8") if output.exists() else ""
+    for marker in (address, password):
+        assert marker not in out + err + caplog.text + body
+    if case == "ok":
+        assert code == 0 and not err and "summary *" in body
+    else:
+        assert code == 1 and err == expected + "\n"
+        assert not output.exists()
 
 
 DISABLED = [
@@ -850,6 +1080,155 @@ def test_cli_untrusted_input_and_cleanup(provider, images, monkeypatch):
         ]
 
 
+@pytest.mark.skipif(sys.platform not in ("linux", "darwin"), reason="POSIX signal handlers")
+@pytest.mark.parametrize("provider", CLIS)
+@pytest.mark.parametrize("case", ["success", "login", "timeout", "exit", "spawn", "nohup"])
+def test_subscription_signal_handlers(provider, case, monkeypatch):
+    fake = fake_cli(monkeypatch, provider)
+    if case == "login":
+        fake.status = (1, b"", b"")
+    if case == "timeout":
+        fake.hang = 1
+
+    def original(signum, frame):
+        pytest.fail("the original handler was invoked")
+
+    previous = {s: signal.getsignal(s) for s in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT)}
+    hangup = signal.SIG_IGN if case == "nohup" else original
+    communicate = subprocess.Popen.communicate
+
+    def observe(child, **kwargs):
+        assert signal.getsignal(signal.SIGINT) == previous[signal.SIGINT]
+        hup = signal.getsignal(signal.SIGHUP)
+        if case == "nohup":
+            assert hup == signal.SIG_IGN
+        else:
+            assert callable(hup) and hup is not original
+        term = signal.getsignal(signal.SIGTERM)
+        assert callable(term) and term is not original
+        if case == "exit" and child.step == 1:
+            term(signal.SIGTERM, None)
+        return communicate(child, **kwargs)
+
+    monkeypatch.setattr(subprocess.Popen, "communicate", observe)
+    if case == "spawn":
+        popen = subprocess.Popen
+
+        def interrupted_spawn(*args, **kwargs):
+            child = popen(*args, **kwargs)
+            signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+            return child
+
+        monkeypatch.setattr(subprocess, "Popen", interrupted_spawn)
+
+    try:
+        signal.signal(signal.SIGHUP, hangup)
+        signal.signal(signal.SIGTERM, original)
+        if case in ("exit", "spawn"):
+            with pytest.raises(SystemExit) as exc:
+                subscription(provider)
+            assert exc.value.code == 143
+            assert len(fake.calls) == (1 if case == "spawn" else 2)
+            assert fake.killed == [(fake.calls[-1].pid, signal.SIGKILL)]
+        elif case in ("login", "timeout"):
+            message = "login" if case == "login" else "timed out"
+            with pytest.raises(sm.SummarizeError, match=message):
+                subscription(provider)
+        else:
+            assert subscription(provider).ok
+        assert signal.getsignal(signal.SIGHUP) == hangup
+        assert signal.getsignal(signal.SIGTERM) is original
+        assert signal.getsignal(signal.SIGINT) == previous[signal.SIGINT]
+        assert all(child.reaped and not child.cwd.exists() for child in fake.calls)
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+
+
+@pytest.mark.skipif(sys.platform not in ("linux", "darwin"), reason="POSIX signal handlers")
+@pytest.mark.parametrize(
+    ("case", "during_deletion", "code"),
+    [
+        ("success", "SIGHUP", 129),
+        ("error", "SIGTERM", 143),
+        ("SIGHUP", "SIGHUP", 129),
+        ("SIGTERM", "SIGHUP", 143),
+    ],
+)
+def test_subscription_signal_during_deletion(case, during_deletion, code, video, monkeypatch):
+    fake = fake_cli(monkeypatch, "codex-cli")
+    if case == "error":
+        fake.code = 1
+    communicate = subprocess.Popen.communicate
+    unlink = os.unlink
+    deleted = []
+
+    def wait(child, **kwargs):
+        if child.step == 1 and case in ("SIGHUP", "SIGTERM"):
+            sig = getattr(signal, case)
+            signal.getsignal(sig)(sig, None)
+            pytest.fail("the signal did not interrupt communicate")
+        return communicate(child, **kwargs)
+
+    def remove(path, **kwargs):
+        unlink(path, **kwargs)
+        if Path(path).suffix == ".jpg":
+            deleted.append(path)
+            if len(deleted) == 1:
+                sig = getattr(signal, during_deletion)
+                signal.getsignal(sig)(sig, None)
+
+    monkeypatch.setattr(subprocess.Popen, "communicate", wait)
+    monkeypatch.setattr(os, "unlink", remove)
+    previous = signal.signal(signal.SIGHUP, forbidden)
+    try:
+        with pytest.raises(SystemExit) as exc:
+            args = ["summarize", str(video), "--provider", "codex-cli", "--model", "chosen"]
+            main([*args, "--image-width", "0"])
+        assert signal.getsignal(signal.SIGHUP) is forbidden
+    finally:
+        signal.signal(signal.SIGHUP, previous)
+    assert exc.value.code == code
+    assert len(deleted) == 4
+    assert all(child.reaped and not child.cwd.parent.exists() for child in fake.calls)
+    assert not (Path("processed") / video.stem / SUMMARY).exists()
+
+
+@pytest.mark.skipif(sys.platform not in ("linux", "darwin"), reason="POSIX signal handlers")
+def test_subscription_signal_during_timeout(monkeypatch):
+    fake = fake_cli(monkeypatch, "claude-cli")
+    fake.hang = 1
+    fake.held_pipe = True
+
+    def killpg(pid, sig):
+        signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+        fake.killed.append((pid, sig))
+
+    monkeypatch.setattr(os, "killpg", killpg)
+    with pytest.raises(SystemExit) as exc:
+        subscription("claude-cli")
+    assert exc.value.code == 143
+    child = fake.calls[-1]
+    assert fake.killed == [(child.pid, signal.SIGKILL)]
+    assert child.reaped and not child.cwd.parent.exists()
+
+
+@pytest.mark.parametrize("provider", CLIS)
+@pytest.mark.parametrize("windows", [False, True])
+def test_subscription_in_worker_thread(provider, windows, monkeypatch):
+    fake = fake_cli(monkeypatch, provider)
+    monkeypatch.setattr(signal, "signal", forbidden)
+    if windows:
+        monkeypatch.setattr(sys, "platform", "win32")
+        monkeypatch.delattr(signal, "SIGHUP", raising=False)
+        monkeypatch.setattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 512, raising=False)
+        assert subscription(provider).ok
+    else:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            assert pool.submit(subscription, provider).result(timeout=5).ok
+    assert len(fake.calls) == 2 and all(child.reaped for child in fake.calls)
+
+
 @pytest.mark.parametrize("provider", CLIS)
 @pytest.mark.parametrize("step", [0, 1])
 @pytest.mark.parametrize("windows", [False, True])
@@ -857,9 +1236,6 @@ def test_cli_untrusted_input_and_cleanup(provider, images, monkeypatch):
     "failure", ["timeout", "held_pipe", "interrupt", "drain_interrupt", "error"]
 )
 def test_cli_timeout_kills_process_group(provider, step, windows, failure, monkeypatch):
-    import signal
-    import sys
-
     fake = fake_cli(monkeypatch, provider)
     fake.hang = step
     fake.held_pipe = failure in ("held_pipe", "drain_interrupt")
