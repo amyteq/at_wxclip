@@ -1,5 +1,6 @@
 """Offline checks for the M5 recipe. No VM, container engine or Android required."""
 
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -73,6 +74,53 @@ def test_kernel_modules(vm):
 def stub(path, body):
     path.write_text(f"#!/bin/bash\nset -eu\n{body}\n")
     path.chmod(0o755)
+
+
+@pytest.mark.parametrize(
+    "target,value,call_count",
+    [
+        ("serial", None, 0),
+        ("serial", "", 0),
+        ("tablet", None, 1),
+        ("tablet", "", 1),
+        ("vm", None, 2),
+        ("vm", "", 2),
+        (None, None, 3),
+    ],
+)
+def test_shutdown_targets(tmp_path, target, value, call_count):
+    root = RECIPE.parents[1]
+    guide = root / "docs/redroid-m5.md"
+    if not guide.exists() and (root / "PKG-INFO").is_file() and not (root / ".git").exists():
+        pytest.skip("The source distribution omits docs/redroid-m5.md")
+    step = guide.read_text(encoding="utf-8").split("\n## 8.", 1)[1].split("\n## ", 1)[0]
+    item = step.split("\n4. **退出和停机", 1)[1].split("\n### ", 1)[0]
+    (block,) = re.findall(r"```bash\n(adb disconnect .*?)\n```", item, re.DOTALL)
+    assert block.splitlines()[0].endswith("</dev/null")
+
+    bash = shutil.which("bash")
+    for command in ("adb", "m5vm", "limactl"):
+        stub(tmp_path / command, r"""printf '%s' "${0##*/}"; printf '\t%s' "$@"; echo""")
+    env = {"PATH": str(tmp_path), "serial": "device", "tablet": NAME, "vm": "machine"}
+    if target:
+        env[target] = value
+    result = subprocess.run(
+        [bash, "-c", block],
+        cwd=tmp_path,
+        env={key: val for key, val in env.items() if val is not None},
+        capture_output=True,
+        text=True,
+    )
+    expected = [
+        ["adb", "disconnect", "device"],
+        ["m5vm", "sudo", "docker", "stop", NAME],
+        ["limactl", "stop", "machine"],
+    ]
+    assert [line.split("\t") for line in result.stdout.splitlines()] == expected[:call_count]
+    if target:
+        assert result.returncode != 0 and target in result.stderr
+    else:
+        assert result.returncode == 0, result.stderr
 
 
 @pytest.mark.parametrize("revision", ["30.0.16248370", "29.0.0"])
