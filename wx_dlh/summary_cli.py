@@ -118,39 +118,48 @@ def _exit_signals():
         or sys.platform not in ("linux", "darwin")
         or threading.current_thread() is not threading.main_thread()
     ):
-        yield nullcontext
+        yield _run
         return
 
-    starting = False
+    waiting = False
     pending = None
+
+    def check_exit():
+        if pending is not None:
+            raise SystemExit(128 + pending)
 
     def terminate(signum, frame):
         nonlocal pending
-        if starting:
+        if pending is None:
             pending = signum
-            return
-        raise SystemExit(128 + signum)
+            if waiting:
+                check_exit()
 
     @contextmanager
-    def defer_exit():
-        # Popen may have spawned a child before we have a handle to clean it up.
-        nonlocal starting
-        starting = True
+    def interruptible():
+        # Only interrupt the wait, never Popen or the cleanup of the child and files.
+        nonlocal waiting
         try:
+            waiting = True
+            check_exit()
             yield
         finally:
-            starting = False
-            if pending is not None:
-                raise SystemExit(128 + pending)
+            waiting = False
+
+    def run(*args):
+        check_exit()
+        return _run(*args, interruptible=interruptible)
 
     with ExitStack() as restore:
+        # Run last so a signal during cleanup still cancels the summary.
+        restore.callback(check_exit)
         for sig in (signal.SIGHUP, signal.SIGTERM):
             previous = signal.getsignal(sig)
             if previous is None or (sig == signal.SIGHUP and previous == signal.SIG_IGN):
                 continue
             restore.callback(signal.signal, sig, previous)
             signal.signal(sig, terminate)
-        yield defer_exit
+        yield run
 
 
 def _run(
@@ -160,7 +169,7 @@ def _run(
     timeout: float,
     stdin: str | None = None,
     *,
-    defer_exit: Callable[[], AbstractContextManager] = nullcontext,
+    interruptible: Callable[[], AbstractContextManager] = nullcontext,
 ) -> tuple[int, bytes, bytes]:
     """Use a fresh process group even for the status check, which can also hang."""
     windows = sys.platform == "win32"
@@ -180,23 +189,20 @@ def _run(
         raise SummarizeError("subscription CLI process isolation is unsupported")
 
     data = stdin.encode("utf-8") if stdin is not None else None
-    child = None
+    child = subprocess.Popen(
+        argv,
+        cwd=cwd,
+        env=env,
+        shell=False,
+        **group,
+        stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
     try:
-        with defer_exit():
-            child = subprocess.Popen(
-                argv,
-                cwd=cwd,
-                env=env,
-                shell=False,
-                **group,
-                stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            )
-        stdout, stderr = child.communicate(input=data, timeout=timeout)
+        with interruptible():
+            stdout, stderr = child.communicate(input=data, timeout=timeout)
     except BaseException as exc:
-        if child is None:
-            raise
         try:
             if windows:
                 subprocess.run(
@@ -289,13 +295,11 @@ def run_subscription(
     status_args = ["auth", "status"] if claude else ["login", "status"]
     images = [b["source"] for b in content if b["type"] == "image"]
     try:
-        with _exit_signals() as defer_exit, TemporaryDirectory(prefix="wx-dlh-cli-") as tmp:
+        with _exit_signals() as run, TemporaryDirectory(prefix="wx-dlh-cli-") as tmp:
             root = Path(tmp).resolve()
             cwd = root / "work"
             cwd.mkdir()
-            code, stdout, stderr = _run(
-                [executable, *status_args], cwd, env, 10, defer_exit=defer_exit
-            )
+            code, stdout, stderr = run([executable, *status_args], cwd, env, 10)
             if code or not _subscribed(provider, stdout, stderr):
                 raise SummarizeError(f"run {login} yourself with a subscription and try again")
             if any(cwd.iterdir()):
@@ -321,9 +325,7 @@ def run_subscription(
                 files.mkdir(mode=0o700)
                 output = files / "last.json"
                 args = _codex_args(files, model, images, output)
-            code, stdout, stderr = _run(
-                [executable, *args], cwd, env, timeout, stdin, defer_exit=defer_exit
-            )
+            code, stdout, stderr = run([executable, *args], cwd, env, timeout, stdin)
             try:
                 events = _read_events(stdout)
                 if code:

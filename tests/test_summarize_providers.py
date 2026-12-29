@@ -685,6 +685,21 @@ def subscription(provider, images=0):
     )
 
 
+def test_subscription_start_failure(monkeypatch, capsys):
+    roots = []
+
+    def fail_start(argv, *, cwd, **kwargs):
+        roots.append(cwd.parent)
+        raise OSError(SECRET)
+
+    monkeypatch.setattr(subprocess, "Popen", fail_start)
+    assert main([*TRANSCRIPT, "--provider", "claude-cli", "--model", "chosen"]) == 1
+    message = "Claude Code failed or returned an incomplete or unsafe result\n"
+    assert capsys.readouterr() == ("", message)
+    (root,) = roots
+    assert not root.exists() and not SUMMARY.exists()
+
+
 @pytest.mark.parametrize("provider", CLIS)
 @pytest.mark.parametrize(
     "case", ["missing", "failed", "empty", "ambiguous", "api_key", "unknown", "bad_json"]
@@ -1128,6 +1143,74 @@ def test_subscription_signal_handlers(provider, case, monkeypatch):
     finally:
         for signum, handler in previous.items():
             signal.signal(signum, handler)
+
+
+@pytest.mark.skipif(sys.platform not in ("linux", "darwin"), reason="POSIX signal handlers")
+@pytest.mark.parametrize(
+    ("case", "during_deletion", "code"),
+    [
+        ("success", "SIGHUP", 129),
+        ("error", "SIGTERM", 143),
+        ("SIGHUP", "SIGHUP", 129),
+        ("SIGTERM", "SIGHUP", 143),
+    ],
+)
+def test_subscription_signal_during_deletion(case, during_deletion, code, video, monkeypatch):
+    fake = fake_cli(monkeypatch, "codex-cli")
+    if case == "error":
+        fake.code = 1
+    communicate = subprocess.Popen.communicate
+    unlink = os.unlink
+    deleted = []
+
+    def wait(child, **kwargs):
+        if child.step == 1 and case in ("SIGHUP", "SIGTERM"):
+            sig = getattr(signal, case)
+            signal.getsignal(sig)(sig, None)
+            pytest.fail("the signal did not interrupt communicate")
+        return communicate(child, **kwargs)
+
+    def remove(path, **kwargs):
+        unlink(path, **kwargs)
+        if Path(path).suffix == ".jpg":
+            deleted.append(path)
+            if len(deleted) == 1:
+                sig = getattr(signal, during_deletion)
+                signal.getsignal(sig)(sig, None)
+
+    monkeypatch.setattr(subprocess.Popen, "communicate", wait)
+    monkeypatch.setattr(os, "unlink", remove)
+    previous = signal.signal(signal.SIGHUP, forbidden)
+    try:
+        with pytest.raises(SystemExit) as exc:
+            args = ["summarize", str(video), "--provider", "codex-cli", "--model", "chosen"]
+            main([*args, "--image-width", "0"])
+        assert signal.getsignal(signal.SIGHUP) is forbidden
+    finally:
+        signal.signal(signal.SIGHUP, previous)
+    assert exc.value.code == code
+    assert len(deleted) == 4
+    assert all(child.reaped and not child.cwd.parent.exists() for child in fake.calls)
+    assert not (Path("processed") / video.stem / SUMMARY).exists()
+
+
+@pytest.mark.skipif(sys.platform not in ("linux", "darwin"), reason="POSIX signal handlers")
+def test_subscription_signal_during_timeout(monkeypatch):
+    fake = fake_cli(monkeypatch, "claude-cli")
+    fake.hang = 1
+    fake.held_pipe = True
+
+    def killpg(pid, sig):
+        signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+        fake.killed.append((pid, sig))
+
+    monkeypatch.setattr(os, "killpg", killpg)
+    with pytest.raises(SystemExit) as exc:
+        subscription("claude-cli")
+    assert exc.value.code == 143
+    child = fake.calls[-1]
+    assert fake.killed == [(child.pid, signal.SIGKILL)]
+    assert child.reaped and not child.cwd.parent.exists()
 
 
 @pytest.mark.parametrize("provider", CLIS)
