@@ -229,7 +229,9 @@ def _run(
                 if pipe is not None:
                     with suppress(OSError):
                         pipe.close()
-            child.wait()
+            # A signal can interrupt Popen._wait while it holds the waitpid lock.
+            with suppress(subprocess.TimeoutExpired):
+                child.wait(timeout=1)
         raise SummarizeError(f"subscription CLI timed out after {timeout:g}s") from None
     return child.returncode, stdout, stderr
 

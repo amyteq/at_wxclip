@@ -7,8 +7,10 @@ import os
 import signal
 import subprocess
 import sys
+import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from email.message import Message
 from functools import partial
 from pathlib import Path
@@ -17,6 +19,7 @@ from urllib.response import addinfourl
 
 import pytest
 
+from tests.test_summarize import _FAKE_CLI, _RUN_SUMMARY, _running
 from wx_dlh import summarize as sm
 from wx_dlh.__main__ import main
 from wx_dlh.frames import Shot
@@ -36,6 +39,7 @@ SUMMARY = Path("summary.md")
 TRANSCRIPT = ["summarize", "--text", "text.txt"]
 USAGE = {"input_tokens": 17, "output_tokens": 2}
 ANSWER = {"content": [{"type": "text", "text": "总结"}], "usage": USAGE}
+_REAL_POPEN = subprocess.Popen  # Only for the isolated Python process in the lock regression.
 
 
 def forbidden(*args, **kwargs):
@@ -613,6 +617,7 @@ def fake_cli(monkeypatch, provider, usage=USAGE):
         hang=None,
         interrupt=None,
         held_pipe=False,
+        wait_hangs=False,
         killed=[],
     )
 
@@ -661,8 +666,12 @@ def fake_cli(monkeypatch, provider, usage=USAGE):
             self.returncode = fake.code
             return fake.events, fake.stderr
 
-        def wait(self):
+        def wait(self, timeout):
             assert fake.killed
+            assert timeout == 1
+            if fake.wait_hangs:
+                self.wait_timed_out = True
+                raise subprocess.TimeoutExpired(self.argv, timeout)
             self.reaped = True
 
     monkeypatch.setattr(subprocess, "Popen", Child)
@@ -1213,6 +1222,114 @@ def test_subscription_signal_during_timeout(monkeypatch):
     assert child.reaped and not child.cwd.parent.exists()
 
 
+# Let communicate reach its timed wait while the fake CLI and its child stay alive.
+_CLOSE_SUMMARY_PIPES = """
+import os
+import sys
+
+if sys.argv[1] == "exec":
+    sys.stdin.buffer.read()
+    os.close(1)
+    os.close(2)
+"""
+
+_INTERRUPT_WAIT = """
+import os
+import signal
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+class InterruptedWait(subprocess.Popen):
+    def _wait(self, timeout):
+        if self.args[1] != "exec":
+            return super()._wait(timeout)
+
+        lock = self._waitpid_lock
+        if lock.locked():
+            assert self.stdin.closed and self.stdout.closed and self.stderr.closed
+            with Path("cleanup").open("a") as log:
+                print(timeout, file=log, flush=True)
+                try:
+                    return super()._wait(timeout)
+                except subprocess.TimeoutExpired:
+                    print("timed out", file=log)
+                    raise
+
+        def acquire(*args, **kwargs):
+            acquired = lock.acquire(*args, **kwargs)
+            if acquired:
+                # Stop before _wait can enter its try/finally and release the lock.
+                Path("locked").touch()
+                assert sys.stdin.buffer.read(1) == b"x"
+                os.kill(os.getpid(), signal.SIGTERM)
+            return acquired
+
+        self._waitpid_lock = SimpleNamespace(acquire=acquire, release=lock.release)
+        try:
+            return super()._wait(timeout)
+        finally:
+            self._waitpid_lock = lock
+
+subprocess.Popen = InterruptedWait
+"""
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux waitpid lock regression")
+def test_subscription_sigterm_after_waitpid_lock(tmp_path):
+    binary = tmp_path / "bin"
+    binary.mkdir()
+    cli = binary / "codex"
+    cli.write_text(f"#!{sys.executable}\n" + _CLOSE_SUMMARY_PIPES + _FAKE_CLI, encoding="utf-8")
+    cli.chmod(0o700)
+    Path("target").write_text("summary")
+    Path("still.jpg").write_bytes(b"\xff\xd8\xffsample")
+    env = {
+        "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "HOME": str(tmp_path),
+        "TMPDIR": str(tmp_path),
+        "PATH": str(binary),
+    }
+    child = None
+    process = _REAL_POPEN(
+        [sys.executable, "-c", _INTERRUPT_WAIT + _RUN_SUMMARY, "codex-cli"],
+        env=env,
+        cwd=tmp_path,
+        stdin=subprocess.PIPE,
+    )
+    try:
+        deadline = time.monotonic() + 5
+        while not (Path("ready").exists() and Path("locked").exists()):
+            assert process.poll() is None and time.monotonic() < deadline
+            time.sleep(0.02)
+        assert Path("calls").read_text().splitlines() == ["preflight", "summary"]
+        pid = int(Path("pid").read_text())
+        parent, child, folder = json.loads(Path("info").read_text())
+        assert parent == process.pid
+        assert os.getpgid(pid) == os.getpgid(child) == pid
+        assert _running(pid) and _running(child)
+        root = Path(folder)
+        assert root.parent == tmp_path.resolve()
+        assert (root / "files/0.jpg").read_bytes() == b"\xff\xd8\xffsample"
+
+        process.communicate(b"x", timeout=5)
+        assert process.returncode == 143
+        assert Path("cleanup").read_text().splitlines() == ["1", "timed out"]
+        assert not _running(pid) and not _running(child)
+        assert not root.exists() and not SUMMARY.exists()
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=5)
+        if Path("pid").exists():
+            pid = int(Path("pid").read_text())
+            if _running(pid) or (child is not None and _running(child)):
+                with suppress(ProcessLookupError):
+                    os.killpg(pid, signal.SIGKILL)
+
+
 @pytest.mark.parametrize("provider", CLIS)
 @pytest.mark.parametrize("windows", [False, True])
 def test_subscription_in_worker_thread(provider, windows, monkeypatch):
@@ -1233,11 +1350,21 @@ def test_subscription_in_worker_thread(provider, windows, monkeypatch):
 @pytest.mark.parametrize("step", [0, 1])
 @pytest.mark.parametrize("windows", [False, True])
 @pytest.mark.parametrize(
-    "failure", ["timeout", "held_pipe", "interrupt", "drain_interrupt", "error"]
+    ("failure", "wait_hangs"),
+    [
+        ("timeout", False),
+        ("held_pipe", False),
+        ("held_pipe", True),
+        ("interrupt", False),
+        ("interrupt", True),
+        ("drain_interrupt", False),
+        ("error", False),
+    ],
 )
-def test_cli_timeout_kills_process_group(provider, step, windows, failure, monkeypatch):
+def test_cli_timeout_kills_process_group(provider, step, windows, failure, wait_hangs, monkeypatch):
     fake = fake_cli(monkeypatch, provider)
     fake.hang = step
+    fake.wait_hangs = wait_hangs
     fake.held_pipe = failure in ("held_pipe", "drain_interrupt")
     if failure in ("interrupt", "drain_interrupt"):
         fake.interrupt = KeyboardInterrupt()
@@ -1274,7 +1401,11 @@ def test_cli_timeout_kills_process_group(provider, step, windows, failure, monke
         assert child.stdout.closed and child.stderr.closed
         assert child.stdin is None or child.stdin.closed
     for call in fake.calls:
-        assert call.reaped and not call.cwd.exists()
+        if wait_hangs and call.step == step:
+            assert call.wait_timed_out and not call.reaped
+        else:
+            assert call.reaped
+        assert not call.cwd.exists()
         if hasattr(call, "output"):
             assert not call.output.parent.exists()
 
