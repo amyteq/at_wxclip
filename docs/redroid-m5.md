@@ -251,6 +251,8 @@ limactl start --tty=false "$vm" </dev/null &&
   m5vm sudo docker start "$tablet"
 ```
 
+重启后重做第 5 步的 ADB 连接和启动检查，确认 `sys.boot_completed=1`。若按第 8 步第 2 项还原了显示或按第 3 项停用了 `debug.egl.finish`，只重做第 7 步中已撤销的部分。
+
 ## 已有证据和待验证项
 
 - [2026-10-13 的记录](https://github.com/amyteq/at_wxclip/issues/30#issuecomment-6122601206)覆盖编译、旧容器就地修复及重启、另建派生镜像和检查内容。仍在用的是从原镜像创建后就地修复的容器。图形库修复针对 YUV 布局。
