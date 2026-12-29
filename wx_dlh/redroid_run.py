@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
+from unicodedata import category
 
 from wx_dlh import media, redroid
 
@@ -434,6 +435,8 @@ class Card:
     month: str = ""
     precision: str = ""
     plain: bool = False
+    prior_month: str = ""
+    handled: bool = False
 
     @property
     def complete(self):
@@ -453,7 +456,7 @@ class Card:
 
     def matches(self, other, *, aligned=False):
         return self.text == other.text and (
-            aligned and self.plain or similar(self.cover, other.cover)
+            aligned and (self.plain or other.plain) or similar(self.cover, other.cover)
         )
 
 
@@ -510,10 +513,10 @@ class Gallery:
                 a.x == b.x
                 and max(TOP, a.y - dy) == b.y
                 and a.end - dy == min(END - dy, b.end)
-                and (not (a.complete and b.complete) or a.matches(b, aligned=True))
+                and (not (a.complete and b.complete) or a.matches(b, aligned=not swiped or a.plain))
                 for a, b in pairs
             ):
-                matches = [self.shared(a, new, b, dy) for a, b in pairs]
+                matches = [self.shared(a, new, b, dy) for a, b in pairs if swiped or not b.plain]
                 if False not in matches:
                     valid.append((dy, pairs, any(matches)))
         require(len(valid) == 1, "lost_overlap")
@@ -606,11 +609,12 @@ def geometry(gray):
 
 
 def month_label(value, current):
+    value = value.strip("".join(c for c in value if c.isspace() or category(c).startswith("P")))
     if value in ("This week", "This month"):
         return current
     if re.fullmatch(r"[0-9]{4}-(0[1-9]|1[0-2])", value) and not value.startswith("0000"):
         return value + "-01"
-    if not value or len(value) == 7 and value[4] == "-":
+    if not value or any(c.isdigit() for c in value):
         return ""
     raise Stop("month")
 
@@ -697,14 +701,10 @@ class Screen:
         require(self.read(492, 54, 130, 38) == "Channels")
         require(self.read(1015, 48, 148, 54) == "Select")
         months = []
-        latest = self.current
         for y in [layout.fixed, *layout.labels]:
             box = (5, y - 14, 170, 40) if y == layout.fixed else (5, y - 6, 171, 40)
             month = month_label(self.read(*box), self.current)
-            if month > latest:
-                month = ""
-            months.append(month)
-            latest = month or latest
+            months.append(month if month <= self.current else "")
         return layout, months
 
     def player(self):
@@ -893,22 +893,30 @@ class Tablet:
         return screen, *screen.gallery()
 
     def date_cards(self, layout, months, last, pairs):
+        for a, b in pairs:
+            b.prior_month = a.month if a.precision == "month" else a.prior_month
+            b.handled = a.handled
         previous = self.last_month
+        latest = self.args.run_month
         for index, value in enumerate(months):
             cards = [c for c in layout.cards if sum(y < c.y for y in layout.labels) == index]
             known = [a for a, b in pairs if b in cards]
-            confirmed = value or next((a.month for a in known if a.precision == "month"), "")
+            overlap = next((c.prior_month for c in cards if c.prior_month), "")
+            if value > latest or overlap and value != overlap:
+                months[index] = value = ""
+            confirmed = overlap or value
+            latest = confirmed or latest
             previous = confirmed or last[index] or previous
             month = confirmed or (known[0].month if known else previous)
             for card in cards:
                 card.month = month
                 card.precision = "month" if value else "month_assumed"
         for a, b in pairs:
-            if a.complete and a.precision == "month_assumed":
+            if a.handled and a.precision == "month_assumed":
                 b.month, b.precision = a.month, a.precision
-            elif a.complete and b.complete:
+            elif a.complete and b.complete and a.precision == "month":
                 require(a.month == b.month, "lost_overlap")
-        self.last_month = previous
+        return previous
 
     def stable(self, prior=None, *, swiped=False):
         start = time.monotonic()
@@ -920,34 +928,38 @@ class Tablet:
                 screen, new, months = self.gallery()
                 same = old and old.stable(new)
                 if not same:
-                    last, unclear = months, 0
+                    last, unclear = [""] * len(months), 0
+                plain = [c for c in new.cards if c.plain]
+                waiting = bool(plain) and time.monotonic() - start < 15
+                dy, pairs = prior.shift_to(new, swiped=swiped) if prior else (0, [])
+                new.origin = prior.origin + dy if prior else 0
+                previous = self.date_cards(new, months, last, pairs)
                 unclear = unclear + 1 if "" in months else 0
                 if (
                     same
                     and (not unclear or unclear >= 3)
                     and all(not m or last[i] == m for i, m in enumerate(months))
                 ):
-                    plain = [c for c in new.cards if c.plain]
-                    waiting = bool(plain) and time.monotonic() - start < 15
-                    dy, pairs = prior.shift_to(new, swiped=swiped) if prior else (0, [])
-                    new.origin = prior.origin + dy if prior else 0
-                    self.date_cards(new, months, last, pairs)
                     if not all(c.month for c in new.cards):
                         break
-                    accepted = [b for a, b in pairs if a.plain or a.complete]
+                    accepted = [b for a, b in pairs if a.plain or swiped and a.complete]
                     covers = {
                         (c.x, new.origin + c.y, c.month, c.text) for c in plain if c not in accepted
                     }
                     if not waiting or covers <= self.waited:
                         screen.fresh()
                         self.waited.update(covers)
+                        self.last_month = previous
                         return screen, new
                 old, last = new, [m or last[i] for i, m in enumerate(months)]
             except Stop as exc:
                 reason = str(exc)
-                if reason not in SETTLING and not (waiting and reason == "lost_overlap"):
+                if reason == "lost_overlap" and (not same or waiting):
+                    old = new
+                elif reason in SETTLING:
+                    old = None
+                else:
                     raise
-                old = None
             require(time.monotonic() - start < 45, reason)
             self.wait(1)
         raise Stop("month")
@@ -1205,7 +1217,6 @@ class Run:
         )
         row = self.book.find(key) or dict(key, date_precision=card.precision)
         require(not any(r is row for r in self.ordered), "duplicate")
-        self.ordered.append(row)
         return row
 
     def completed(self, row):
@@ -1229,7 +1240,6 @@ class Run:
 
     def process(self, row, card, layout):
         args, tablet = self.args, self.tablet
-        fresh = not row.get("attempts")
         progress = None
         for reopened in (False, True):
             self.check_count()
@@ -1243,8 +1253,15 @@ class Run:
             ]
             require(len(targets) == 1, "lost_overlap")
             target = targets[0]
-            if target.precision == "month_assumed":
-                row["date_precision"] = target.precision
+            target.handled = True
+            if not reopened:
+                if target.month != card.month:
+                    self.pending = target.month[:7]
+                    row = self.identify(target)
+                    if self.completed(row):
+                        return row, layout
+                fresh = not row.get("attempts")
+            row["date_precision"] = target.precision
             args.card_date = row["card_date"]
             args.title = screen.read(
                 target.x + 50, target.end - 136, 490, 90, languages="chi_sim+eng", mode="6"
@@ -1288,7 +1305,7 @@ class Run:
             _, layout = tablet.stable(layout)
             self.check_count()
             if result:
-                return layout
+                return row, layout
         raise Stop("unknown_result")
 
     def walk(self):
@@ -1324,9 +1341,12 @@ class Run:
                 self.pending = card.month[:7]
                 row = self.identify(card)
                 positions[pos] = card.end - card.y
-                if not self.completed(row):
-                    layout = self.process(row, card, layout)
+                if self.completed(row):
+                    card.handled = True
+                else:
+                    row, layout = self.process(row, card, layout)
                     moved = True
+                self.ordered.append(row)
                 self.pending = None
             if still >= 3:
                 self.pending = pending
