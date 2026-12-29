@@ -13,7 +13,7 @@ import struct
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from operator import mul, sub
@@ -355,7 +355,24 @@ def screenshot(args, path):
     path.write_bytes(png)
 
 
-def command(args):
+@contextmanager
+def writer(directory):
+    """Lock the directory inode. Replacing a journal must not release the lock."""
+    import fcntl
+
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Stop("busy") from None
+        yield
+    finally:
+        os.close(fd)
+
+
+def save_result(args):
     result = dict(
         status="error",
         kind=None,
@@ -370,7 +387,10 @@ def command(args):
     # Serial CLI invocation. Restrict new files, including CaptureLog and OCR output.
     mask = os.umask(0o077)
     try:
-        with TemporaryDirectory() as temp:
+        with ExitStack() as stack:
+            if not hasattr(args, "before_publish"):
+                stack.enter_context(writer(args.settings.capture_dir))
+            temp = stack.enter_context(TemporaryDirectory())
             saved = _save(args, Path(temp))
         result.update(saved)
         code = 0
@@ -386,6 +406,11 @@ def command(args):
         result["reason"] = "tool_error"
     finally:
         os.umask(mask)
+    return code, result
+
+
+def command(args):
+    code, result = save_result(args)
     print(json.dumps(result, allow_nan=False))
     return code
 
@@ -730,6 +755,10 @@ def publish(args, selected, *, video):
         sha256=digest,
         duration_s=selected[0].info.duration if video else None,
     )
+    if hasattr(args, "before_publish"):
+        args.before_publish()
+        if video and row["duration_s"] > args.max_seconds:
+            raise Stop("too_long", kind, duration_s=row["duration_s"])
     row["name"] = filename(row)
     previous = None
     for old in records(settings.capture_dir):
@@ -756,6 +785,8 @@ def publish(args, selected, *, video):
     log = CaptureLog(settings.capture_dir, name="redroid")
     if log.path.is_symlink():
         raise Stop("unsafe_path")
+    if hasattr(args, "before_publish"):
+        args.before_publish()
     if os.path.lexists(path):
         raise Stop("conflict")
     staged.rename(path)
@@ -1182,7 +1213,8 @@ def picture_rounds(args, items, stack, *, strict):
     directory = staging(stack, args.settings.process_dir) if items else None
     pictures, error = picture_candidates(args, recent, directory, strict=strict)
     yield pictures, error
-    if older:
+    # A run opened this post itself, so it asks for the slow comparison only when needed.
+    if older and not args.recent_only:
         extra, error = picture_candidates(args, older, directory, strict=strict)
         # Replay the whole comparison in the same token order as an unfiltered scan.
         yield sorted(pictures + extra, key=lambda c: c.info.path), error
