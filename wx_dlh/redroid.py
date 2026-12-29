@@ -12,12 +12,13 @@ import re
 import struct
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from operator import mul, sub
 from pathlib import Path
-from statistics import median, pstdev
+from statistics import pstdev
 from tempfile import TemporaryDirectory
 
 from wx_dlh import downloader, extract, frames, media, pipeline, postprocess
@@ -28,6 +29,12 @@ def card_date(value: str) -> str:
     if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
         raise argparse.ArgumentTypeError("expected YYYY-MM-DD")
     return date.fromisoformat(value).isoformat()
+
+
+def opened_at_ns(value: str) -> int:
+    if not re.fullmatch(r"[0-9]+", value):
+        raise argparse.ArgumentTypeError("expected non-negative Unix nanoseconds")
+    return int(value)
 
 
 def utf8(value: str) -> str:
@@ -47,7 +54,7 @@ def serial(value: str) -> str:
 
 
 def _vm_reader(tablet, request, output):
-    """Self-contained Linux guest code. Only opaque file versions cross the boundary."""
+    """Self-contained Linux guest code. Identify files by opaque versions, never paths."""
     import hashlib
     import json
     import os
@@ -201,6 +208,7 @@ def _vm_reader(tablet, request, output):
             return None
         item = dict(token=token, size=st.st_size)
         if folder == "image" and request == "scan":
+            item["st_mtime_ns"] = st.st_mtime_ns
             return item
 
         def check(current, allow_growth):
@@ -804,71 +812,131 @@ def nearly_plain(screen):
     return pstdev(pixels) < 1
 
 
-def _segments(strip, y):
-    start = y * 1168 + 27
-    mask = bytes(
-        abs(2 * strip[i] - strip[i - 5 * 1168] - strip[i + 5 * 1168]) > 8
-        for i in range(start, start + 1115)
-    )
-    runs = [(m.start() + 27, m.end() + 27) for m in re.finditer(b"\x01{20,}", mask)]
-    if len(runs) < 2:
-        return None
-    widths = [b - a for a, b in runs]
-    gaps = [b[0] - a[1] for a, b in zip(runs, runs[1:], strict=False)]
-    if max(widths) - min(widths) > 2 or min(gaps) < 11 or max(gaps) > 16:
-        # A broken run on a textured background is a reason to retry, not a single page.
-        if sum(widths) > 850 and any(11 <= gap <= 16 for gap in gaps):
-            return []
-        return None
-    gap = sum(gaps) / len(gaps)
-    pitch = sum(widths) / len(widths) + gap
-    return runs if abs((1115 + gap) / pitch - len(runs)) <= 0.1 else []
+def _bar_column(column):
+    background, bar = column[:4], column[4:]
+    if max(background) - min(background) > 30 or max(bar) - min(bar) > 30:
+        return "?"
+    # The translucent white bar closes a fraction of the distance to white.
+    base = sum(background) / 4
+    level = (sum(bar) / 3 - base) / max(1, 255 - base)
+    if abs(level) <= 0.04:
+        return "-"
+    if 0.05 <= level <= 0.17:
+        return "U"
+    if 0.28 <= level <= 0.46:
+        return "P"
+    return "?"
 
 
-def _current_page(strip, runs):
-    # The bar is translucent white: on black and on light pictures alike, a played
-    # segment closes 0.36-0.38 of the distance to white and an unplayed one 0.08-0.11.
-    # Keep the split inside the moving segment even before it reaches halfway.
-    def level(x):
-        center = sum(strip[y * 1168 + x] for y in (11, 12, 13)) / 3
-        background = (strip[4 * 1168 + x] + strip[19 * 1168 + x]) / 2
-        return (center - background) / max(1, 255 - background)
-
-    last_full = 0
-    moving = None
-    for i, (left, right) in enumerate(runs, 1):
-        # The first and last pixels of a segment are blended with the gap.
-        values = [level(x) for x in range(left + 2, right - 2)]
-        bright = [v >= 0.22 for v in values]
-        split = sum(bright)
-        errors = bright[:split].count(False) + bright[split:].count(True)
-        if (
-            (split and not 0.28 <= median(values[:split]) <= 0.46)
-            or (split < len(values) and not 0.02 <= median(values[split:]) <= 0.17)
-            or errors > max(2, len(values) // 20)
-            or (split and (moving is not None or i != last_full + 1))
-        ):
-            raise Stop("order_unconfirmed", "pictures")
-        if split == len(values):
-            last_full = i
-        elif split:
-            moving = i
-    # Nothing moving after a full segment is the change to the next page: the screen may
-    # still show the old picture or half of both. All unplayed is page 1 after the last.
-    return moving or (None if last_full else 1)
+def _bar_layout(columns, total, gap):
+    """Count visible pairs and score how well the segments and gaps align."""
+    width = (len(columns) - (total - 1) * gap) / total
+    segments = []
+    pairs = score = 0
+    end = 0
+    for i in range(total):
+        start = i * (width + gap)
+        left, right = round(start), round(start + width)
+        span = columns[left:right]
+        between = columns[end:left]
+        score += span.count("P") + span.count("U") + between.count("-")
+        # Ignore blended edges. Check consecutive gaps before dropping unknowns.
+        inside = span[2:-2]
+        known = inside.replace("?", "")
+        if len(known) < 5 or known.count("-") > 0.10 * len(known) or "-" * 8 in inside:
+            segment = ""
+        else:
+            segment = known.replace("-", "")
+        if i and segments[-1] and segment:
+            between = between.replace("?", "")
+            if len(between) >= 3 and between.count("-") >= 0.80 * len(between):
+                pairs += 1
+        segments.append(segment)
+        end = right
+    return segments, pairs, score
 
 
-def read_bar(strip):
-    rows = [_segments(strip, y) for y in range(5, 20)]
-    bars = [runs for runs in rows if runs]
-    if not bars:
-        if [] in rows:
-            raise Stop("order_unconfirmed", "pictures")
-        return None
-    if len({len(runs) for runs in bars}) != 1:
+def _finer_possible(columns, total, gap, limit):
+    """Hidden gaps can make several pages look like one long segment."""
+    for n in range(2 * total, limit + 1, total):
+        multiple = n // total
+        pitch = (len(columns) + gap) / n
+        inked = 0
+        for i in range(1, n):
+            if i % multiple == 0:
+                continue  # Shared with the coarser layout.
+            end = i * pitch
+            hole = columns[round(end - gap) + 2 : round(end) - 2]
+            if hole.count("P") + hole.count("U") >= max(3, len(hole) / 2):
+                inked += 1
+        if inked * 2 <= n - total:
+            return True
+    return False
+
+
+def _bar_state(ink):
+    if not ink:
+        return "?"
+    played = ink.count("P")
+    tolerance = max(2, len(ink) // 20)
+    if len(ink) - played <= tolerance:
+        return "P"
+    if played <= tolerance:
+        return "U"
+
+    # Start with the split on the left and move one column across it at a time.
+    errors = played
+    for column in ink:
+        errors += -1 if column == "P" else 1
+        if errors <= tolerance:
+            return "M"
+    return "?"
+
+
+def _bar_progress(segments, *, complete):
+    states = "".join(_bar_state(ink) for ink in segments)
+    if not re.fullmatch("P*M?U*", states.replace("?", "")):
         raise Stop("order_unconfirmed", "pictures")
-    runs = bars[0]
-    return len(runs), _current_page(strip, runs)
+    if "M" not in states:
+        return 1 if complete and states == "U" * len(segments) else None
+
+    i = states.index("M")
+    if not complete:
+        if (i == 0 or states[i - 1] != "P") and segments[i].count("P") < 10:
+            return None
+        if (i + 1 == len(states) or states[i + 1] != "U") and segments[i].count("U") < 10:
+            return None
+    return i + 1
+
+
+def read_bar(strip, count=0):
+    rows = [strip[y * 1168 + 27 : y * 1168 + 1142] for y in (9, 10, 14, 15, 11, 12, 13)]
+    columns = "".join(_bar_column(column) for column in zip(*rows, strict=True))
+    if "-" not in columns or ("P" not in columns and "U" not in columns):
+        return None
+
+    best = {}
+    for gap in range(11, 17):
+        limit = (len(columns) + gap) // (20 + gap)
+        for total in range(2, limit + 1):
+            segments, pairs, score = _bar_layout(columns, total, gap)
+            if not pairs:
+                continue
+            complete = pairs == total - 1 and not _finer_possible(columns, total, gap, limit)
+            if total not in best or (complete, score) > best[total][:2]:
+                best[total] = complete, score, segments
+
+    if not best:
+        return None
+    confirmed = [total for total, (complete, _, _) in best.items() if complete]
+    if len(confirmed) == 1:
+        count = confirmed[0]
+        return count, _bar_progress(best[count][2], complete=True)
+    if count in best:
+        page = _bar_progress(best[count][2], complete=False)
+        if page:
+            return count, page
+    raise Stop("order_unconfirmed", "pictures")
 
 
 def scan(args):
@@ -890,6 +958,7 @@ def scan(args):
                 not isinstance(item, dict)
                 or not isinstance(item.get("token"), str)
                 or type(item.get("size")) is not int
+                or (key == "pictures" and type(item.get("st_mtime_ns")) is not int)
             ):
                 raise Stop("tool_error")
             if key == "videos" and (
@@ -916,7 +985,7 @@ def observe(args, temp):
         screens[screen] = captured
         strip = bar_crop(screen)
         try:
-            bar = read_bar(strip)
+            bar = read_bar(strip, count)
         except Stop:
             suspect = True
             bar = None
@@ -931,8 +1000,8 @@ def observe(args, temp):
                 if previous_page and page not in (previous_page, previous_page % count + 1):
                     raise Stop("order_unconfirmed", "pictures")
                 previous_page = page
-                pages.setdefault(page, []).append(screen)
-                if len(pages) == count:
+                pages[screen] = page
+                if len(set(pages.values())) == count:
                     break
         elapsed = time.monotonic() - start
         if count:
@@ -943,7 +1012,7 @@ def observe(args, temp):
         time.sleep(min(1, 7 * count + 4 - elapsed) if count else 1)
     if not listing or (not count and not listing["media_open"]):
         raise Stop("no_active_media")
-    if count or listing["pictures"]:
+    if count or listing["pictures"] or args.opened_at_ns is not None:
         # Newly cached originals can join, but never replace listed versions.
         latest = scan(args)
         if not latest or latest["root"] != listing["root"]:
@@ -998,10 +1067,10 @@ def decode_image(source, png):
 def picture_candidates(args, items, directory, *, strict):
     pictures = []
     error = None
-    for i, item in enumerate(sorted(items, key=lambda p: p["token"])):
-        raw = directory / f"{i}.raw"
+    for item in sorted(items, key=lambda p: p["token"]):
+        raw = directory / f"{item['token']}.raw"
         digest = receive(args, item, raw)
-        png = directory / f"{i}.png"
+        png = raw.with_suffix(".png")
         try:
             decode_image(raw, png)
             pictures.append(Candidate(media.probe(png, run=text_run), digest))
@@ -1012,74 +1081,115 @@ def picture_candidates(args, items, directory, *, strict):
     return pictures, error
 
 
-def choose_pages(pictures, count, pages):
-    chosen = []
-    for number in sorted(pages):
-        matches = [match(screen, pictures=pictures) for screen in pages[number]]
-        page = matches[0]
-        if any(m != page for m in matches):
+def choose_pages(pool, pictures, pages):
+    # Consume matches in capture order, including repeated observations of a page.
+    matches = pool.map(lambda screen: match(screen, pictures=pictures), pages)
+    chosen = {}
+    for number, page in zip(pages.values(), matches, strict=True):
+        if number in chosen:
+            if chosen[number] != page:
+                raise Stop("order_unconfirmed", "pictures")
+        elif page is not None and page in chosen.values():
             raise Stop("order_unconfirmed", "pictures")
-        if page is None:
+        chosen[number] = page
+    return [chosen[number] for number in sorted(chosen) if chosen[number] is not None]
+
+
+def match_screens(pool, screens, pictures, videos, unread_bar):
+    def compare(screen):
+        moments = {}
+        item = match(
+            screen, pictures=pictures, videos=videos, unread_bar=unread_bar, moments=moments
+        )
+        return item, moments
+
+    winner = None
+    moments = {}
+    matched = 0
+    for item, observations in pool.map(compare, screens):
+        if item is None:
             continue
-        if page in chosen:
+        if winner and item != winner:
+            if item in videos or winner in videos:
+                raise Stop("multiple_candidates")
             raise Stop("order_unconfirmed", "pictures")
-        chosen.append(page)
-    if len(chosen) < count:
-        raise Stop("missing_pages", "pictures", have=len(chosen), need=count)
-    return chosen
+        winner = item
+        matched += 1
+        moments.update(observations)
+    if winner in pictures and matched != len(screens):
+        raise Stop("order_unconfirmed", "pictures")
+    return winner, moments
+
+
+def video_candidates(args, items, stack):
+    videos = []
+    partial = []
+    for index, item in enumerate(items):
+        if item["have"] < item["need"]:
+            partial.append(item)
+            continue
+        if not videos:
+            directory = staging(stack, args.settings.download_dir)
+        path = directory / f"{index}.mp4"
+        digest = receive(args, item, path)
+        info = media.probe(path, run=text_run)
+        if not math.isfinite(info.duration) or info.duration <= 0:
+            raise Stop("unsupported", "video")
+        videos.append(Candidate(info, digest))
+    return videos, partial
+
+
+def picture_rounds(args, items, stack, *, strict):
+    recent, older = [], []
+    for item in items:
+        if args.opened_at_ns is None or item["st_mtime_ns"] >= args.opened_at_ns:
+            recent.append(item)
+        else:
+            older.append(item)
+    directory = staging(stack, args.settings.process_dir) if items else None
+    pictures, error = picture_candidates(args, recent, directory, strict=strict)
+    yield pictures, error
+    if older:
+        extra, error = picture_candidates(args, older, directory, strict=strict)
+        # Replay the whole comparison in the same token order as an unfiltered scan.
+        yield sorted(pictures + extra, key=lambda c: c.info.path), error
 
 
 def _save(args, temp):
     listing, screens, count, pages, unread_bar = observe(args, temp)
-    if unread_bar and len(pages) < count:
+    if unread_bar and len(set(pages.values())) < count:
         raise Stop("order_unconfirmed", "pictures")
-    with ExitStack() as stack:
-        pictures = []
-        decode_error = None
-        if listing["pictures"]:
-            directory = staging(stack, args.settings.process_dir)
-            pictures, decode_error = picture_candidates(
-                args, listing["pictures"], directory, strict=bool(count) or not listing["videos"]
-            )
+    # Only whole screenshot comparisons overlap. Join workers before removing staged files.
+    with ExitStack() as stack, ThreadPoolExecutor(max_workers=5) as pool:
+        rounds = picture_rounds(
+            args, listing["pictures"], stack, strict=bool(count) or not listing["videos"]
+        )
         if count:
-            selected = choose_pages(pictures, count, pages)
-        videos = []
-        partial = []
-        for index, item in enumerate(listing["videos"]):
-            if item["have"] < item["need"]:
-                partial.append(item)
-                continue
-            if not videos:
-                directory = staging(stack, args.settings.download_dir)
-            path = directory / f"{index}.mp4"
-            digest = receive(args, item, path)
-            info = media.probe(path, run=text_run)
-            if not math.isfinite(info.duration) or info.duration <= 0:
-                raise Stop("unsupported", "video")
-            videos.append(Candidate(info, digest))
-        if count:
-            if any(match(screen, videos=videos) for screen in screens):
+            for pictures, _ in rounds:
+                selected = choose_pages(pool, pictures, pages)
+                if len(selected) == count:
+                    break
+            else:
+                raise Stop("missing_pages", "pictures", have=len(selected), need=count)
+            videos, _ = video_candidates(args, listing["videos"], stack)
+            if videos and any(pool.map(lambda screen: match(screen, videos=videos), screens)):
                 raise Stop("multiple_candidates")
             return publish(args, selected, video=False)
-        moments = {}
-        matches = [
-            match(screen, pictures=pictures, videos=videos, unread_bar=unread_bar, moments=moments)
-            for screen in screens
-        ]
-        winner = next((m for m in matches if m in videos), None)
-        if winner:
-            if any(m and m != winner for m in matches):
-                raise Stop("multiple_candidates")
-            if follows_clock(screens, moments, winner.info.duration):
-                return publish(args, [winner], video=True)
-        elif decode_error:
-            raise decode_error
-        elif any(m in pictures for m in matches):
-            if any(item != matches[0] for item in matches):
-                raise Stop("order_unconfirmed", "pictures")
-            if partial:
-                raise Stop("multiple_candidates")
-            return publish(args, [matches[0]], video=False)
+
+        videos, partial = video_candidates(args, listing["videos"], stack)
+        for pictures, decode_error in rounds:
+            winner, moments = match_screens(pool, screens, pictures, videos, unread_bar)
+            if winner in videos:
+                if follows_clock(screens, moments, winner.info.duration):
+                    return publish(args, [winner], video=True)
+                if decode_error:
+                    break
+            elif decode_error:
+                raise decode_error
+            elif winner:
+                if partial:
+                    raise Stop("multiple_candidates")
+                return publish(args, [winner], video=False)
         if len(partial) == 1:
             v = partial[0]
             raise Stop(

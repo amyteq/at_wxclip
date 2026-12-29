@@ -253,6 +253,13 @@ def build_parser(defaults: Settings | None = None) -> argparse.ArgumentParser:
         "redroid-save", help="save the current playable Redroid card", allow_abbrev=False
     )
     save.add_argument("--card-date", required=True, type=redroid.card_date, metavar="YYYY-MM-DD")
+    save.add_argument(
+        "--opened-at-ns",
+        type=redroid.opened_at_ns,
+        metavar="T",
+        help="VM Unix nanoseconds just before opening the card (non-negative integer). "
+        "Try pictures modified at or after T first, then all pictures on a miss.",
+    )
     save.add_argument("--title", type=redroid.utf8, default="")
     save.add_argument("--author", type=redroid.utf8, default="")
     save.add_argument("--vm", type=redroid.target, default="redroid-m5-rebuild")
