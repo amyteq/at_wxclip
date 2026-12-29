@@ -278,7 +278,8 @@ def test_a_response_with_no_content_is_not_ok():
 
 
 def test_unparseable_usage_does_not_crash_the_read():
-    assert read_response(answer(usage={"input_tokens": None})).input_tokens == 0
+    assert read_response(answer(usage={"input_tokens": None})).input_tokens is None
+    assert read_response(answer(usage={"input_tokens": 0})).input_tokens == 0
 
 
 # -- errors -------------------------------------------------------------------------------------

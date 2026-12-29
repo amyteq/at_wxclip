@@ -222,7 +222,7 @@ processed/xxx/
 ├── shot-001-t0.00s.jpg …   # 关键帧截屏
 ├── text.txt                # 去重后的文字，喂给模型的就是它
 ├── text.json               # 每张截屏各读出什么，原始输出也留着
-└── summary.md              # 一段总结（含模型、档位、token 数）
+└── summary.md              # 总结、模型和截图数，非默认服务另列服务名和 token 用量
 ```
 
 三步也能单独跑，产物互相复用 —— 改 prompt 重跑一次总结，不会重新截屏、重新 OCR：
@@ -245,9 +245,54 @@ sudo pacman -S tesseract-data-chi_sim tesseract-data-eng     # Arch
 wx-dlh extract <目录> --tessdata-dir ~/.local/share/tessdata # 不用 root 的那条路
 ```
 
-**总结**把文字和几张截屏（跨全片均匀取，不是取前几张）一起发给 Messages API。截屏在这里不是装饰：OCR 把「折叠屏」读成「折玛屏」「折私屏」，模型对着图才知道该改成什么。prompt 在 `wx_dlh/summarize.py` 的 `SYSTEM_PROMPT`，固定样本和评判标准在 `evals/summarize/`。凭据从环境变量或 `.env` 读 `ANTHROPIC_API_KEY`（或 `ANTHROPIC_AUTH_TOKEN`）。
+#### 总结
 
-这一步**没有引入 Python 依赖**：anthropic SDK 装不进同一个 venv（它要 httpx2 → httpcore2 → h11>=0.16，mitmproxy 把 h11 钉在更低的版本），真装了就会变成「能总结的环境跑不了 capture」。所以请求用标准库 `urllib` 发，理由写在 `wx_dlh/summarize.py` 的模块注释里。
+`wx-dlh summarize` 和 `wx-dlh process` 每次只用一个服务。实际调用会发送提示词、视频基本信息、去重后的 OCR 文字、所选截图和时标，不发送视频。**即使用本机 CLI，所选文字和图片也会发送给服务商。** 只想在本地截屏和提取文字时，用 `process --no-summary` 跳过模型配置、登录检查和总结。
+
+先在仓库根目录用公开文字样本预览。下面的模型名是占位值，实际调用前请换成账户可用的模型。预览无需密钥或登录，不调用模型，也不写 `summary.md`。API 预览显示请求体，订阅预览显示服务、模型、标准输入和附图数量。图片数据会隐藏，文字仍可见，请勿公开私人资料的预览。
+
+```bash
+wx-dlh summarize --provider anthropic --model your-anthropic-model --text evals/summarize/m0-mac-duo/text.txt --dry-run
+wx-dlh summarize --provider openai --model your-openai-model --text evals/summarize/m0-mac-duo/text.txt --dry-run
+wx-dlh summarize --provider claude-cli --model your-claude-model --text evals/summarize/m0-mac-duo/text.txt --dry-run
+wx-dlh summarize --provider codex-cli --model your-codex-model --text evals/summarize/m0-mac-duo/text.txt --dry-run
+```
+
+下面的命令会实际调用所选接口。确认基址和费用后再运行。它发送提示词、基本信息和去重文字，不附图。
+
+```bash
+wx-dlh process downloads/xxx.mp4 --provider openai --model your-openai-model --max-images 0
+```
+
+**选择服务和模型**
+
+每项设置依次取命令行参数、进程环境、当前目录的 `.env`、默认值。进程环境里的空值也会遮住文件中的同名值。先按 `--provider` 或 `WX_DLH_PROVIDER` 选服务，再读 `--model` 或该服务对应的变量。只填密钥或其他服务的模型不会切换服务。密钥只能通过环境或 `.env` 提供。
+
+| 服务 | 模型变量 | 模型和登录方式 |
+|---|---|---|
+| `anthropic`（默认） | `WX_DLH_ANTHROPIC_MODEL` | 默认 `claude-opus-5`，使用 Anthropic Messages API |
+| `openai` | `WX_DLH_OPENAI_MODEL` | 必填模型名，Azure v1 填部署名，使用兼容 Chat Completions 的 API |
+| `claude-cli` | `WX_DLH_CLAUDE_CLI_MODEL` | 必填模型名，安装官方 Claude Code，本人在本机运行 `claude auth login` 选择 Claude 订阅 |
+| `codex-cli` | `WX_DLH_CODEX_CLI_MODEL` | 必填模型名，安装官方 Codex CLI，本人在本机运行 `codex login` 选择 ChatGPT 登录 |
+
+**凭据和费用**
+
+- 默认服务使用 `ANTHROPIC_API_KEY`，按 Anthropic API 规则计费。原有 `ANTHROPIC_AUTH_TOKEN` 入口保留，同时设置时优先使用 API 密钥。**不要把 Claude 订阅的登录凭据填进 `ANTHROPIC_AUTH_TOKEN`。** [Claude Code 凭据使用说明](https://code.claude.com/docs/en/legal-and-compliance)要求通过官方流程登录，开发者不得收集、保存或中转 Claude.ai 凭据或会话令牌。
+- 选择 `openai` 时设置 `OPENAI_API_KEY` 和模型名，用 `--openai-base-url` 或 `OPENAI_BASE_URL` 指定包含版本路径的基址，默认 `https://api.openai.com/v1`。只向你信任的地址发送密钥，服务商按 API 用量收费。Azure v1 的基址须包含 `/openai/v1`。
+- [Claude 订阅调用](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan)和 [ChatGPT 登录的 Codex](https://learn.chatgpt.com/docs/auth)使用相应计划的额度。实际额度和额外用量规则以账户设置为准。密钥登录会走 API 计费。
+
+**本项目的限制**
+
+- 两个 API 都接受正整数 `--max-tokens`（默认 16000）。Anthropic 使用 `max_tokens`，仅它支持 `--effort`（默认 `medium`）。OpenAI 兼容接口默认使用 `max_completion_tokens`，只支持旧字段的服务加 `--openai-token-field max_tokens` 或设置 `WX_DLH_OPENAI_TOKEN_FIELD=max_tokens`。程序只发送一个上限字段，失败后不改字段重试。基址末尾会自动追加 `/chat/completions`。只接受 HTTPS，直连本机的 `localhost` 和回环 IP 可用 HTTP，不跟随重定向。
+- 两种订阅入口都不接受 `--effort` 或 `--max-tokens`。程序只通过本机官方 CLI 检查已有登录，拒绝密钥登录和无法确认的状态。预检限时 10 秒，无法检查剩余额度或锁定账号，请勿中途切换。遇到额度错误立即停止，不切换到 API。模型调用默认限时 120 秒。Windows 下请让 `PATH` 指向官方可执行程序，程序会拒绝可能调用命令解释器的 `.cmd` 和 `.bat` 包装脚本。
+- 默认从全片均匀选最多 4 张截图，宽度最多 768 像素。用 `--max-images 0` 只发文字，适合不支持图片的模型。用 `--image-width 0` 保留原图尺寸。没有文字也没有可发送的截图时，只能预览。
+- `summary.md` 保留原有的模型和截图数，`process` 还写入视频路径和文字来源。Anthropic 的文件格式不变，另外三种服务在模型行下方增加服务名、输入和输出 token 数。终端也会显示用量，缺失或无效的计数显示“未知”，实际为 0 时显示 0。输入用量只取服务返回的输入计数，Claude Code 从缓存读写的部分另计，所以显示的数字可能很小。拒答或截断会返回失败。Anthropic 仍会写入拒答提示，新服务失败及任何已识别的截断都不会覆盖旧总结。
+
+**验证范围**
+
+自动测试使用模拟响应和进程。两种订阅入口于 2026-12-29 在 Linux 上各用一段合成视频实测过一次，都读出了只在图中出现的短码：Claude Code 2.1.358（`sonnet`）和 Codex CLI 0.180.0（`gpt-6-luna`）。macOS、Windows 和其他版本尚未实测。Claude Code 使用安全模式并禁用工具，部分托管设置仍可能生效。Codex 使用空工作目录、只读沙箱并禁用搜索等功能，托管策略控制的 `unified_exec` 可能仍开启，不能保证所有工具都已关闭。版本不支持所需选项时会停止。兼容服务的真实图文调用尚未实测，等待负责人验证。
+
+提示词在 `wx_dlh/summarize.py` 的 `SYSTEM_PROMPT`，公开样本和评判标准见 [总结评测](evals/summarize/README.md)。两个 API 都用标准库 `urllib`，无需额外的 Python 依赖。
 
 ## 目录
 
