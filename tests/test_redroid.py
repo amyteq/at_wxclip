@@ -88,6 +88,7 @@ class Tablet:
         self.calls = []
         self.now = 0
         self.frames = [bytes(1168 * 25)]
+        self.details = {}
         self.scores = {}
         self.on_screen = lambda index: None
         self.hevc = []
@@ -200,7 +201,16 @@ class Tablet:
             data = PNG + bytes([len(self.screens)])
         elif tool == "ffmpeg" and "rawvideo" in argv:
             assert kw["stdin"] == subprocess.DEVNULL
-            data = self.frames[min(len(self.screens) - 1, len(self.frames) - 1)]
+            filters = argv[argv.index("-vf") + 1]
+            if "convolution=" in filters:
+                assert filters == (
+                    "crop=1168:1140:0:240:exact=1,scale=146:142:flags=area,format=gray,"
+                    "convolution=0m='1 0 -1 0 0 0 -1 0 1':0rdiv=0.5:0bias=128"
+                )
+                index = Path(argv[argv.index("-i") + 1]).read_bytes()[-1] - 1
+                data = self.details[index]
+            else:
+                data = self.frames[min(len(self.screens) - 1, len(self.frames) - 1)]
         elif tool in {"ffmpeg", "ffprobe", "tesseract"}:
             assert kw["text"]
             if "--list-langs" in argv:
@@ -423,7 +433,7 @@ def test_match_current_video(tablet, capsys):
     assert len(tablet.transfers) == 4
 
 
-@pytest.mark.parametrize("duration,fps", [(7.476009, 30), (150, 12), (1200, 2)])
+@pytest.mark.parametrize("duration,fps", [(7.476009, 30), (150, 12), (1200, 10)])
 def test_video_sampling_rate(tablet, capsys, duration, fps):
     tablet.add()
     tablet.tools.rules[0] = ("-show_streams", PROBE_OUTPUT.replace("7.476009", str(duration)))
@@ -437,7 +447,37 @@ def test_video_sampling_rate(tablet, capsys, duration, fps):
 def test_one_clear_frame_confirms_video(tablet, capsys, clear):
     tablet.add()
     tablet.scores[clip()] = [0.8 if i == clear else 0.02 for i in range(5)]
+    tablet.details = {i: bytes([128]) * (146 * 142) for i in range(5) if i != clear}
     assert invoke(capsys)["kind"] == "video"
+
+
+@pytest.mark.parametrize("partials", [0, 1, 2])
+def test_shared_intro_does_not_confirm_video(tablet, capsys, partials):
+    tablet.add()
+    for i in range(partials):
+        tablet.add(f"partial-{i}", clip()[:-2])
+    tablet.scores[clip()] = [0.9, 0.06, 0.04, 0.05, 0.02]
+    tablet.details = {i: bytes([124, 132]) * (146 * 142 // 2) for i in range(1, 5)}
+    result = invoke(capsys, 3 if partials == 1 else 4)
+    assert result["kind"] == "video"
+    assert result["reason"] == ("no_match", "size", "multiple_candidates")[partials]
+    if partials == 1:
+        assert (result["have"], result["need"]) == (len(clip()) - 2, len(clip()))
+    assert not logs() and not list(Path("download").glob("*"))
+
+
+@pytest.mark.parametrize("delta,code", [(1, 0), (2, 4)])
+def test_unmatched_frame_detail_limit(tablet, capsys, delta, code):
+    tablet.add()
+    tablet.scores[clip()] = [0.8, 0.02, 0.8, 0.8, 0.02]
+    tablet.details[1] = bytes([128]) * (146 * 142)
+    # Standard deviations of 0.83 and 1.12 around the one-level cutoff.
+    tablet.details[4] = bytes([127, 129, 128 - delta, 128]) * (146 * 142 // 4)
+    result = invoke(capsys, code)
+    if code:
+        assert result["reason"] == "no_match" and not logs()
+    else:
+        assert result["kind"] == "video"
 
 
 @pytest.mark.parametrize("other", ["video", "picture"])
@@ -626,9 +666,52 @@ def test_redroid_conflict_and_failed_log(tablet, capsys, monkeypatch, error):
     not shutil.which("ffmpeg") or not shutil.which("ffprobe"),
     reason="real frame correlation requires ffmpeg and ffprobe",
 )
-@pytest.mark.parametrize("case", ["motion", "letterbox", "white", "black", "blank"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "motion",
+        "letterbox",
+        "white",
+        "black",
+        "blank",
+        "sides-black",
+        "sides-white",
+        "border-black",
+        "border-white",
+    ],
+)
 def test_redroid_real_ssim(tmp_path, case):
-    video, screen = tmp_path / "clip.mp4", tmp_path / "screen.png"
+    def render(name, source):
+        video, screen = tmp_path / f"{name}.mp4", tmp_path / f"{name}.png"
+        display = "scale=1168:1200,pad=1168:1866:0:288"
+        for args in [
+            ["-f", "lavfi", "-i", source, "-c:v", "mpeg4", str(video)],
+            ["-ss", "1", "-i", str(video), "-vf", display, "-frames:v", "1", str(screen)],
+        ]:
+            subprocess.run(["ffmpeg", "-nostdin", "-v", "error", *args], check=True, timeout=20)
+        return video, screen
+
+    if case.startswith(("sides-", "border-")):
+        layout, ink = case.split("-")
+        paper = "white" if ink == "black" else "black"
+        height = 600 if layout == "sides" else 400
+        background = f"color={paper}:s=344x{height}:r=4:d=2"
+        pad = f",pad=584:600:120:{(600 - height) // 2}:{ink}"
+        clips = []
+        for name, boxes in [
+            ("left", ("40:80:16:120", "56:184:80:16", "88:264:48:48")),
+            ("right", ("168:48:128:32", "192:144:72:72", "240:288:56:48")),
+        ]:
+            shapes = "".join(f",drawbox={box}:{ink}:fill" for box in boxes)
+            video, screen = render(name, background + shapes + pad)
+            clips.append((media.probe(video), screen))
+        (left, first), (right, second) = clips
+        assert redroid.similarity(left, first, video=True) >= 0.50
+        assert redroid.similarity(right, second, video=True) >= 0.50
+        assert redroid.similarity(left, second, video=True) < 0.50
+        assert redroid.similarity(right, first, video=True) < 0.50
+        return
+
     source = "testsrc2=s=584x600:r=4:d=2"
     if case == "letterbox":
         source = "testsrc2=s=584x120:r=4:d=2,pad=584:600:0:240"
@@ -639,24 +722,10 @@ def test_redroid_real_ssim(tmp_path, case):
             ink = "black" if case == "white" else "white"
             for box in ("80:220:12:100", "140:220:12:100", "80:264:72:12"):
                 source += f",drawbox={box}:{ink}:fill"
-    display = "scale=1168:1200,pad=1168:1866:0:288"
-    for args in [
-        ["-f", "lavfi", "-i", source, "-c:v", "mpeg4", str(video)],
-        [
-            "-ss",
-            "1",
-            "-i",
-            str(video),
-            "-vf",
-            display,
-            "-frames:v",
-            "1",
-            str(screen),
-        ],
-    ]:
-        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", *args], check=True, timeout=20)
+    video, screen = render("clip", source)
     info = media.probe(video)
     score = redroid.similarity(info, screen, video=True)
+    assert redroid.nearly_plain(screen) == (case == "blank")
     if case == "blank":
         assert score < 0.50
         return

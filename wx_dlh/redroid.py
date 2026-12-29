@@ -16,7 +16,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
-from statistics import median
+from statistics import median, pstdev
 from tempfile import TemporaryDirectory
 
 from wx_dlh import downloader, extract, frames, media, pipeline, postprocess
@@ -406,6 +406,18 @@ def receive(args, item, path):
     return expected
 
 
+def _detail_crop(w, h, x, y):
+    width, height = round(w / 8), round(h / 8)
+    if min(width, height) < 8:
+        raise Stop("unsupported")
+    # Mixed differences cancel straight horizontal and vertical bar edges.
+    return (
+        f"crop={w}:{h}:{x}:{y}:exact=1,"
+        f"scale={width}:{height}:flags=area,format=gray,"
+        "convolution=0m='1 0 -1 0 0 0 -1 0 1':0rdiv=0.5:0bias=128"
+    )
+
+
 def similarity(info, screen, *, video):
     """Compare exactly the same visible rectangle on both sides, excluding controls."""
     if min(info.width, info.height) <= 0:
@@ -414,23 +426,11 @@ def similarity(info, screen, *, video):
     w, h = round(info.width * scale), round(info.height * scale)
     x, y = 584 - w // 2, 888 - h // 2
     top, bottom = max(240, y), min(1380, y + h)
-    width, height = round(w / 8), round((bottom - top) / 8)
-    if min(width, height) < 8:
-        raise Stop("unsupported")
-
-    def crop(left, upper):
-        # Horizontal second differences remove flat backgrounds and horizontal bar edges.
-        return (
-            f"crop={w}:{bottom - top}:{left}:{upper}:exact=1,"
-            f"scale={width}:{height}:flags=area,format=gray,"
-            "convolution=0m='0 0 0 -1 2 -1 0 0 0':0rdiv=0.5:0bias=128"
-        )
-
-    # Two frames a second miss the moment of the screenshot in a short, fast clip.
-    fps = f"fps={max(2, min(30, 1800 / info.duration)):g}," if video else ""
+    fps = f"fps={max(10, min(30, 1800 / info.duration)):g}," if video else ""
     filters = (
-        f"[0:v:0]{fps}scale={w}:{h},{crop(0, top - y)}[c];"
-        f"[1:v:0]{crop(x, top)}[s];[c][s]corr=eof_action=repeat,metadata=print:file=-"
+        f"[0:v:0]{fps}scale={w}:{h},{_detail_crop(w, bottom - top, 0, top - y)}[c];"
+        f"[1:v:0]{_detail_crop(w, bottom - top, x, top)}[s];"
+        "[c][s]corr=eof_action=repeat,metadata=print:file=-"
     )
     stdout = media.run_tool(
         "ffmpeg",
@@ -671,7 +671,7 @@ def staging(stack, root):
     return Path(stack.enter_context(TemporaryDirectory(dir=root.absolute(), prefix=".redroid-")))
 
 
-def bar_crop(screen):
+def _gray_crop(screen, filters, size):
     strip = binary(
         "ffmpeg",
         [
@@ -681,7 +681,7 @@ def bar_crop(screen):
             "-i",
             str(screen),
             "-vf",
-            "crop=1168:25:0:1618,format=gray",
+            filters,
             "-frames:v",
             "1",
             "-pix_fmt",
@@ -691,9 +691,19 @@ def bar_crop(screen):
             "-",
         ],
     )
-    if len(strip) != 1168 * 25:
+    if len(strip) != size:
         raise Stop("tool_error")
     return strip
+
+
+def bar_crop(screen):
+    return _gray_crop(screen, "crop=1168:25:0:1618,format=gray", 1168 * 25)
+
+
+def nearly_plain(screen):
+    # A narrow candidate must not hide detail elsewhere in the visible band.
+    pixels = _gray_crop(screen, _detail_crop(1168, 1140, 0, 240), 146 * 142)
+    return pstdev(pixels) < 1
 
 
 def _segments(strip, y):
@@ -949,7 +959,6 @@ def _save(args, temp):
             if any(match(screen, videos=videos) for screen in screens):
                 raise Stop("multiple_candidates")
             return publish(args, selected, video=False)
-        # On the same card even the first frame may be dark; all confirmed frames must agree.
         matches = [
             match(screen, pictures=pictures, videos=videos, unread_bar=unread_bar)
             for screen in screens
@@ -958,10 +967,11 @@ def _save(args, temp):
         if winner:
             if any(m and m != winner for m in matches):
                 raise Stop("multiple_candidates")
-            return publish(args, [winner], video=True)
+            if all(m or nearly_plain(s) for m, s in zip(matches, screens, strict=True)):
+                return publish(args, [winner], video=True)
         if decode_error:
             raise decode_error
-        if any(matches):
+        if any(m in pictures for m in matches):
             if any(item != matches[0] for item in matches):
                 raise Stop("order_unconfirmed", "pictures")
             if partial:
