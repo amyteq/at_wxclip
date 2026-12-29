@@ -1503,6 +1503,41 @@ def test_bar_uses_best_progress_split():
     assert redroid.read_bar(cover(strip, 550, 554, 116)) == (13, None)
 
 
+@pytest.mark.parametrize("page,split", [(1, 64), (7, 585), (13, 1105)])
+@pytest.mark.parametrize("width", [7, 8, 12])
+def test_covered_split(page, split, width):
+    start = split - width // 2
+    strip = crossed(bar(13, page, 0.5), start, start + width)
+    assert redroid.read_bar(strip) == (13, page)
+    assert redroid.read_bar(strip, count=13) == (13, page)
+    # Hide a distant gap so only the previous screenshot supplies the count.
+    assert redroid.read_bar(cover(strip, 270, 310, 131), count=13) == (13, page)
+
+
+@pytest.mark.parametrize("start,value", [(505, 237), (645, 242)])
+@pytest.mark.parametrize("count", [0, 13])
+def test_covered_split_needs_both_neighbours(start, value, count):
+    strip = crossed(bar(13, 7, 0.5), 579, 591)
+    with pytest.raises(redroid.Stop, match="order_unconfirmed"):
+        redroid.read_bar(cover(strip, start, start + 21, value), count=count)
+
+
+@pytest.mark.parametrize("fraction,start", [(0.09, 31), (0.91, 85)])
+def test_covered_split_near_edge_is_a_page_change(fraction, start):
+    # Two of the 58 visible columns remain on the shorter side.
+    strip = crossed(bar(13, 1, fraction), start, start + 12)
+    assert redroid.read_bar(strip) == (13, None)
+
+
+@pytest.mark.parametrize("fraction,start,x,value", [(0, 548, 551, 157), (1, 590, 601, 116)])
+def test_covered_split_rejects_isolated_columns(fraction, start, x, value):
+    strip = cover(bar(13, 7, fraction), start, start + 32, 131)
+    for column in range(x, x + 18, 2):
+        strip = cover(strip, column, column + 1, value)
+    with pytest.raises(redroid.Stop, match="order_unconfirmed"):
+        redroid.read_bar(strip)
+
+
 @pytest.mark.parametrize("start", [90, 830])
 def test_crossed_bar_needs_confirmed_count(start):
     strip = crossed(bar(13, 7), start, start + 220)
@@ -1630,6 +1665,21 @@ def test_bar_over_card_borders(count, parts, gap):
         line[v] if edge != 100 else v
         for v, edge in zip(bar(count, 2, gap=gap), bar(parts, 1, gap=gap), strict=True)
     )
+    with pytest.raises(redroid.Stop, match="order_unconfirmed"):
+        redroid.read_bar(strip)
+
+
+def test_near_white_cards_cannot_confirm_two_pages():
+    # Two cards with a one-pixel bottom border. Unplayed ink rounds to the card colour.
+    strip = bytearray([246]) * (1168 * 25)
+    ink = bar(10, 3, 0.5)
+    cards = bar(2, 1)
+    for x in range(1168):
+        if cards[11 * 1168 + x] != 100:
+            for y in range(9, 15):
+                index = y * 1168 + x
+                strip[index] = 252 if ink[index] == 157 else 251
+            strip[15 * 1168 + x] = 250
     with pytest.raises(redroid.Stop, match="order_unconfirmed"):
         redroid.read_bar(strip)
 
@@ -2102,9 +2152,10 @@ def test_picture_bar_retry(tablet, capsys):
     assert len(tablet.screens) == 5
 
 
-def test_picture_post_with_crossed_bar(tablet, capsys):
+@pytest.mark.parametrize("start,end", [(27, 420), (864, 876)])
+def test_picture_post_with_crossed_bar(tablet, capsys, start, end):
     originals = picture_post(tablet)
-    tablet.frames[1] = crossed(bar(3, 3), 27, 420)
+    tablet.frames[1] = crossed(tablet.frames[1], start, end)
     result = invoke(capsys)
     assert result["status"] == "saved"
     pages = sorted(Path(result["path"]).glob("page-*.png"))

@@ -817,9 +817,10 @@ def _bar_level(column):
     base = sum(background) / 4
     limit = min(30, (255 - base) / 4)
     if max(background) - min(background) > limit or max(bar) - min(bar) > limit:
-        return -1
+        return -1, -1
     # The translucent white bar closes a fraction of the distance to white.
-    return (sum(bar) / 3 - base) / max(1, 255 - base)
+    lift = sum(bar) / 3 - base
+    return lift / max(1, 255 - base), lift
 
 
 def _bar_column(level):
@@ -886,7 +887,7 @@ def _finer_possible(levels, total, gap, limit):
 
 
 def _bar_state(ink):
-    if not ink or re.search(r"P\?{8,}U", ink):
+    if not ink:
         return "?"
     ink = ink.replace("?", "")
     played = ink.count("P")
@@ -909,6 +910,14 @@ def _bar_progress(segments, *, complete):
     states = "".join(_bar_state(ink) for ink in segments)
     if not re.fullmatch("P*M?U*", states.replace("?", "")):
         raise Stop("order_unconfirmed", "pictures")
+    for i, ink in enumerate(segments):
+        if re.search(r"P\?{8,}U", ink):
+            if (i and states[i - 1] != "P") or (i + 1 < len(states) and states[i + 1] != "U"):
+                raise Stop("order_unconfirmed", "pictures")
+            if states[i] in "PU":
+                return None
+            if states[i] != "M" or "PP" not in ink or "UU" not in ink:
+                raise Stop("order_unconfirmed", "pictures")
     if "M" not in states:
         return 1 if complete and states == "U" * len(segments) else None
 
@@ -923,11 +932,12 @@ def _bar_progress(segments, *, complete):
 
 def read_bar(strip, count=0):
     rows = [strip[y * 1168 + 27 : y * 1168 + 1142] for y in (9, 10, 14, 15, 11, 12, 13)]
-    levels = [_bar_level(column) for column in zip(*rows, strict=True)]
-    columns = "".join(map(_bar_column, levels))
+    samples = [_bar_level(column) for column in zip(*rows, strict=True)]
+    columns = "".join(_bar_column(level) for level, _ in samples)
     if "-" not in columns or ("P" not in columns and "U" not in columns):
         return None
 
+    levels = [level if lift >= 0.9 else -1 for level, lift in samples]  # Gaps can round to ink.
     best = {}
     gaps = range(11, 17)
     limit = (len(columns) + gaps.start) // (20 + gaps.start)
