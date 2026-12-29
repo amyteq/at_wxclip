@@ -208,6 +208,35 @@ function renderJobs(jobs) {
   }
 }
 
+async function showPictures(file) {
+  el("video").pause();
+  el("player").hidden = true;
+  const viewer = el("pictures");
+  clear(viewer);
+  const title = document.createElement("h3");
+  title.textContent = file.title || file.name;
+  const transcript = document.createElement("pre");
+  transcript.textContent = "正在读取文字…";
+  viewer.append(title, transcript);
+  const prefix = `/pictures/${file.sha256}/`;
+  for (let page = 1; page <= file.page_count; page++) {
+    const image = document.createElement("img");
+    image.src = prefix + page;
+    image.alt = `第 ${page} 页，共 ${file.page_count} 页`;
+    image.loading = "lazy";
+    viewer.appendChild(image);
+  }
+  viewer.hidden = false;
+  viewer.scrollIntoView({ block: "start" });
+  try {
+    const response = await fetch(prefix + "text", { cache: "no-store" });
+    if (!response.ok) throw new Error();
+    transcript.textContent = (await response.text()) || "未识别到文字。";
+  } catch {
+    transcript.textContent = "读取文字失败，请检查本地图文目录。";
+  }
+}
+
 function renderFiles(files) {
   const body = el("files");
   clear(body);
@@ -215,7 +244,19 @@ function renderFiles(files) {
 
   for (const file of files) {
     const row = document.createElement("tr");
-    const name = cell(row, file.name, "mono");
+    const name = cell(row, file.title || file.name, file.title ? "title" : "mono");
+    if (file.title) {
+      const detail = document.createElement("div");
+      detail.className = "muted mono";
+      detail.textContent = file.name;
+      name.appendChild(detail);
+    }
+    cell(row, file.author || "–");
+    cell(row, file.card_date || "–");
+    const pictures = file.kind === "pictures";
+    const duration = file.duration_s ? `${Number(file.duration_s.toFixed(2))} 秒` : "–";
+    cell(row, pictures ? "不适用" : duration, "num");
+    cell(row, file.source || "–");
     if (file.partial) {
       const badge = document.createElement("span");
       badge.className = "badge";
@@ -226,11 +267,17 @@ function renderFiles(files) {
     cell(row, file.modified.replace("T", " ").replace("+00:00", " UTC"), "muted");
 
     const actions = cell(row, "");
-    if (!file.partial) {
+    if (pictures) {
+      const view = document.createElement("button");
+      view.textContent = `查看图文（${file.page_count} 页）`;
+      view.addEventListener("click", () => showPictures(file));
+      actions.appendChild(view);
+    } else if (!file.partial) {
       const href = `/files/${encodeURIComponent(file.name)}`;
       const play = document.createElement("button");
       play.textContent = "播放";
       play.addEventListener("click", () => {
+        el("pictures").hidden = true;
         el("player").hidden = false;
         el("video").src = href;
         el("video").scrollIntoView({ block: "nearest" });

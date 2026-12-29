@@ -1,0 +1,934 @@
+"""Read one owner-opened Channels card from the M5 Redroid tablet."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import inspect
+import json
+import math
+import os
+import re
+import struct
+import subprocess
+import time
+from contextlib import ExitStack
+from dataclasses import dataclass
+from datetime import UTC, date, datetime
+from pathlib import Path
+from statistics import median
+from tempfile import TemporaryDirectory
+
+from wx_dlh import downloader, extract, frames, media, pipeline, postprocess
+from wx_dlh.capture import CaptureLog
+
+
+def card_date(value: str) -> str:
+    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+        raise argparse.ArgumentTypeError("expected YYYY-MM-DD")
+    return date.fromisoformat(value).isoformat()
+
+
+def target(value: str) -> str:
+    if ".." in value or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", value):
+        raise argparse.ArgumentTypeError("invalid target")
+    return value
+
+
+def serial(value: str) -> str:
+    target(value.replace(":", "-"))
+    return value
+
+
+def _vm_reader(tablet, request, output):
+    """Self-contained Linux guest code. Only opaque file versions cross the boundary."""
+    import hashlib
+    import json
+    import os
+    import re
+    import stat
+    import subprocess
+    from contextlib import ExitStack, contextmanager
+
+    def docker(*args):
+        return subprocess.check_output(
+            ["docker", *args], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10
+        )
+
+    def safe(name):
+        if not name or name == "." or ".." in name or "/" in name or "\\" in name:
+            raise SystemExit(21)
+        return name
+
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", safe(tablet)):
+        raise SystemExit(21)
+    if request != "scan" and not re.fullmatch(r"(video|image)-[0-9a-f]{64}", request):
+        raise SystemExit(21)
+    mounts = json.loads(
+        docker("inspect", "--type=container", "--format", "{{json .Mounts}}", tablet)
+    )
+    sources = [m for m in mounts if m["Destination"] == "/data"]
+    if len(sources) != 1 or sources[0]["Type"] != "bind":
+        raise SystemExit(21)
+    data = sources[0]["Source"]
+    if not data.startswith("/") or data == "/":
+        raise SystemExit(21)
+
+    active = set()
+    base = "/data/com.tencent.mm/cache/"
+    pattern = re.compile(r"([a-fA-F0-9]{32})/finder/(video|image)/(.*)", re.S)
+    for pid in docker("top", tablet, "-eo", "pid").decode().split()[1:]:
+        if not pid.isdecimal():
+            raise SystemExit(21)
+        proc = "/proc/" + pid
+        try:
+            with open(proc + "/cmdline", "rb") as cmd:
+                if cmd.read(64).split(b"\0", 1)[0] != b"com.tencent.mm":
+                    continue
+        except FileNotFoundError:
+            continue
+        for fd in os.listdir(proc + "/fd"):
+            try:
+                link = os.readlink(proc + "/fd/" + fd)
+            except FileNotFoundError:
+                continue
+            for prefix in (data + base, "/data" + base):
+                if link.startswith(prefix) and (match := pattern.fullmatch(link[len(prefix) :])):
+                    root, folder, name = match.groups()
+                    active.add((root, folder, safe(name)))
+
+    roots = {root for root, _, _ in active}
+    if len(roots) > 1:
+        raise SystemExit(24)
+    if not roots:
+        if request != "scan":
+            raise SystemExit(22)
+        output.write(b"null")
+        return
+    root = roots.pop()
+    parts = (data + base + root + "/finder").split("/")[1:]
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOATIME
+
+    @contextmanager
+    def directory(folder):
+        with ExitStack() as stack:
+            parent = None
+            for part in ["/", *parts, folder]:
+                mode = flags if part == folder else os.O_RDONLY | os.O_NOFOLLOW
+                parent = os.open(
+                    "/" if parent is None else safe(part), mode | os.O_DIRECTORY, dir_fd=parent
+                )
+                stack.callback(os.close, parent)
+            yield parent
+
+    def version(folder, name, st):
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise SystemExit(21)
+        fields = (root, name, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+        return folder + "-" + hashlib.sha256(ascii(fields).encode()).hexdigest()
+
+    def header(fd, start, limit):
+        raw = os.pread(fd, 16, start)
+        length = int.from_bytes(raw[:4], "big")
+        size = 16 if length == 1 else 8
+        if len(raw) < size or start + size > limit:
+            raise SystemExit(23)
+        if length == 1:
+            length = int.from_bytes(raw[8:16], "big")
+        if length < size:
+            raise SystemExit(23)
+        return raw[4:8], start + size, start + length
+
+    def duration(fd, offset, end):
+        while offset < end:
+            kind, payload, offset = header(fd, offset, end)
+            if offset > end:
+                return None
+            if kind == b"mvhd":
+                buf = os.pread(fd, min(32, offset - payload), payload)
+                if not buf or buf[0] not in (0, 1):
+                    return None
+                pos, width = (20, 8) if buf[0] else (12, 4)
+                if len(buf) >= pos + width + 4:
+                    scale = int.from_bytes(buf[pos : pos + 4], "big")
+                    ticks = int.from_bytes(buf[pos + 4 : pos + 4 + width], "big")
+                    if scale and ticks != 2 ** (8 * width) - 1:
+                        return ticks / scale
+                return None
+        return None
+
+    def progress(fd, size):
+        try:
+            hole = os.lseek(fd, 0, os.SEEK_HOLE)
+        except (AttributeError, OSError):
+            raise SystemExit(23) from None
+        end = 0
+        seen = set()
+        seconds = None
+        while end < size:
+            kind, payload, end = header(fd, end, size)
+            seen.add(kind)
+            # An earlier hole in mdat need not cover a separately cached movie header.
+            if (
+                kind == b"moov"
+                and payload < end <= size
+                and (hole >= end or (hole < payload and os.lseek(fd, payload, os.SEEK_HOLE) >= end))
+            ):
+                seconds = duration(fd, payload, end)
+        if end <= size and not {b"ftyp", b"moov", b"mdat"} <= seen:
+            raise SystemExit(23)
+        have = min(size, hole, end)
+        return dict(
+            have=have, need=end, reason="hole" if hole < size else "size", duration_s=seconds
+        )
+
+    def inspect_file(parent, folder, name):
+        st = os.stat(safe(name), dir_fd=parent, follow_symlinks=False)
+        token = version(folder, name, st)
+        if request != "scan" and request != token:
+            return None
+        item = dict(token=token, size=st.st_size, mtime_ns=st.st_mtime_ns)
+        if folder == "image" and request == "scan":
+            return item
+        fd = os.open(name, flags, dir_fd=parent)
+        try:
+            if version(folder, name, os.fstat(fd)) != token:
+                raise SystemExit(22)
+            if folder == "video":
+                item.update(progress(fd, st.st_size))
+            if request == token:
+                if folder == "video" and item["have"] < item["need"]:
+                    raise SystemExit(22)
+                digest = hashlib.sha256()
+                remaining = st.st_size
+                while remaining:
+                    chunk = os.pread(fd, min(remaining, 1 << 20), st.st_size - remaining)
+                    if not chunk:
+                        raise SystemExit(22)
+                    digest.update(chunk)
+                    output.write(chunk)
+                    remaining -= len(chunk)
+            # Rewalk from the mount as well as checking the still-open descriptor.
+            with directory(folder) as current:
+                after = os.stat(name, dir_fd=current, follow_symlinks=False)
+                if (
+                    version(folder, name, after) != token
+                    or version(folder, name, os.fstat(fd)) != token
+                ):
+                    raise SystemExit(22)
+            if request == token:
+                output.write(digest.digest())
+            return item
+        finally:
+            os.close(fd)
+
+    videos, pictures = [], []
+    music = "finder_video_img_bgm_"
+    opened = [n for _, f, n in active if f == "video" and not n.startswith(music)]
+    for folder, items in (("video", videos), ("image", pictures)):
+        if request != "scan" and not request.startswith(folder + "-"):
+            continue
+        if folder == "video" and request == "scan" and not opened:
+            continue
+        try:
+            with directory(folder) as parent:
+                names = opened if folder == "video" and request == "scan" else os.listdir(parent)
+                for name in names:
+                    if folder == "image" and not name.startswith("finder_image_full_image_"):
+                        continue
+                    if folder == "video" and name.startswith(music):
+                        continue
+                    item = inspect_file(parent, folder, name)
+                    if item is not None:
+                        if request != "scan":
+                            return
+                        items.append(item)
+        except FileNotFoundError as exc:
+            # A video-only cache may not have an image directory yet. A listed
+            # original disappearing while we inspect it is a source change.
+            if (
+                folder != "image"
+                or exc.filename != "image"
+                or request != "scan"
+                or any(f == "image" for _, f, _ in active)
+            ):
+                raise
+    if request != "scan":
+        raise SystemExit(22)
+    result = dict(
+        videos=videos,
+        pictures=pictures,
+        root=hashlib.sha256(root.encode()).hexdigest(),
+    )
+    output.write(json.dumps(result).encode())
+
+
+def vm_script() -> bytes:
+    # Send just the stdlib-only reader. Never pass a host or cache path to sudo.
+    return (
+        inspect.getsource(_vm_reader)
+        + """
+import sys
+try:
+    _vm_reader(*sys.argv[1:], sys.stdout.buffer)
+except FileNotFoundError:
+    sys.exit(22)
+except (NotADirectoryError, IsADirectoryError):
+    sys.exit(21)
+except Exception:
+    sys.exit(20)
+"""
+    ).encode()
+
+
+class Stop(Exception):
+    def __init__(self, reason, kind=None, **progress):
+        self.reason = reason
+        self.kind = kind
+        self.progress = progress
+
+
+def binary(name, args, *, script=None, out=subprocess.PIPE):
+    stdin = {"input": script} if script is not None else {"stdin": subprocess.DEVNULL}
+    proc = subprocess.run(
+        [media.find_tool(name), *args],
+        **stdin,
+        stdout=out,
+        stderr=subprocess.DEVNULL,
+        timeout=180 if out != subprocess.PIPE else 30,
+    )
+    if proc.returncode:
+        errors = {
+            21: "unsafe_path",
+            22: "source_changed",
+            23: "unsupported",
+            24: "multiple_candidates",
+        }
+        raise Stop(errors.get(proc.returncode, "tool_error") if script else "tool_error")
+    return proc.stdout
+
+
+def guest(args, request="scan", out=subprocess.PIPE):
+    return binary(
+        "limactl",
+        ["shell", "--workdir", "/", args.vm, "sudo", "python3", "-I", "-", args.tablet, request],
+        script=vm_script(),
+        out=out,
+    )
+
+
+def screenshot(args, path):
+    png = binary("adb", ["-s", args.serial, "exec-out", "screencap", "-p"])
+    if not png.startswith(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR") or png[16:24] != struct.pack(
+        ">II", 1168, 1866
+    ):
+        raise Stop("unsupported")
+    path.write_bytes(png)
+
+
+def command(args):
+    result = dict(
+        status="error",
+        kind=None,
+        have=None,
+        need=None,
+        duration_s=None,
+        path=None,
+        sha256=None,
+        reason=None,
+    )
+    code = 1
+    # Serial CLI invocation. Restrict new files, including CaptureLog and OCR output.
+    mask = os.umask(0o077)
+    try:
+        with TemporaryDirectory() as temp:
+            saved = _save(args, Path(temp))
+        result.update(saved)
+        code = 0
+    except Stop as exc:
+        result.update(reason=exc.reason, kind=exc.kind, **exc.progress)
+        if exc.reason in {"hole", "size", "missing_pages"}:
+            code, result["status"] = 3, "incomplete"
+        elif exc.reason in {"no_match", "close_scores", "multiple_candidates", "order_unconfirmed"}:
+            code, result["status"] = 4, "ambiguous"
+        elif exc.reason == "no_active_media":
+            code, result["status"] = 5, "nothing_playing"
+    except (OSError, media.MediaError, subprocess.SubprocessError, ValueError, OverflowError):
+        result["reason"] = "tool_error"
+    finally:
+        os.umask(mask)
+    print(json.dumps(result, allow_nan=False))
+    return code
+
+
+def text_run(argv, **kwargs):
+    result = media.run_default(argv, stdin=subprocess.DEVNULL, **kwargs)
+    # Tesseract may exit successfully when only one of the two languages loaded.
+    if any(
+        msg in (result.stderr or "")
+        for msg in ("Failed loading language", "Error opening data file")
+    ):
+        raise Stop("tool_error")
+    return result
+
+
+def sha256(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def receive(args, item, path):
+    token = item["token"]
+    if not re.fullmatch(r"(video|image)-[0-9a-f]{64}", token):
+        raise Stop("unsafe_path")
+    with path.open("x+b") as stream:
+        guest(args, token, stream)
+        if stream.tell() != item["size"] + 32:
+            raise Stop("hash_mismatch")
+        stream.seek(item["size"])
+        expected = stream.read().hex()
+        stream.truncate(item["size"])
+    if sha256(path) != expected:
+        raise Stop("hash_mismatch")
+    return expected
+
+
+def similarity(info, screen, *, video):
+    """Compare exactly the same visible rectangle on both sides, excluding controls."""
+    if min(info.width, info.height) <= 0:
+        raise Stop("unsupported")
+    scale = min(1168 / info.width, 1868 / info.height)
+    w, h = round(info.width * scale), round(info.height * scale)
+    x, y = 584 - w // 2, 888 - h // 2
+    top, bottom = max(240, y), min(1380, y + h)
+    width, height = round(w / 4), round((bottom - top) / 4)
+    if min(width, height) < 8:
+        raise Stop("unsupported")
+
+    def crop(left, upper):
+        return f"crop={w}:{bottom - top}:{left}:{upper}:exact=1,scale={width}:{height},format=gray"
+
+    # Two frames a second miss the moment of the screenshot in a short, fast clip.
+    fps = f"fps={max(2, min(30, 1800 / info.duration)):g}," if video else ""
+    filters = (
+        f"[0:v:0]{fps}scale={w}:{h},{crop(0, top - y)}[c];"
+        f"[1:v:0]{crop(x, top)}[s];[c][s]ssim=f=-:eof_action=repeat"
+    )
+    stdout = media.run_tool(
+        "ffmpeg",
+        [
+            "-nostdin",
+            "-v",
+            "error",
+            "-xerror",
+            "-i",
+            str(info.path),
+            "-i",
+            str(screen),
+            "-filter_complex",
+            filters,
+            "-an",
+            "-f",
+            "null",
+            "-",
+        ],
+        run=text_run,
+        timeout=180,
+    )
+    scores = [float(v) for v in re.findall(r"\bAll:([^\s]+)", stdout)]
+    best = max((v for v in scores if math.isfinite(v)), default=None)
+    if best is None:
+        raise Stop("tool_error")
+    return best
+
+
+@dataclass(frozen=True)
+class Candidate:
+    info: media.MediaInfo
+    digest: str
+    mtime_ns: int
+
+
+def match(candidates, screen, *, video):
+    scores = {}
+    for item in candidates:
+        if item.digest not in scores:
+            scores[item.digest] = similarity(item.info, screen, video=video), item
+    ranked = sorted(scores.values(), key=lambda pair: pair[0], reverse=True)
+    if not ranked or ranked[0][0] < 0.50:
+        return None
+    if len(ranked) > 1 and ranked[0][0] - ranked[1][0] < 0.10 - 1e-12:
+        raise Stop("close_scores", "video" if video else "pictures")
+    winner = ranked[0][1]
+    if not video and sum(c.digest == winner.digest for c in candidates) > 1:
+        raise Stop("multiple_candidates", "pictures")
+    return winner
+
+
+def filename(record):
+    slug = downloader.slugify(record["title"]) or downloader.slugify(record["author"]) or "video"
+    base = f"{record['card_date']}-{slug}-{record['sha256'][:10]}"
+    return base + ".mp4" if record["kind"] == "video" else base
+
+
+def valid_record(record):
+    if not isinstance(record, dict) or record.get("source") != "Redroid":
+        return False
+    if not all(
+        isinstance(record.get(k), str)
+        for k in ("kind", "name", "sha256", "title", "author", "card_date", "saved_at")
+    ):
+        return False
+    if not is_digest(record["sha256"]) or record["name"] != filename(record):
+        return False
+    try:
+        card_date(record["card_date"])
+        stamp = datetime.fromisoformat(record["saved_at"])
+    except (ValueError, argparse.ArgumentTypeError):
+        return False
+    if stamp.utcoffset() != UTC.utcoffset(None) or "duration_s" not in record:
+        return False
+    seconds = record["duration_s"]
+    if record["kind"] == "pictures":
+        pages = record.get("pages")
+        if seconds is not None or not isinstance(pages, list) or not pages:
+            return False
+        for i, page in enumerate(pages, 1):
+            if (
+                not isinstance(page, dict)
+                or page.get("file") != f"page-{i:03d}.png"
+                or not is_digest(page.get("sha256"))
+                or not is_digest(page.get("png_sha256"))
+            ):
+                return False
+        return group_hash(p["sha256"] for p in pages) == record["sha256"]
+    return (
+        record["kind"] == "video"
+        and type(seconds) in (int, float)
+        and math.isfinite(seconds)
+        and seconds > 0
+    )
+
+
+def records(directory, *, polling=False):
+    """A poll may overlap an append. A serial save cannot safely ignore a broken log."""
+    for log in pipeline.capture_logs(directory, name="redroid"):
+        try:
+            if log.is_symlink() or not log.is_file():
+                raise OSError
+            with log.open("rb") as stream:
+                for line in stream:
+                    try:
+                        if not line.endswith(b"\n"):
+                            raise ValueError
+                        row = json.loads(line)
+                        if not valid_record(row):
+                            raise ValueError
+                    except (ValueError, OverflowError, RecursionError):
+                        if not polling:
+                            raise Stop("conflict") from None
+                        continue
+                    yield row
+        except OSError:
+            if not polling:
+                raise Stop("conflict") from None
+
+
+def destination(settings, record):
+    if record["kind"] == "video":
+        return settings.download_dir.absolute() / record["name"]
+    return postprocess.bundle_dir(settings.process_dir.absolute(), Path(record["name"] + ".mp4"))
+
+
+def is_digest(value):
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+def group_hash(digests):
+    return hashlib.sha256(b"".join(bytes.fromhex(d) for d in digests)).hexdigest()
+
+
+def verify_file(path, digest):
+    if path.is_symlink() or not path.is_file() or sha256(path) != digest:
+        raise Stop("conflict")
+
+
+BUNDLE_FILES = (frames.MANIFEST_NAME, extract.TEXT_NAME, extract.DETAIL_NAME)
+
+
+def verify(path, row):
+    if row["kind"] == "video":
+        verify_file(path, row["sha256"])
+        return
+    if path.is_symlink() or not path.is_dir() or not isinstance(row.get("files"), dict):
+        raise Stop("conflict")
+    for page in row["pages"]:
+        verify_file(path / page["file"], page["png_sha256"])
+    for name in BUNDLE_FILES:
+        verify_file(path / name, row["files"].get(name))
+
+
+def build_bundle(selected, path, row):
+    bundle = selected[0].info.path.parent / "bundle"
+    bundle.mkdir()
+    shots = []
+    row["pages"] = []
+    for i, item in enumerate(selected, 1):
+        png = bundle / f"page-{i:03d}.png"
+        item.info.path.rename(png)
+        shots.append(frames.Shot(i, i - 1, png))
+        row["pages"].append(dict(file=png.name, sha256=item.digest, png_sha256=sha256(png)))
+    shot_set = frames.ShotSet(path / shots[0].name, bundle, "redroid-pictures", tuple(shots))
+    frames.write_manifest(shot_set)
+    languages = media.run_tool(extract.TESSERACT, ["--list-langs"], run=text_run, timeout=15)
+    if not set(extract.DEFAULT_LANG.split("+")).issubset(languages.splitlines()):
+        raise Stop("tool_error", "pictures")
+    extraction = extract.extract_text(shot_set, run=text_run)
+    extract.write_text(extraction, bundle)
+    row["files"] = {name: sha256(bundle / name) for name in BUNDLE_FILES}
+    return bundle
+
+
+def publish(args, selected, *, video):
+    settings = args.settings
+    kind = "video" if video else "pictures"
+    digest = selected[0].digest if video else group_hash(c.digest for c in selected)
+    row = dict(
+        source="Redroid",
+        kind=kind,
+        title=args.title,
+        author=args.author,
+        card_date=args.card_date,
+        sha256=digest,
+        duration_s=selected[0].info.duration if video else None,
+    )
+    row["name"] = filename(row)
+    previous = None
+    for old in records(settings.capture_dir):
+        if old["sha256"] == digest:
+            if previous or old["kind"] != kind:
+                raise Stop("conflict")
+            previous = old
+        elif old["name"] == row["name"]:
+            raise Stop("conflict")
+    path = destination(settings, previous or row)
+    if previous:
+        verify(path, previous)
+        return dict(
+            status="already_saved",
+            kind=kind,
+            path=str(path),
+            sha256=digest,
+            duration_s=previous["duration_s"],
+        )
+    if os.path.lexists(path):
+        raise Stop("conflict")
+    staged = selected[0].info.path if video else build_bundle(selected, path, row)
+    row["saved_at"] = datetime.now(UTC).isoformat()
+    log = CaptureLog(settings.capture_dir, name="redroid")
+    if log.path.is_symlink():
+        raise Stop("unsafe_path")
+    if os.path.lexists(path):
+        raise Stop("conflict")
+    staged.rename(path)
+    try:
+        log.append(row)
+    except OSError:
+        path.rename(staged)
+        raise
+    return dict(
+        status="saved", kind=kind, path=str(path), sha256=digest, duration_s=row["duration_s"]
+    )
+
+
+def staging(stack, root):
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return Path(stack.enter_context(TemporaryDirectory(dir=root.absolute(), prefix=".redroid-")))
+
+
+def bar_crop(screen):
+    strip = binary(
+        "ffmpeg",
+        [
+            "-nostdin",
+            "-v",
+            "error",
+            "-i",
+            str(screen),
+            "-vf",
+            "crop=1168:25:0:1618,format=gray",
+            "-frames:v",
+            "1",
+            "-pix_fmt",
+            "gray",
+            "-f",
+            "rawvideo",
+            "-",
+        ],
+    )
+    if len(strip) != 1168 * 25:
+        raise Stop("tool_error")
+    return strip
+
+
+def _segments(strip, y):
+    start = y * 1168 + 27
+    mask = bytes(
+        abs(2 * strip[i] - strip[i - 5 * 1168] - strip[i + 5 * 1168]) > 8
+        for i in range(start, start + 1115)
+    )
+    runs = [(m.start() + 27, m.end() + 27) for m in re.finditer(b"\x01{20,}", mask)]
+    if len(runs) < 2:
+        return None
+    widths = [b - a for a, b in runs]
+    gaps = [b[0] - a[1] for a, b in zip(runs, runs[1:], strict=False)]
+    if max(widths) - min(widths) > 2 or min(gaps) < 11 or max(gaps) > 16:
+        # A broken run on a textured background is a reason to retry, not a single page.
+        if sum(widths) > 850 and any(11 <= gap <= 16 for gap in gaps):
+            return []
+        return None
+    gap = sum(gaps) / len(gaps)
+    pitch = sum(widths) / len(widths) + gap
+    return runs if abs((1115 + gap) / pitch - len(runs)) <= 0.1 else []
+
+
+def _current_page(strip, runs):
+    # The bar is translucent white: on black and on light pictures alike, a played
+    # segment closes 0.36-0.38 of the distance to white and an unplayed one 0.08-0.11.
+    # Keep the split inside the moving segment even before it reaches halfway.
+    def level(x):
+        center = sum(strip[y * 1168 + x] for y in (11, 12, 13)) / 3
+        background = (strip[4 * 1168 + x] + strip[19 * 1168 + x]) / 2
+        return (center - background) / max(1, 255 - background)
+
+    last_full = 0
+    moving = None
+    for i, (left, right) in enumerate(runs, 1):
+        # The first and last pixels of a segment are blended with the gap.
+        values = [level(x) for x in range(left + 2, right - 2)]
+        bright = [v >= 0.22 for v in values]
+        split = sum(bright)
+        errors = bright[:split].count(False) + bright[split:].count(True)
+        if (
+            (split and not 0.28 <= median(values[:split]) <= 0.46)
+            or (split < len(values) and not 0.02 <= median(values[split:]) <= 0.17)
+            or errors > max(2, len(values) // 20)
+            or (split and (moving is not None or i != last_full + 1))
+        ):
+            raise Stop("order_unconfirmed", "pictures")
+        if split == len(values):
+            last_full = i
+        elif split:
+            moving = i
+    # Nothing moving after a full segment is the change to the next page: the screen may
+    # still show the old picture or half of both. All unplayed is page 1 after the last.
+    return moving or (None if last_full else 1)
+
+
+def read_bar(strip):
+    rows = [_segments(strip, y) for y in range(5, 20)]
+    bars = [runs for runs in rows if runs]
+    if not bars:
+        if [] in rows:
+            raise Stop("order_unconfirmed", "pictures")
+        return None
+    if len({len(runs) for runs in bars}) != 1:
+        raise Stop("order_unconfirmed", "pictures")
+    runs = bars[0]
+    return len(runs), _current_page(strip, runs)
+
+
+def scan(args):
+    listing = json.loads(guest(args))
+    if listing is None:
+        return None
+    if not isinstance(listing, dict) or not is_digest(listing.get("root")):
+        raise Stop("tool_error")
+    for key in ("videos", "pictures"):
+        entries = listing.get(key)
+        if not isinstance(entries, list):
+            raise Stop("tool_error")
+        for item in entries:
+            if (
+                not isinstance(item, dict)
+                or not isinstance(item.get("token"), str)
+                or not all(type(item.get(k)) is int for k in ("size", "mtime_ns"))
+            ):
+                raise Stop("tool_error")
+            if key == "videos" and (
+                not all(type(item.get(k)) is int for k in ("need", "have"))
+                or item.get("reason") not in ("hole", "size")
+                or "duration_s" not in item
+            ):
+                raise Stop("tool_error")
+    return listing
+
+
+def observe(args, temp):
+    """Capture first, score later so decoding does not set the sampling interval."""
+    start = time.monotonic()
+    count = 0
+    screens = []
+    pages = {}
+    suspect = False
+    previous_page = None
+    while True:
+        screen = temp / f"screen-{len(screens)}.png"
+        captured = time.monotonic()
+        screenshot(args, screen)
+        screens.append(screen)
+        strip = bar_crop(screen)
+        try:
+            bar = read_bar(strip)
+        except Stop:
+            suspect = True
+            bar = None
+        if len(screens) == 1:
+            listing = scan(args)
+        if bar:
+            if not listing or count and count != bar[0]:
+                raise Stop("order_unconfirmed", "pictures")
+            count, page = bar
+            if page:
+                if previous_page and page not in (previous_page, previous_page % count + 1):
+                    raise Stop("order_unconfirmed", "pictures")
+                previous_page = page
+                pages.setdefault(page, []).append(screen)
+                if len(pages) == count:
+                    break
+        elapsed = time.monotonic() - start
+        if count:
+            if elapsed >= 7 * count + 4:
+                break
+        elif len(screens) > 1 and captured - start >= 4:
+            if suspect:
+                raise Stop("order_unconfirmed", "pictures")
+            break
+        time.sleep(min(1, 7 * count + 4 - elapsed) if count else 1)
+    if not listing:
+        raise Stop("no_active_media")
+    if count or listing["pictures"]:
+        # Newly cached originals can join, but never replace listed versions.
+        latest = scan(args)
+        if not latest or latest["root"] != listing["root"]:
+            raise Stop("source_changed")
+        if not {i["token"] for i in listing["pictures"]} <= {
+            i["token"] for i in latest["pictures"]
+        }:
+            raise Stop("source_changed", "pictures")
+        listing["pictures"] = latest["pictures"]
+        tokens = {v["token"] for v in listing["videos"]}
+        listing["videos"].extend(v for v in latest["videos"] if v["token"] not in tokens)
+    return listing, screens, count, pages
+
+
+def decode_image(source, png):
+    raw = source.read_bytes()
+    codec = []
+    if raw.startswith(b"wxgf"):
+        pos = raw.find(b"\0\0\0\1\x40\1")
+        if pos < 0:
+            raise Stop("unsupported", "pictures")
+        source.write_bytes(raw[pos:])
+        codec = ["-f", "hevc"]
+    elif not raw.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff")):
+        raise Stop("unsupported", "pictures")
+    media.run_tool(
+        "ffmpeg",
+        [
+            "-nostdin",
+            "-v",
+            "error",
+            "-xerror",
+            *codec,
+            "-i",
+            str(source),
+            "-frames:v",
+            "1",
+            str(png),
+        ],
+        run=text_run,
+        timeout=45,
+    )
+    if not png.is_file() or not png.stat().st_size:
+        raise Stop("unsupported", "pictures")
+
+
+def picture_candidates(args, items, directory):
+    pictures = []
+    for i, item in enumerate(sorted(items, key=lambda p: p["mtime_ns"])):
+        raw = directory / f"{i}.raw"
+        digest = receive(args, item, raw)
+        png = directory / f"{i}.png"
+        decode_image(raw, png)
+        pictures.append(Candidate(media.probe(png, run=text_run), digest, item["mtime_ns"]))
+    return pictures
+
+
+def choose_pages(pictures, count, pages):
+    chosen = []
+    for number in sorted(pages):
+        matches = [match(pictures, screen, video=False) for screen in pages[number]]
+        page = matches[0]
+        if any(m != page for m in matches):
+            raise Stop("order_unconfirmed", "pictures")
+        if page is None:
+            if len(pictures) >= count:
+                raise Stop("order_unconfirmed", "pictures")
+            continue
+        if (chosen and page.mtime_ns <= chosen[-1].mtime_ns) or sum(
+            c.mtime_ns == page.mtime_ns for c in pictures
+        ) > 1:
+            raise Stop("order_unconfirmed", "pictures")
+        chosen.append(page)
+    if len(chosen) < count:
+        if len(pictures) >= count:
+            raise Stop("order_unconfirmed", "pictures")
+        raise Stop("missing_pages", "pictures", have=len(chosen), need=count)
+    return chosen
+
+
+def _save(args, temp):
+    listing, screens, count, pages = observe(args, temp)
+    with ExitStack() as stack:
+        selected = []
+        if count or listing["pictures"]:
+            directory = staging(stack, args.settings.process_dir)
+            pictures = picture_candidates(args, listing["pictures"], directory)
+            if count:
+                selected = choose_pages(pictures, count, pages)
+            else:
+                matches = [match(pictures, screen, video=False) for screen in screens]
+                if any(matches):
+                    if any(item != matches[0] for item in matches):
+                        raise Stop("order_unconfirmed", "pictures")
+                    selected = [matches[0]]
+        videos = []
+        partial = []
+        for index, item in enumerate(listing["videos"]):
+            if item["have"] < item["need"]:
+                partial.append(item)
+                continue
+            if not videos:
+                directory = staging(stack, args.settings.download_dir)
+            path = directory / f"{index}.mp4"
+            digest = receive(args, item, path)
+            info = media.probe(path, run=text_run)
+            if not math.isfinite(info.duration) or info.duration <= 0:
+                raise Stop("unsupported", "video")
+            videos.append(Candidate(info, digest, item["mtime_ns"]))
+        if selected:
+            if any(match(videos, screen, video=True) for screen in screens):
+                raise Stop("multiple_candidates")
+            return publish(args, selected, video=False)
+        winner = match(videos, screens[0], video=True)
+        if winner:
+            return publish(args, [winner], video=True)
+        if len(partial) == 1:
+            v = partial[0]
+            raise Stop(
+                v["reason"], "video", have=v["have"], need=v["need"], duration_s=v["duration_s"]
+            )
+        if partial:
+            raise Stop("multiple_candidates", "video")
+        raise Stop("no_match", "video" if videos else "pictures")

@@ -12,7 +12,17 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import TextIO
 
-from wx_dlh import __version__, ca, downloader, frames, inject, pipeline, platforms, postprocess
+from wx_dlh import (
+    __version__,
+    ca,
+    downloader,
+    frames,
+    inject,
+    pipeline,
+    platforms,
+    postprocess,
+    redroid,
+)
 from wx_dlh import decrypt as decrypt_module
 from wx_dlh import extract as extract_module
 from wx_dlh import proxy as proxy_module  # mitmproxy-free at import time
@@ -228,6 +238,17 @@ def build_parser(defaults: Settings | None = None) -> argparse.ArgumentParser:
     )
     parser.add_argument("--version", action="version", version=f"wx-dlh {__version__}")
     sub = parser.add_subparsers(dest="command", metavar="command")
+
+    save = sub.add_parser(
+        "redroid-save", help="save the current playable Redroid card", allow_abbrev=False
+    )
+    save.add_argument("--card-date", required=True, type=redroid.card_date, metavar="YYYY-MM-DD")
+    save.add_argument("--title", default="")
+    save.add_argument("--author", default="")
+    save.add_argument("--vm", type=redroid.target, default="redroid-m5-rebuild")
+    save.add_argument("--tablet", type=redroid.target, default="redroid-wechat-galaxy")
+    save.add_argument("--serial", type=redroid.serial, default="127.0.0.1:15557")
+    save.set_defaults(settings=defaults)
 
     proxy = sub.add_parser(
         "proxy",
@@ -891,6 +912,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         server_port=args.port,
         download_dir=args.dir,
         capture_dir=args.capture_dir,
+        process_dir=defaults.process_dir,
         ca_dir=defaults.ca_dir,
     )
     try:
@@ -1093,6 +1115,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     commands = {
         "proxy": cmd_proxy,
+        "redroid-save": redroid.command,
         "ca": cmd_ca,
         "download": cmd_download,
         "decrypt": cmd_decrypt,

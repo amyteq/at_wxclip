@@ -207,6 +207,10 @@ docker compose up -d --build        # 代理 127.0.0.1:8899，面板 http://127.
 - 环境变量前缀从 `WXCLIP_` 改成 `WX_DLH_`，`.env` 里的要跟着改（模板见 `.env.example`）；旧名字不再读取。
 - Linux webview 的 shim：已有的 flatpak override 不受影响、照常工作；想换成新名字（`~/.var/app/<app-id>/.wx-dlh/`、`WX_DLH_APPEX_FLAGS`）就重跑一次 `scripts/run-wechat-proxied.sh --persist`。
 
+### 从 Redroid 保存当前卡片
+
+在 M5 Mac 上，机主打开一条可正常观看的视频号卡片后，可用 `wx-dlh redroid-save --card-date "${card_date:?}"` 只读核对缓存和画面，保存视频或整组图片与本地 OCR 文字。前提、退出码和面板用法见 [Redroid 指南第 9 节](docs/redroid-m5.md#9-保存当前卡片)。
+
 ## 视频后处理：截屏 / 文字 / 总结
 
 拿到可播放文件之后，一条命令走完三步，产物落在 `processed/<文件名>/`（不进版本库）：

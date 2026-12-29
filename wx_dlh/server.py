@@ -27,6 +27,7 @@ and keeps `wx-dlh` importable with no third-party packages at all.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import mimetypes
 import re
@@ -41,7 +42,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
 
-from wx_dlh import __version__, downloader, inject, pipeline
+from wx_dlh import __version__, downloader, inject, pipeline, redroid
 from wx_dlh.capture import Media
 from wx_dlh.config import Settings
 from wx_dlh.downloader import Progress, human_size
@@ -55,6 +56,7 @@ ASSETS: dict[str, str] = {
 
 #: Where a finished file is served from, so the browser can play or save it.
 FILES_PREFIX = "/files/"
+PICTURES_PREFIX = "/pictures/"
 
 #: Long enough for a loopback connect to succeed, short enough that a poll of the state
 #: endpoint does not visibly wait on it.
@@ -235,11 +237,35 @@ class Dashboard:
 
     def downloads(self) -> list[dict[str, Any]]:
         directory = Path(self.settings.download_dir)
-        if not directory.is_dir():
-            return []
         out = []
-        for path in sorted(directory.iterdir(), key=lambda p: p.name):
-            if not path.is_file():
+        videos = {}
+        for row in redroid.records(self.settings.capture_dir, polling=True):
+            metadata = {
+                key: row[key]
+                for key in ("source", "kind", "title", "author", "card_date", "duration_s", "name")
+            }
+            if row["kind"] == "video":
+                videos[row["name"]] = metadata
+                continue
+            try:
+                pages, text = self._picture_files(row)
+                size = sum(page.stat().st_size for page in pages) + text.stat().st_size
+            except (OSError, RuntimeError):
+                continue
+            out.append(
+                metadata
+                | {
+                    "page_count": len(pages),
+                    "sha256": row["sha256"],
+                    "size": size,
+                    "human_size": human_size(size),
+                    "modified": row["saved_at"],
+                    "partial": False,
+                }
+            )
+        files = directory.iterdir() if directory.is_dir() else ()
+        for path in sorted(files, key=lambda p: p.name):
+            if self.file_path(path.name) is None:
                 continue
             try:
                 stat = path.stat()
@@ -247,6 +273,7 @@ class Dashboard:
                 continue  # The worker may have promoted or isolated a partial during a poll.
             out.append(
                 {
+                    **videos.get(path.name, {}),
                     "name": path.name,
                     "size": stat.st_size,
                     "human_size": human_size(stat.st_size),
@@ -264,11 +291,75 @@ class Dashboard:
         """Resolve a name under the download directory, refusing anything that climbs
         out of it. Downloads are flat, so a resolved parent that is not the directory
         itself is reason enough to say no."""
-        directory = Path(self.settings.download_dir).resolve()
-        candidate = (directory / name).resolve()
-        if candidate.parent != directory or not candidate.is_file():
+        if (
+            not name
+            or Path(name).name != name
+            or "\\" in name
+            or "\x00" in name
+            or name.startswith(".redroid-")
+            or name in redroid.BUNDLE_FILES
+            or (name.startswith("redroid-") and name.endswith(".jsonl"))
+        ):
             return None
-        return candidate
+        try:
+            directory = Path(self.settings.download_dir).resolve()
+            candidate = directory / name
+            if (
+                candidate.is_symlink()
+                or not candidate.is_file()
+                or candidate.resolve(strict=True).parent != directory
+            ):
+                return None
+            return candidate
+        except (OSError, RuntimeError):
+            return None
+
+    def _picture_files(self, row: dict) -> tuple[list[Path], Path]:
+        """Only canonical, registered page names and the transcript, never a supplied path."""
+        root = self.settings.process_dir
+        if root.is_symlink():
+            raise FileNotFoundError
+        root = root.resolve(strict=True)
+        directory = root / row["name"]
+        if (
+            directory.is_symlink()
+            or not directory.is_dir()
+            or directory.resolve(strict=True).parent != root
+        ):
+            raise FileNotFoundError
+        pages = [directory / page["file"] for page in row["pages"]]
+        text = directory / "text.txt"
+        for file in [*pages, text]:
+            if (
+                file.is_symlink()
+                or not file.is_file()
+                or file.stat().st_nlink != 1
+                or file.resolve(strict=True).parent != directory
+            ):
+                raise FileNotFoundError
+        return pages, text
+
+    def picture(self, key: str) -> tuple[bytes, str] | None:
+        match = re.fullmatch(r"([0-9a-f]{64})/(text|[1-9][0-9]{0,4})", key)
+        if not match:
+            return None
+        digest, part = match.groups()
+        for row in redroid.records(self.settings.capture_dir, polling=True):
+            if row["kind"] != "pictures" or row["sha256"] != digest:
+                continue
+            try:
+                pages, text = self._picture_files(row)
+                if part == "text":
+                    return text.read_bytes(), "text/plain; charset=utf-8"
+                index = int(part) - 1
+                if index >= len(pages):
+                    return None
+                body = pages[index].read_bytes()
+                if hashlib.sha256(body).hexdigest() == row["pages"][index]["png_sha256"]:
+                    return body, "image/png"
+            except (OSError, RuntimeError):
+                return None
+        return None
 
     # -- the proxy, which is someone else's process --------------------------------------
 
@@ -401,6 +492,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self._send_asset(ASSETS[path])
         elif path == "/api/state":
             self._send_json(200, self.dashboard.state())
+        elif path.startswith(PICTURES_PREFIX):
+            asset = self.dashboard.picture(path[len(PICTURES_PREFIX) :])
+            if asset is None:
+                self._send_json(404, {"error": "no such picture or text"})
+            else:
+                self._send(200, *asset, {"x-content-type-options": "nosniff"})
         elif path.startswith(FILES_PREFIX):
             self._send_file(unquote(path[len(FILES_PREFIX) :]))
         else:

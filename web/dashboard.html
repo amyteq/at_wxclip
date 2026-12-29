@@ -90,6 +90,10 @@
     margin-bottom: 16px; padding: 10px 14px; border-radius: var(--radius);
     border: 1px solid var(--warn); color: var(--warn);
   }
+  #files td:first-child { overflow-wrap: anywhere; min-width: 160px; }
+  #files a { white-space: nowrap; }
+  #pictures img { display: block; max-width: 100%; margin: 12px auto; border-radius: 6px; }
+  #pictures pre { font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; }
   video { width: 100%; max-width: 420px; margin-top: 8px; border-radius: 6px; background: #000; }
 </style>
 </head>
@@ -107,7 +111,7 @@
     <div class="row">
       <span class="pill"><span class="dot" id="proxy-dot"></span><span id="proxy-text">正在检查…</span></span>
       <span class="pill">捕获 <strong id="media-count">–</strong> 条</span>
-      <span class="pill">已下载 <strong id="file-count">–</strong> 个文件</span>
+      <span class="pill">已保存 <strong id="file-count">–</strong> 项</span>
       <span class="muted mono" id="version"></span>
     </div>
     <div class="paths">
@@ -149,16 +153,18 @@
   </section>
 
   <section>
-    <h2>下载目录里的文件</h2>
+    <h2>本地视频和图文</h2>
     <div class="scroll">
       <table>
         <thead>
-          <tr><th>文件</th><th class="num">大小</th><th>时间</th><th></th></tr>
+          <tr><th>标题 / 文件</th><th>作者</th><th>卡片日期</th><th>时长</th><th>来源</th>
+            <th class="num">大小</th><th>保存时间</th><th>查看</th></tr>
         </thead>
         <tbody id="files"></tbody>
       </table>
     </div>
     <p class="empty" id="files-empty" hidden>目录还是空的。</p>
+    <div id="pictures" hidden></div>
     <div id="player" hidden><video id="video" controls preload="metadata"></video></div>
   </section>
 </main>
