@@ -72,6 +72,11 @@ def clip(payload=b"sample", extended=False):
     )
 
 
+def detail(a, b=0, offset=0):
+    pattern = bytes(v + offset for v in (110 + a, 146 - a, 110 + b, 146 - b))
+    return pattern * (108 * 142 // 4)
+
+
 class Tablet:
     """Run the actual stdin script against ordinary files. Fake only guest metadata and holes."""
 
@@ -92,6 +97,8 @@ class Tablet:
         self.now = 0
         self.frames = [bytes(1168 * 25)]
         self.details = {}
+        self.screen_details = {}
+        self.frame_details = {}
         self.scores = {}
         self.cells = {}
         self.fine_cells = {}
@@ -210,7 +217,24 @@ class Tablet:
         elif tool == "ffmpeg" and "rawvideo" in argv:
             assert kw["stdin"] == subprocess.DEVNULL
             filters = argv[argv.index("-vf") + 1]
-            if "convolution=" in filters:
+            if filters.startswith("scale="):
+                assert filters == "scale=861:1868," + redroid._detail_crop(861, 1140, 0, 286)
+                assert argv[argv.index("-ss") : argv.index("-i")] == [
+                    "-ss",
+                    f"{max(0, self.best_time - 5):.6f}",
+                    "-t",
+                    "10",
+                ]
+                assert "-frames:v" not in argv
+                data = b"".join(
+                    self.frame_details.get(i, detail(i)) for i in range(len(self.times))
+                )
+            elif filters.startswith("crop=861:"):
+                assert filters == redroid._detail_crop(861, 1140, 154, 240)
+                index = Path(argv[argv.index("-i") + 1]).read_bytes()[-1] - 1
+                frame = (1 + self.screens[index]) % len(self.times)
+                data = self.screen_details.get(index, detail(frame))
+            elif "convolution=" in filters:
                 assert filters == (
                     "crop=1168:1140:0:240:exact=1,scale=146:142:flags=area,format=gray,"
                     "convolution=0m='1 0 -1 0 0 0 -1 0 1':0rdiv=0.5:0bias=128"
@@ -473,6 +497,9 @@ def video_moments(tablet, moments):
     tablet.times = sorted(set(tablet.times).union(*moments))
     for i, hits in enumerate(moments):
         tablet.cells[i] = [0.50 if t in hits else 0.49 for t in tablet.times for _ in range(9)]
+        pose = tablet.screen_details[i] = detail(moments.index(hits))
+        for t in hits:
+            tablet.frame_details[tablet.times.index(t)] = pose
 
 
 def test_video_observation_spans_eight_seconds(tablet, capsys):
@@ -482,10 +509,7 @@ def test_video_observation_spans_eight_seconds(tablet, capsys):
     assert tablet.screens == [0, 3, 6, 9]
 
 
-@pytest.mark.parametrize("partials", [0, 1, 2])
-def test_disconnected_video_moments(tablet, capsys, partials):
-    # Each pair works in isolation, but the middle screenshot would need two different poses.
-    video_moments(tablet, [{0}, {2}, {1, 4}, {3}, {5}])
+def check_unconfirmed_video(tablet, capsys, partials):
     for i in range(partials):
         tablet.add(f"partial-{i}", clip()[:-2])
     result = invoke(capsys, 3 if partials == 1 else 4)
@@ -499,6 +523,20 @@ def test_disconnected_video_moments(tablet, capsys, partials):
         )
     assert len(tablet.transfers) == 1
     assert not logs() and not list(Path("download").glob("*"))
+
+
+@pytest.mark.parametrize("partials", [0, 1, 2])
+def test_disconnected_video_moments(tablet, capsys, partials):
+    # Each pair works in isolation, but the middle screenshot would need two different poses.
+    video_moments(tablet, [{0}, {2}, {1, 4}, {3}, {5}])
+    check_unconfirmed_video(tablet, capsys, partials)
+
+
+@pytest.mark.parametrize("partials", [0, 1, 2])
+def test_stalled_video(tablet, capsys, partials):
+    video_moments(tablet, [set(range(8))] * 5)
+    tablet.frame_details.clear()  # The screenshots freeze while every video frame differs.
+    check_unconfirmed_video(tablet, capsys, partials)
 
 
 @pytest.mark.parametrize(
@@ -523,13 +561,71 @@ def test_video_playback_clock(tablet, capsys, moments, code):
         assert result["status"] == "saved" and Path(result["path"]).read_bytes() == clip()
 
 
-def test_video_clock_skips_plain_screen(tablet, capsys):
+@pytest.mark.parametrize(
+    "frame,screen,code",
+    [
+        ((0, 0), (3, 0), 4),
+        ((0, 0), (0, 0), 0),
+        ((3, 0), (3, 0), 0),
+        ((3, 0), (0, 3), 4),
+        ((3, 0), (7, 12), 0),  # 0.50076
+        ((3, 0), (10, 17), 4),  # 0.49967
+        ((0, 0), (1, 1), 0),  # Exactly 0.50 with the stabilizer.
+    ],
+)
+def test_video_change(tablet, capsys, frame, screen, code):
+    tablet.add()
+    tablet.frame_details = dict(enumerate([detail(*frame), detail(0)] * 4))
+    tablet.screen_details = dict(enumerate([detail(0), detail(*screen, offset=5)] * 5))
+    result = invoke(capsys, code)
+    if code:
+        assert result["reason"] == "no_match"
+        assert not logs() and not list(Path("download").glob("*"))
+    else:
+        assert result["status"] == "saved" and Path(result["path"]).read_bytes() == clip()
+    assert sum("rawvideo" in a and "-ss" in a for a in tablet.calls) == len(tablet.screens)
+
+
+def test_video_clock_and_change_need_same_pair(tablet, capsys):
+    video_moments(tablet, [{0, 1}, {2}, {4}, {6}, {0.523991}])
+    tablet.frame_details[0] = detail(6)  # Only 0 -> 2 fits the clock, only 1 -> 2 fits the change.
+    assert invoke(capsys, 4)["reason"] == "no_match"
+    assert not logs() and not list(Path("download").glob("*"))
+
+
+def test_video_change_keeps_only_reachable_frames(tablet, capsys):
+    video_moments(tablet, [{0}, {2, 2.5}, {4}, {6}, {0.523991}])
+    # Both middle frames fit the clock. Only 2 s fits the first change, only 2.5 s the next.
+    tablet.frame_details[tablet.times.index(2)] = detail(6)
+    tablet.frame_details[tablet.times.index(2.5)] = detail(-2)
+    check_unconfirmed_video(tablet, capsys, 0)
+
+
+@pytest.mark.parametrize("empty", [True, False])
+def test_invalid_video_frames(tablet, capsys, empty):
+    tablet.add()
+    if empty:
+        tablet.frame_details = dict.fromkeys(range(8), b"")
+    else:
+        tablet.frame_details[7] = b"x"
+    assert invoke(capsys, 1)["reason"] == "tool_error"
+    assert not logs() and not list(Path("download").glob("*"))
+
+
+@pytest.mark.parametrize("code", [0, 4])
+def test_video_clock_skips_plain_screen(tablet, capsys, code):
     video_moments(tablet, [{0}, set(), {5}, {6}, {0.523991}])
     tablet.on_screen = lambda n: tablet.sleep([1, 2, 0, 1, 0][n - 1])
     tablet.scores[clip()] = [0.9, 0.01, 0.9, 0.9, 0.9]
     tablet.details[1] = bytes([128]) * (146 * 142)
-    assert invoke(capsys)["status"] == "saved"
+    if code:
+        tablet.screen_details[0] = detail(6)
+        assert invoke(capsys, 4)["reason"] == "no_match"
+        assert not logs() and not list(Path("download").glob("*"))
+    else:
+        assert invoke(capsys)["status"] == "saved"
     assert tablet.screens == [0, 2, 5, 6, 8]
+    assert sum("rawvideo" in a and "-ss" in a for a in tablet.calls) == 4
 
 
 def test_video_grids_need_same_frame(tablet, capsys):
@@ -537,6 +633,7 @@ def test_video_grids_need_same_frame(tablet, capsys):
     tablet.fine_cells[1] = [0.50 if t == 2.25 else 0.49 for t in tablet.times for _ in range(81)]
     tablet.details[1] = bytes([124, 132]) * (146 * 142 // 2)
     assert invoke(capsys, 4)["reason"] == "no_match"
+    assert sum("rawvideo" in a and "-ss" in a for a in tablet.calls) == 4
     assert not logs() and not list(Path("download").glob("*"))
 
 
@@ -867,6 +964,8 @@ def test_redroid_real_ssim(tmp_path, case):
         screen = tmp_path / f"{name}-screen.png"
         display = "scale=1168:-2,pad=1168:1866:0:888-ih/2"
         encode = ["-frames:v", "1"] if picture else ["-c:v", "mpeg4"]
+        if case == "timestamp":
+            encode += ["-fps_mode", "passthrough"]
         seek = [] if picture else ["-ss", at]
         for args in [
             ["-f", "lavfi", "-i", source, *encode, str(path)],
@@ -877,11 +976,18 @@ def test_redroid_real_ssim(tmp_path, case):
 
     overlay = "[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2"
     if case == "timestamp":
-        video, screen = render("moving", "testsrc2=s=584x600:r=4:d=8", at="6.25")
+        source = "testsrc2=s=584x600:r=4:d=8,select='not(eq(n,12))'"
+        video, screen = render("moving", source, at="6.25")
         candidate = redroid.Candidate(media.probe(video), "video")
         moments = {}
         assert redroid.match(screen, videos=[candidate], moments=moments) == candidate
-        assert 6.25 in moments[screen]
+        picture, frames = moments[screen]
+        assert 6.25 in dict(frames)
+        crop = redroid._detail_crop(1168, 1092, 0, 288)
+        assert picture == redroid._gray_crop(screen, crop, 146 * 136)
+        # Dropping frame 12 leaves frame 24 at 6.25 s, five seconds into the search.
+        filters = "select='eq(n,24)',scale=1168:1200," + redroid._detail_crop(1168, 1092, 0, 0)
+        assert dict(frames)[6.25] == redroid._gray_crop(video, filters, 146 * 136)
         return
 
     if case == "fast-motion":
@@ -1279,6 +1385,7 @@ def test_picture_post_competing_video(tablet, capsys):
     tablet.add()
     tablet.scores[clip()] = [0.1, 0.9, 0.1]
     assert invoke(capsys, 4)["reason"] == "multiple_candidates"
+    assert not any("rawvideo" in a and "-ss" in a for a in tablet.calls)
     assert not logs() and not list(Path("process").glob("*"))
     assert not list(Path("download").glob("*"))
 

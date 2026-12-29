@@ -15,6 +15,7 @@ import time
 from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
+from operator import mul, sub
 from pathlib import Path
 from statistics import median, pstdev
 from tempfile import TemporaryDirectory
@@ -433,31 +434,34 @@ def _detail_crop(w, h, x, y, grid=1):
     return filters
 
 
-def similarity(info, screen, *, video, start=None, grid=1, spare=0):
-    """Compare exactly the same visible rectangle on both sides, excluding controls."""
+def _detail_filters(info, grid=1):
+    """Use the same visible rectangle for correlation and changes between frames."""
     if min(info.width, info.height) <= 0:
         raise Stop("unsupported")
     scale = min(1168 / info.width, 1868 / info.height)
     w, h = round(info.width * scale), round(info.height * scale)
     x, y = 584 - w // 2, 888 - h // 2
     top, bottom = max(240, y), min(1380, y + h)
-    seek = []
-    size = grid * grid
-    candidate = _detail_crop(w, bottom - top, 0, top - y, grid)
+    candidate = f"scale={w}:{h}," + _detail_crop(w, bottom - top, 0, top - y, grid)
     reference = _detail_crop(w, bottom - top, x, top, grid)
+    return candidate, reference, round(w / 8) * round((bottom - top) / 8)
+
+
+def _video_range(start):
+    return ["-ss", f"{start:.6f}", "-t", "10"]
+
+
+def similarity(info, screen, *, video, start=None, grid=1, spare=0):
+    candidate, reference, _ = _detail_filters(info, grid)
+    seek = _video_range(start) if video and start is not None else []
+    size = grid * grid
     sync = "eof_action=repeat"
     if start is not None:
-        if video:
-            seek = ["-ss", f"{start:.6f}", "-t", "10"]
         clock = ",settb=1/1000,setpts=N"
         candidate += clock
         reference += f",loop=-1:{size}" + clock
         sync = "shortest=1"
-    filters = (
-        f"[0:v:0]scale={w}:{h},{candidate}[c];"
-        f"[1:v:0]{reference}[s];"
-        f"[c][s]corr={sync},metadata=print:file=-"
-    )
+    filters = f"[0:v:0]{candidate}[c];[1:v:0]{reference}[s];[c][s]corr={sync},metadata=print:file=-"
     stdout = media.run_tool(
         "ffmpeg",
         [
@@ -528,32 +532,56 @@ def match(screen, *, pictures=(), videos=(), unread_bar=False, moments=None):
         if score < 0.50:
             return None
         passed.append({i for i, (value, _) in enumerate(cells) if value >= 0.50})
-    if moments is not None and winner in videos:
+    if moments is not None and winner in videos and (indices := passed[0] & passed[1]):
+        candidate, reference, size = _detail_filters(winner.info)
+        picture = _gray_crop(screen, reference, size)
+        raw = _gray_crop(winner.info.path, candidate, size, _video_range(start))
         # setpts=N numbers the cells. Only the whole-frame pass retains video timestamps.
         times = [t for _, t in samples if t >= start]
-        moments[screen] = [times[min(i, len(times) - 1)] for i in passed[0] & passed[1]]
+        frames = []
+        for i in indices:
+            offset = min(i * size, len(raw) - size)
+            frames.append((times[min(i, len(times) - 1)], raw[offset : offset + size]))
+        moments[screen] = picture, frames
     return winner
+
+
+def _same_change(frame, prior, y):
+    x = list(map(sub, frame, prior))
+    n = len(x)
+
+    def cov(a, b):
+        # The shared variance lets two still pictures agree even with no motion to correlate.
+        return sum(map(mul, a, b)) / n - sum(a) * sum(b) / n**2 + 1 / 3
+
+    return cov(x, y) / math.sqrt(cov(x, x) * cov(y, y)) >= 0.50
 
 
 def follows_clock(screens, moments, duration):
     previous = None
     kept = []
     for screen, captured in screens.items():
-        times = moments.get(screen)
-        if not times:
+        if screen not in moments:
             if nearly_plain(screen):
                 continue
             return False
+        picture, frames = moments[screen]
         if previous is not None:
-            gap = captured - previous
-            times = [
-                t
-                for t in times
-                if any(abs(math.remainder(t - p - gap, duration)) <= 0.6 + 1e-9 for p in kept)
+            when, last_picture = previous
+            gap = captured - when
+            change = list(map(sub, picture, last_picture))
+            frames = [
+                (t, frame)
+                for t, frame in frames
+                if any(
+                    abs(math.remainder(t - p - gap, duration)) <= 0.6 + 1e-9
+                    and _same_change(frame, prior, change)
+                    for p, prior in kept
+                )
             ]
-            if not times:
+            if not frames:
                 return False
-        kept, previous = times, captured
+        kept, previous = frames, (captured, picture)
     return bool(kept)
 
 
@@ -740,19 +768,20 @@ def staging(stack, root):
     return Path(stack.enter_context(TemporaryDirectory(dir=root.absolute(), prefix=".redroid-")))
 
 
-def _gray_crop(screen, filters, size):
+def _gray_crop(screen, filters, size, seek=()):
+    output = ["-map", "0:v:0", "-fps_mode", "passthrough"] if seek else ["-frames:v", "1"]
     strip = binary(
         "ffmpeg",
         [
             "-nostdin",
             "-v",
             "error",
+            *seek,
             "-i",
             str(screen),
             "-vf",
             filters,
-            "-frames:v",
-            "1",
+            *output,
             "-pix_fmt",
             "gray",
             "-f",
@@ -760,7 +789,7 @@ def _gray_crop(screen, filters, size):
             "-",
         ],
     )
-    if len(strip) != size:
+    if not strip or len(strip) % size or (not seek and len(strip) != size):
         raise Stop("tool_error")
     return strip
 
