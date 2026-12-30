@@ -499,7 +499,9 @@ def _step_digest(prefix, step, job, directory):
     if uses == "obsidian":
         inputs.append(obsidian.metadata(job))
     if uses == "transcribe":
-        inputs.append(transcribe.fingerprint(Path(job["video"]), job["speech_env"]))
+        # Let the step report an unreadable video without stopping the batch.
+        with suppress(OSError):
+            inputs.append(transcribe.fingerprint(Path(job["video"]), job["speech_env"]))
     if uses == "summarize":
         data = transcribe.current(directory, Path(job["video"]), job["speech_env"])
         if data:

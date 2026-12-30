@@ -277,6 +277,35 @@ def test_transcribe_summary(video, local, requests):
     assert sum(c[0] == "whisper-cli" for c in calls()) == 2
 
 
+def test_transcribe_summary_missing_models(video, local, requests, monkeypatch, capsys):
+    bundle(video, local)
+    args = summary_args("anthropic", video, 0)
+    preview = [*summary_args("anthropic", local, 0), "--dry-run"]
+    assert main(preview) == 0
+    original, err = capsys.readouterr()
+    assert not err
+    save(Path("raw"), raw())
+    assert transcribe(video) == main(args) == 0
+    assert requests.pop()[0] == BASELINE["anthropic", 0]
+    save(Path("raw"), raw(SPEECH))
+    assert transcribe(video, "--redo") == main(args) == 0
+    assert SPEECH.encode() in requests.pop()[0]
+    monkeypatch.delenv(MODEL)
+    monkeypatch.delenv(VAD)
+    assert main(["process", str(video), "--no-summary"]) == 0
+    assert main(["summarize", "--text", str(local / "text.txt"), "--dry-run"]) == 0
+    assert not capsys.readouterr().err
+    warning = f"未使用已有转写，请核对视频、{MODEL} 和 {VAD}，或重新运行 wx-dlh transcribe。\n"
+    for command in (args, ["process", *args[1:]], preview):
+        assert main(command) == 0
+        out, err = capsys.readouterr()
+        assert err == warning
+        if command == preview:
+            assert out == original and not requests
+        else:
+            assert requests.pop()[0] == BASELINE["anthropic", 0]
+
+
 def calls():
     return [json.loads(line) for line in Path("calls").read_text().splitlines()]
 
@@ -453,6 +482,12 @@ FULL = SHORT + "甲"
         ([], []),
         ([SHORT + "？！�"], []),
         ([FULL], [FULL]),
+        (
+            [".NET 是一个平台", "？！", ".5 percent growth"],
+            [".NET 是一个平台", ".5 percent growth"],
+        ),
+        (["Hi!hi?", ".Hi." + FULL], [FULL]),
+        (["." + SHORT], []),
         (["MUSIC123!music123？Music123."], []),
         ([FULL + "。", FULL + "。"], [FULL + "。", FULL + "。"]),
         (["前文" + FULL + "!Hi。", "hI？", "HI\nhi.后文。"], ["前文" + FULL + "!", "后文。"]),
@@ -488,8 +523,8 @@ def test_transcribe_speech(video, local, parts, expected, monkeypatch):
         ("ffmpeg", "5", "5"),
         ("whisper-cli", "2", "2"),
         ("whisper-cli", "3", "3"),
-        ("ffmpeg", "signal", "15"),
-        ("whisper-cli", "signal", "15"),
+        ("ffmpeg", "signal", "信号 15"),
+        ("whisper-cli", "signal", "信号 15"),
         ("whisper-cli", "missing", "缺失"),
         ("whisper-cli", "unreadable", "读取"),
     ],
@@ -754,6 +789,37 @@ def test_transcribe_workflow_single(video, local, config, monkeypatch):
     assert pipeline(config)["steps"][0]["reason"] == "missing artifacts"
 
 
+@pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0, reason="needs unprivileged POSIX")
+@pytest.mark.parametrize("automatic", [False, True])
+def test_transcribe_workflow_unreadable(video, config, monkeypatch, capsys, automatic):
+    setup_steps(config, "transcribe")
+    other = video.with_name("next.mp4")
+    other.write_bytes(video.read_bytes())
+    root = config.with_suffix("")
+    if automatic:
+        config.write_text(config.read_text().replace("on = []", 'on = ["download"]'))
+        monkeypatch.setattr(workflow, "_wake", lambda: None)
+        workflow.notify_saved(video)
+        workflow.notify_saved(other)
+    video.chmod(0)
+    try:
+        if automatic:
+            assert workflow.drain() == 0
+            failed, passed = map(load, sorted((root / "batches").glob("*.log")))
+            assert failed["failed"] == passed["success"] == 1
+            assert failed["reason"] == "local: transcribe: nonzero exit"
+        else:
+            assert flow(video, str(other)) == 1
+            out, err = capsys.readouterr()
+            assert str(video) in err and "transcribe: nonzero exit" in err
+            assert "success=1 failed=1 skipped=0" in out
+        assert [c[-1] for c in calls() if c[0] == "ffprobe"] == [str(other)]
+    finally:
+        video.chmod(0o600)
+    assert flow(video, str(other)) == 0
+    assert [c[-1] for c in calls() if c[0] == "ffprobe"] == [str(other), str(video)]
+
+
 @pytest.fixture
 def steps(config, monkeypatch, requests):
     seen = []
@@ -892,6 +958,7 @@ def test_transcribe_readme(config, video, monkeypatch, capsys):
         "256 KiB",
         "6,000",
         "语音转写文字",
+        "缺少任一变量就按没有转写处理，流水线可能再次生成摘要并收费",
         "订阅 CLI",
         "可能计费",
     ):
@@ -910,6 +977,7 @@ def test_transcribe_readme(config, video, monkeypatch, capsys):
 
 def test_transcribe_workflow_exported_paths(video, local, config, monkeypatch):
     setup_steps(config, "transcribe")
+    monkeypatch.setattr(workflow, "PROGRAM_DIR", Path.cwd())
     Path(".env").write_text(f"{MODEL}={os.environ[MODEL]}\n")
     monkeypatch.setenv(MODEL, Path(os.environ[MODEL]).name)
     assert flow(video) == 1
@@ -948,31 +1016,75 @@ def test_transcribe_workflow_retry(video, local, config, steps, requests, monkey
 
 
 @pytest.mark.skipif(sys.platform not in ("linux", "darwin"), reason="POSIX termination")
-def test_transcribe_cleanup_terminate_at_publish(video, local):
+@pytest.mark.parametrize(
+    "when",
+    [
+        "replace",
+        "rollback",
+        "twice",
+        "create recognition",
+        "create publish",
+        "recognition",
+        "publish",
+    ],
+)
+def test_transcribe_cleanup_terminate_at_publish(video, local, when):
     assert transcribe(video) == 0
     saved = snapshot(local)
     save(Path("raw"), raw(FULL))
     code = """
 from wx_dlh.__main__ import main
-import os, signal
+import os, shutil, signal, sys, tempfile
 from pathlib import Path
 
+when = sys.argv.pop(1)
 replace = os.replace
 def interrupt(src, dst):
+    if when in ("rollback", "twice"):
+        if src.name == "transcript.json":
+            raise OSError
+        if src.name == "transcript.txt.old":
+            if when == "twice":
+                os.kill(os.getpid(), signal.SIGINT)
+            os.kill(os.getpid(), signal.SIGTERM)
     replace(src, dst)
-    if Path(src).name == "transcript.txt":
+    if when == "replace" and src.name == "transcript.txt":
         os.kill(os.getpid(), signal.SIGTERM)
 
+def inject(path, prefix=""):
+    stage = "recognition" if Path(path).name.startswith("wx-dlh-speech-") else "publish"
+    if when == prefix + stage:
+        os.kill(os.getpid(), signal.SIGTERM)
+
+mkdtemp = tempfile.mkdtemp
+def create(*args, **kwargs):
+    path = mkdtemp(*args, **kwargs)
+    inject(path, "create ")
+    return path
+
+rmtree = shutil.rmtree
+def remove(path, *args, **kwargs):
+    inject(path)
+    rmtree(path, *args, **kwargs)
+
 os.replace = interrupt
+tempfile.mkdtemp = create
+shutil.rmtree = remove
 raise SystemExit(main())
 """
     child = subprocess.run(
-        [sys.executable, "-c", code, "transcribe", str(video), "--redo"],
+        [sys.executable, "-c", code, when, "transcribe", str(video), "--redo"],
         capture_output=True,
         timeout=10,
     )
-    assert child.returncode == 143
-    assert snapshot(local) == saved
+    assert child.returncode == (130 if when == "twice" else 143)
+    assert not list(Path.cwd().glob("wx-dlh-speech-*"))
+    assert not any(p.is_dir() for p in local.iterdir())
+    if when == "publish":
+        assert load(local / "transcript.json")["segments"][0]["text"] == FULL
+        assert (local / "transcript.txt").read_text().endswith(f"] {FULL}\n")
+    else:
+        assert snapshot(local) == saved
 
 
 def test_transcribe_artifacts_preserve_inputs(video, local, monkeypatch):

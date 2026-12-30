@@ -100,14 +100,18 @@ def _filter(segments):
     # Keep the segment index so a run crossing a boundary never moves surviving words.
     sentences = []
     for i, segment in enumerate(segments):
+        prefix = ""
         for line in segment["text"].splitlines(keepends=True):
             for part in re.findall(r"[^。！？.!?]+[。！？.!?]*|[。！？.!?]+", line):
                 key = _letters(part).casefold()
                 if key:
-                    sentences.append((key, i, part))
+                    sentences.append((key, i, prefix + part))
+                    prefix = ""
                 elif sentences and sentences[-1][1] == i:
                     previous, _, text = sentences[-1]
                     sentences[-1] = previous, i, text + part
+                else:
+                    prefix += part
 
     kept = [[] for _ in segments]
     for _, group in groupby(sentences, key=lambda item: item[0]):
@@ -216,10 +220,15 @@ def current(directory: Path, video: Path, env: Mapping[str, str] | None = None) 
 
 def speech(directory, video, env=None) -> str:
     data = current(directory, video, env)
+    if data is None and any(os.path.lexists(directory / name) for name in (TEXT, DETAIL)):
+        print(
+            f"未使用已有转写，请核对视频、{MODEL} 和 {VAD}，或重新运行 wx-dlh transcribe。",
+            file=sys.stderr,
+        )
     return "\n".join(s["text"] for s in data["segments"]) if data else ""
 
 
-def _publish(directory, video, env, data):
+def _publish(directory, video, env, data, defer):
     directory.mkdir(parents=True, exist_ok=True)
     inputs = {video.resolve()}
     for key in MODELS:
@@ -227,25 +236,27 @@ def _publish(directory, video, env, data):
             inputs.add(Path(model[0]))
     if any(directory.resolve() / name in inputs for name in (TEXT, DETAIL)):
         raise TranscribeError("转写输出不能覆盖视频或模型文件")
-    with tempfile.TemporaryDirectory(dir=directory) as tmp:
-        stage = Path(tmp)
-        (stage / TEXT).write_bytes(_render(data["segments"]).encode())
-        (stage / DETAIL).write_bytes((json.dumps(data, ensure_ascii=False) + "\n").encode())
-        if current(stage, video, env) != data:
-            raise TranscribeError("转写校验失败，请检查视频或模型是否已更改")
+    with defer(), tempfile.TemporaryDirectory(dir=directory) as tmp:
+        with defer(False):
+            stage = Path(tmp)
+            (stage / TEXT).write_bytes(_render(data["segments"]).encode())
+            (stage / DETAIL).write_bytes((json.dumps(data, ensure_ascii=False) + "\n").encode())
+            if current(stage, video, env) != data:
+                raise TranscribeError("转写校验失败，请检查视频或模型是否已更改")
 
-        # Back up only these two entries. Never follow a link into an unrelated file.
-        for name in (TEXT, DETAIL):
-            target = directory / name
-            if target.is_symlink() or target.is_file():
-                shutil.copy2(target, stage / (name + ".old"), follow_symlinks=False)
-            elif target.exists():
-                raise TranscribeError(f"无法替换 {name}")
-        if fingerprint(video, env) != data["fingerprint"]:
-            raise TranscribeError("视频或模型已更改，请重试")
-        try:
+            # Back up only these two entries. Never follow a link into an unrelated file.
             for name in (TEXT, DETAIL):
-                os.replace(stage / name, directory / name)
+                target = directory / name
+                if target.is_symlink() or target.is_file():
+                    shutil.copy2(target, stage / (name + ".old"), follow_symlinks=False)
+                elif target.exists():
+                    raise TranscribeError(f"无法替换 {name}")
+            if fingerprint(video, env) != data["fingerprint"]:
+                raise TranscribeError("视频或模型已更改，请重试")
+        try:
+            with defer(False):
+                for name in (TEXT, DETAIL):
+                    os.replace(stage / name, directory / name)
         except BaseException:
             # An interrupt can arrive just after rename, before a flag could be set.
             for name in (DETAIL, TEXT):
@@ -305,9 +316,9 @@ def _probe(video):
 
 @contextmanager
 def _interrupts():
-    """Defer termination while spawning so cleanup always owns the child's PID."""
+    """Protect process creation, rollback and cleanup while keeping waits interruptible."""
     pending = None
-    spawning = False
+    deferred = False
 
     def check():
         if pending == signal.SIGINT:
@@ -319,17 +330,19 @@ def _interrupts():
         nonlocal pending
         if not pending:
             pending = number
-            if not spawning:
+            if not deferred:
                 check()
 
     @contextmanager
-    def defer():
-        nonlocal spawning
+    def defer(enabled=True):
+        nonlocal deferred
+        previous = deferred
         try:
-            spawning = True
+            deferred = enabled
+            check()
             yield
         finally:
-            spawning = False
+            deferred = previous
         check()
 
     with ExitStack() as stack:
@@ -377,7 +390,7 @@ def _run(name, argv, cwd, defer):
 def _recognize(video, env, defer):
     ffmpeg, whisper = _tool("ffmpeg"), _tool("whisper-cli")
     model, vad = _require(MODEL, env), _require(VAD, env)
-    with tempfile.TemporaryDirectory(prefix="wx-dlh-speech-") as tmp:
+    with defer(), tempfile.TemporaryDirectory(prefix="wx-dlh-speech-") as tmp, defer(False):
         wav = str(Path(tmp) / "in.wav")
         out = Path(tmp) / "out"
         _run(
@@ -441,4 +454,4 @@ def transcribe(video: Path, directory: Path, env: Mapping[str, str], *, redo=Fal
         return
     with _interrupts() as defer:
         language, segments = _recognize(video, env, defer) if _probe(video) else ("", [])
-        _publish(directory, video, env, _document(digest, language, segments))
+        _publish(directory, video, env, _document(digest, language, segments), defer)
