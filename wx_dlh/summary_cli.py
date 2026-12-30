@@ -157,7 +157,7 @@ def _exit_signals(*, step=False):
         restore.callback(check_exit)
         for sig in signals:
             previous = signal.getsignal(sig)
-            if previous is None or (posix and sig == signal.SIGHUP and previous == signal.SIG_IGN):
+            if previous is None or (sig != signal.SIGTERM and previous == signal.SIG_IGN):
                 continue
             restore.callback(signal.signal, sig, previous)
             signal.signal(sig, terminate)

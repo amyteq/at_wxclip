@@ -1,5 +1,6 @@
 """Offline workflow contracts. Only synthetic MP4 headers and local stand-ins."""
 
+import errno
 import io
 import json
 import os
@@ -1369,6 +1370,23 @@ def test_no_automatic_retry_after_failure(config, video, tmp_path, wakes):
     assert Path("calls").read_text().splitlines() == ["a"]
 
 
+def test_manual_after_clock_rollback(config, video, tmp_path, wakes, monkeypatch):
+    config.write_text(AUTO + recording(tmp_path, "a", "b"))
+    workflow.notify_saved(video, TITLE, "作者")
+    saved = time.time_ns() + 10**9
+    monkeypatch.setattr(time, "time_ns", lambda: saved)
+    workflow.notify_saved(video, TITLE, "作者")
+    first, ticket = queue(config)
+    monkeypatch.setattr(time, "time_ns", lambda: saved - 3600 * 10**9)
+    for name in ("notes.json", "9" * 20 + "-not-a-ticket.json"):
+        (ticket.parent / name).touch()
+    assert cli(video) == 0
+    assert workflow.drain() == 0 and not queue(config)
+    assert Path("calls").read_text().splitlines() == ["a", "b"]
+    assert receipt(first)["skipped"] == receipt(ticket)["skipped"] == 1
+    assert pipeline(config)["manual_ns"] == saved
+
+
 def test_resume_with_metadata(config, video, tmp_path, wakes, capsys):
     script = tmp_path / "record_env.py"
     script.write_text("""
@@ -1439,12 +1457,19 @@ def test_timeout_limit(config, video, timeout, monkeypatch, capsys):
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="raw byte filenames")
-def test_invalid_utf8_target(config, video, tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("where", ["target", "output"])
+def test_invalid_utf8_target(config, video, tmp_path, monkeypatch, capsys, where):
     config.write_text(command(sys.executable, "-V"))
     monkeypatch.setattr(subprocess, "Popen", forbid)
-    (tmp_path / os.fsdecode(b"zz\xff.mp4")).write_bytes(HEADER)
+    monkeypatch.setattr(workflow, "_lock", forbid)
+    bad = tmp_path / os.fsdecode(b"zz\xff.mp4")
+    if where == "target":
+        bad.write_bytes(HEADER)
+    else:
+        monkeypatch.setenv("WX_DLH_PROCESS_DIR", str(bad))
     assert cli(video, tmp_path) == 2
-    assert "UTF-8" in capsys.readouterr().err
+    error = capsys.readouterr().err
+    assert "UTF-8" in error and ascii(str(bad)) in error
     assert not snapshots(config)
 
 
@@ -1482,6 +1507,40 @@ def test_damaged_queue(config, video, tmp_path, wakes):
     assert workflow.drain() == 0 and Path("calls").read_text().splitlines() == ["a", "a"]
 
 
+@pytest.mark.parametrize(
+    "data",
+    [b"", b'{"video":"private"}', b'{"video":1,"success":1,"failed":0,"skipped":0,"reason":""}'],
+)
+def test_damaged_batch_log(config, video, tmp_path, wakes, data):
+    config.write_text(AUTO + recording(tmp_path, "a"))
+    other = tmp_path / "other.mp4"
+    other.write_bytes(HEADER)
+    workflow.notify_saved(video)
+    workflow.notify_saved(other)
+    first, second = queue(config)
+    original = first.read_bytes()
+    log = first.parents[1] / "batches" / (first.stem + ".log")
+    log.parent.mkdir()
+    log.write_bytes(data)
+    assert workflow.drain() == 0 and not queue(config)
+    assert log.read_bytes() == data and first.with_suffix(".invalid").read_bytes() == original
+    assert receipt(second)["success"] == 1 and Path("calls").read_text() == "a\n"
+
+
+def test_missing_during_batch(config, tmp_path, capsys):
+    first, middle, last = (tmp_path / f"{name}.mp4" for name in "abc")
+    for video in first, middle, last:
+        video.write_bytes(HEADER)
+    remove = "import pathlib,sys; pathlib.Path(sys.argv[1]).unlink(missing_ok=True)"
+    config.write_text(
+        command(sys.executable, "-c", remove, str(middle)) + recording(tmp_path, "done")
+    )
+    assert cli(tmp_path) == 1
+    out, err = capsys.readouterr()
+    assert str(middle) in err and "video missing" in err
+    assert "success=2 failed=1 skipped=0" in out and Path("calls").read_text() == "done\ndone\n"
+
+
 def test_damaged_folder(config, tmp_path, video, capsys):
     config.write_text(recording(tmp_path, "a"))
     assert cli(video) == 0
@@ -1493,6 +1552,30 @@ def test_damaged_folder(config, tmp_path, video, capsys):
     out, err = capsys.readouterr()
     assert str(video) in err and "state" in err
     assert "success=1 failed=1 skipped=0" in out and Path("calls").read_text() == "a\na\n"
+
+
+@pytest.mark.parametrize("active", [False, True])
+def test_move_damaged_state(config, video, tmp_path, wakes, capsys, active):
+    config.write_text(AUTO + recording(tmp_path, "a", "b"))
+    workflow.notify_saved(video, TITLE, "作者")
+    assert workflow.drain() == 0 and pipeline(config)["title"] == TITLE
+    [path] = snapshots(config)
+    marker = config.with_suffix("") / "active.json"
+    if active:
+        marker.write_text(json.dumps(dict(id=path.parent.name)))
+        workflow.notify_saved(video, TITLE, "作者")
+    path.write_bytes(b"" if active else b"{}")
+    assert cli(video, "--force") == 1
+    error = capsys.readouterr().err.lower()
+    assert "move state.json" in error and "all steps" in error
+    assert "cost" in error and "title" in error and "author" in error and "empty" in error
+    if active:
+        assert "active.json" in error and "delete" in error
+        marker.unlink()
+    path.rename(path.with_suffix(".damaged"))
+    assert cli(video) == 0 and workflow.drain() == 0
+    assert Path("calls").read_text().splitlines() == list("abab")
+    assert pipeline(config)["title"] == pipeline(config)["author"] == ""
 
 
 @pytest.mark.parametrize("damage", ["active", "missing", "state"])
@@ -1525,13 +1608,99 @@ def test_storage_failure_keeps_ticket(config, video, wakes, monkeypatch, name):
 
     def deny(path, *args, **kwargs):
         if path.name == name or (name == "ticket" and path == ticket):
-            raise PermissionError
+            raise PermissionError(errno.EACCES, "private detail", str(path))
         return read_file(path, *args, **kwargs)
 
     monkeypatch.setattr(Path, "open", deny)
     with pytest.raises(PermissionError):
         workflow.drain()
     assert ticket.exists()
+    reason = read(config.with_suffix("") / "batches/blocked.log")["reason"]
+    assert (ticket.name if name == "ticket" else name) in reason and "private" not in reason
+
+
+@pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0, reason="needs unprivileged POSIX")
+@pytest.mark.parametrize("where", ["state", "output", "queue", "blocked"])
+def test_storage_permissions(config, video, tmp_path, wakes, capsys, where):
+    config.write_text(AUTO + recording(tmp_path, "a"))
+    root = config.with_suffix("")
+    if where == "state":
+        assert cli(video) == 0
+        [denied] = snapshots(config)
+    elif where == "queue":
+        denied = root / "queue"
+    else:
+        denied = tmp_path / "results"
+        denied.mkdir()
+    workflow.notify_saved(video, "private title")
+    workflow.notify_saved(video)
+    tickets = queue(config)
+    log = root / "batches/blocked.log"
+    log.parent.mkdir()
+    if where == "blocked":
+        log.parent.chmod(0o500)
+    denied.chmod(0 if where in ("state", "queue") else 0o500)
+    try:
+        finish(process("-m", "wx_dlh.workflow"), 1)
+        if where == "blocked":
+            assert not log.exists()
+        else:
+            reason = read(log)["reason"]
+            assert str(denied) in reason and os.strerror(errno.EACCES) in reason
+            assert "private" not in reason
+        assert cli(video) == 2
+        assert str(denied) in capsys.readouterr().err
+    finally:
+        denied.chmod(0o600 if where == "state" else 0o700)
+        log.parent.chmod(0o700)
+    assert queue(config) == tickets
+
+
+def test_storage_full(config, video, wakes, monkeypatch):
+    config.write_text(AUTO + command(sys.executable, "-V"))
+    workflow.notify_saved(video)
+    [ticket] = queue(config)
+    create = workflow.tempfile.NamedTemporaryFile
+
+    def full(data):
+        raise OSError(errno.ENOSPC, "private detail")
+
+    def temp(**kwargs):
+        stream = create(**kwargs)
+        if "videos" in kwargs["dir"].parts:
+            stream.write = full
+        return stream
+
+    monkeypatch.setattr(workflow.tempfile, "NamedTemporaryFile", temp)
+    with pytest.raises(OSError):
+        workflow.drain()
+    reason = read(config.with_suffix("") / "batches/blocked.log")["reason"]
+    assert "state.json" in reason and os.strerror(errno.ENOSPC) in reason
+    assert ticket.exists() and "private" not in reason
+
+
+@pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0, reason="needs unprivileged POSIX")
+@pytest.mark.parametrize("file", ["shots.json", "text.json"])
+def test_storage_during_reuse(config, video, wakes, fake_tools, monkeypatch, file):
+    config.write_text(builtin("extract", auto=True))
+    monkeypatch.setattr(summary_cli, "run_step", lambda argv, *a, **kw: main(argv[3:]))
+    assert cli(video) == 0
+    workflow.notify_saved(video)
+    [ticket] = queue(config)
+    folder = Path(pipeline(config)["output_dir"])
+    denied = folder / file
+    if file == "text.json":
+        (folder / "text.txt").unlink()
+        denied = folder
+    monkeypatch.setattr(summary_cli, "run_step", forbid)
+    denied.chmod(0o500 if denied == folder else 0)
+    try:
+        with pytest.raises(PermissionError):
+            workflow.drain()
+    finally:
+        denied.chmod(0o700 if denied == folder else 0o600)
+    reason = read(config.with_suffix("") / "batches/blocked.log")["reason"]
+    assert ticket.exists() and str(denied) in reason and os.strerror(errno.EACCES) in reason
 
 
 def test_unrelated_pipeline_added(config, tmp_path, wakes):
@@ -1606,7 +1775,20 @@ def test_step_failure_detail(config, video, tmp_path, wakes, capsys):
     assert "private" not in out + err + str(report)
 
 
-@pytest.mark.parametrize("pid", [None, "live"])
+def test_all_failed_steps(config, video, tmp_path, wakes, capsys):
+    bad = video.rename(tmp_path / "bad.mp4")
+    config.write_text(
+        AUTO + recording(tmp_path, "z") + "continue_on_error=true\n" + recording(tmp_path, "a")
+    )
+    workflow.notify_saved(bad)
+    [ticket] = queue(config)
+    assert workflow.drain() == 0
+    assert cli(bad) == 1
+    for message in (receipt(ticket)["reason"], capsys.readouterr().err):
+        assert message.index("z: nonzero exit") < message.index("a: nonzero exit")
+
+
+@pytest.mark.parametrize("pid", [None, "live", "ended"])
 def test_confirm_interrupted_step(config, video, tmp_path, wakes, capsys, pid):
     config.write_text(AUTO + recording(tmp_path, "a"))
     workflow.notify_saved(video)
@@ -1615,7 +1797,10 @@ def test_confirm_interrupted_step(config, video, tmp_path, wakes, capsys, pid):
     [path] = snapshots(config)
     state = read(path)
     step = state["pipelines"]["local"]["steps"][0]
-    if pid:
+    if pid == "ended":
+        assert not workflow._alive(step["pid"])
+        step["reason"] = "cleanup unconfirmed"
+    elif pid:
         step["pid"] = os.getpid()
     else:
         del step["pid"]
@@ -1625,7 +1810,7 @@ def test_confirm_interrupted_step(config, video, tmp_path, wakes, capsys, pid):
     assert cli(other) == 1
     message = capsys.readouterr().err
     assert str(path) in message and str(video) in message
-    assert (str(os.getpid()) if pid else "not recorded") in message
+    assert str(step.get("pid", "not recorded")) in message
     assert "delete" in message and "active.json" in message and "retry" in message
     finish(process("-m", "wx_dlh.workflow"), 1)
     root = config.with_suffix("")
@@ -1642,8 +1827,8 @@ import os, pathlib, signal, subprocess, sys, time
 from wx_dlh import workflow
 from wx_dlh.__main__ import main
 stage, sig, video = sys.argv[1:]
-if stage == 'nohup':
-    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+if stage == 'ignored':
+    signal.signal(getattr(signal, sig), signal.SIG_IGN)
 def send(name):
     os.kill(os.getpid(), getattr(signal, name))
 write, wait, killpg = workflow._write, subprocess.Popen.wait, os.killpg
@@ -1660,12 +1845,14 @@ def save(path, state):
         send(sig)
 def waiting(child, timeout):
     subprocess.Popen.wait = wait
-    if stage in ('wait','burst','nohup'):
+    if stage in ('wait','burst','ignored'):
         deadline = time.monotonic() + 5
         while not pathlib.Path('ready').exists():
             assert time.monotonic() < deadline
             time.sleep(0.01)
         send(sig)
+        if stage == 'ignored':
+            pathlib.Path('release').touch()
     if stage == 'cleanup':
         raise subprocess.TimeoutExpired('step', timeout)
     return wait(child, timeout)
@@ -1697,7 +1884,8 @@ raise SystemExit(workflow.drain() if video == 'worker' else main(['workflow','lo
         ("burst", "SIGTERM", False),
         ("burst", "SIGINT", False),
         ("burst", "SIGTERM", True),
-        ("nohup", "SIGHUP", True),
+        ("ignored", "SIGHUP", True),
+        ("ignored", "SIGINT", False),
     ],
 )
 def test_step_signals(config, video, tmp_path, wakes, stage, sig, worker):
@@ -1718,18 +1906,18 @@ while not (root / 'release').exists() and time.monotonic() < deadline:
     config.write_text(AUTO + command(sys.executable, str(script)))
     if stage == "burst":
         Path("ignore").touch()
-    if stage in ("final", "nohup"):
+    if stage == "final":
         Path("release").touch()
     if worker:
         workflow.notify_saved(video)
     runner = process("-c", SIGNAL_RUNNER, stage, sig, "worker" if worker else video)
     try:
-        finish(runner, 0 if stage == "nohup" else 128 + getattr(signal, sig))
+        finish(runner, 0 if stage == "ignored" else 128 + getattr(signal, sig))
         step = pipeline(config)["steps"][0]
         assert step["finished_at"] and not (config.with_suffix("") / "active.json").exists()
         if stage == "cleanup":
             assert step["status"] == "failed" and step["reason"] == "timeout"
-        elif stage in ("final", "nohup"):
+        elif stage in ("final", "ignored"):
             assert step["status"] == "success"
         else:
             assert step["status"] == "interrupted"

@@ -12,7 +12,7 @@ import sys
 import tempfile
 import time
 import tomllib
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from datetime import UTC, datetime
 from pathlib import Path, PureWindowsPath
 from uuid import uuid4
@@ -23,6 +23,7 @@ from wx_dlh.decrypt import looks_like_mp4
 
 PROGRAM_DIR = Path(__file__).resolve().parents[1]
 NAME = re.compile(r"[A-Za-z0-9_-]+")
+TICKET = re.compile(r"[0-9]{20}-[0-9a-f]{32}")
 PLACEHOLDER = re.compile(r"\{(video|out)\}")
 SHELLS = {
     "sh",
@@ -57,7 +58,7 @@ class StateError(RuntimeError):
 
 
 class Damaged(StateError):
-    """Invalid file contents, distinct from storage and process failures."""
+    """An unusable input or record, distinct from storage and process failures."""
 
 
 def _home() -> Path:
@@ -191,17 +192,19 @@ def _targets(paths: list[Path]) -> list[Path]:
         videos = [p.resolve() for p in candidates if _video(p)]
         if not videos:
             raise ConfigError("expected an MP4 file or directory containing MP4 files")
-        if any(re.search(r"[\ud800-\udfff]", str(video)) for video in videos):
-            raise ConfigError("target path must be UTF-8")
         result.update(dict.fromkeys(videos))
     return list(result)
 
 
 def command(args) -> int:
+    root = None
     try:
         home = _home()
         videos = _targets(args.targets)
         settings = args.settings
+        for path in (settings.process_dir.resolve(), *videos):
+            if re.search(r"[\ud800-\udfff]", str(path)):
+                raise ConfigError(f"path must be UTF-8: {str(path)!a}")
         if any(p.parent == home.resolve() for p in videos):
             raise ConfigError("configuration next to input")
         pipes = _load(home, [settings.download_dir, settings.process_dir])
@@ -212,8 +215,8 @@ def command(args) -> int:
         counts = _counts()
         with nullcontext() if args.dry_run else _lock(root):
             for video in videos:
-                job = _input(video, settings.process_dir)
                 try:
+                    job = _input(video, settings.process_dir)
                     status, reason = _run(
                         root, job, args.name, steps, preview=args.dry_run, force=args.force
                     )
@@ -225,11 +228,13 @@ def command(args) -> int:
         if not args.dry_run:
             print(_summary(counts))
         return int(bool(counts["failed"]))
+    except StateError as exc:
+        print(f"workflow: {exc}", file=sys.stderr)
+        return 1
     except (ConfigError, OSError, RuntimeError) as exc:
-        if isinstance(exc, StateError):
-            print(f"workflow: {exc}", file=sys.stderr)
-            return 1
         reason = str(exc) if isinstance(exc, ConfigError) else "cannot access input or storage"
+        if isinstance(exc, OSError):
+            reason = _storage_error(None if args.dry_run else root, exc)
         print(f"workflow: workflows.toml or target: {reason}", file=sys.stderr)
         return 2
 
@@ -243,15 +248,12 @@ def _summary(counts):
 
 
 def _input(video: Path, output: Path, title="", author="") -> dict:
-    stat = video.stat()
-    return dict(
-        video=str(video),
-        size=stat.st_size,
-        mtime_ns=stat.st_mtime_ns,
-        output=str(output.resolve()),
-        title=title,
-        author=author,
-    )
+    try:
+        stat = video.stat()
+    except FileNotFoundError:
+        raise Damaged("video missing") from None
+    version = dict(video=str(video), size=stat.st_size, mtime_ns=stat.st_mtime_ns)
+    return dict(version, output=str(output.resolve()), title=title, author=author)
 
 
 def _digest(value) -> str:
@@ -270,8 +272,20 @@ def _write(path: Path, data: dict) -> None:
             f.write(json.dumps(data, ensure_ascii=False).encode("utf-8"))
             f.close()
             os.replace(tmp, path)
+        except OSError as exc:
+            exc.filename = str(path)
+            raise
         finally:
             tmp.unlink(missing_ok=True)
+
+
+def _storage_error(root, exc):
+    kind = os.strerror(exc.errno) if exc.errno else type(exc).__name__
+    message = f"{exc.filename2 or exc.filename or root!r}: {kind}"
+    if root:
+        with suppress(OSError):
+            _write(root / "batches/blocked.log", dict(reason=message))
+    return message
 
 
 def _read(path: Path) -> dict:
@@ -324,8 +338,8 @@ def _lock(root: Path):
 
 
 def _state(path):
-    data = _read(path)
     try:
+        data = _read(path)
         if (
             type(data["version"]) is not int
             or data["version"] != 1
@@ -363,8 +377,12 @@ def _state(path):
                 ):
                     raise ValueError
                 seen.add(step["name"])
-    except (ValueError, TypeError, KeyError, AttributeError):
-        raise Damaged(f"invalid {path}; original preserved") from None
+    except (Damaged, ValueError, TypeError, KeyError, AttributeError):
+        raise Damaged(
+            f"invalid {path}. Verify the step and its children have stopped. Delete "
+            "workflows/active.json if it points here. Move state.json aside before retrying "
+            "manually. All steps run again and may cost money. Title and author are empty."
+        ) from None
     return data
 
 
@@ -434,12 +452,13 @@ def _complete(directory: Path, uses: str | None) -> bool:
         shots = frames.read_manifest(directory / "shots.json").shots
         if not shots or not all(shot.path.is_file() for shot in shots):
             return False
-        if uses != "shots" and not all(
-            (directory / f).is_file() for f in ("text.json", "text.txt")
-        ):
+        text = ("text.json", "text.txt")
+        if uses != "shots" and not all((directory / f).is_file() for f in text):
             return False
         return uses != "summarize" or (directory / "summary.md").is_file()
-    except (OSError, ValueError, AttributeError, TypeError, frames.MediaError):
+    except (ValueError, AttributeError, TypeError, frames.MediaError) as exc:
+        if isinstance(exc.__cause__, OSError) and not isinstance(exc.__cause__, FileNotFoundError):
+            raise exc.__cause__ from None
         return False
 
 
@@ -484,10 +503,6 @@ def _invoke(job, step, directory, started, run_step):
     env = os.environ.copy()
     if "uses" in step:
         argv = [sys.executable, "-m", "wx_dlh", step["uses"], video, "--out", str(directory.parent)]
-        # ensure_text reuses text.json even if its text.txt companion has been lost.
-        detail = directory / "text.json"
-        if step["uses"] != "shots" and detail.is_file() and not (directory / "text.txt").is_file():
-            detail.rename(directory / f"text-{uuid4().hex}.json")
     else:
         args = step["run"][1:]
         executable = step["executable"]
@@ -502,6 +517,11 @@ def _invoke(job, step, directory, started, run_step):
 def _attempt(root, path, state, job, step, record, run_step):
     directory = Path(job["directory"])
     directory.mkdir(parents=True, exist_ok=True)
+    # ensure_text reuses text.json even if its text.txt companion has been lost.
+    if step.get("uses") in ("extract", "summarize") and not (directory / "text.txt").is_file():
+        detail = directory / "text.json"
+        if detail.is_file():
+            detail.rename(directory / f"text-{uuid4().hex}.json")
     active = root / "active.json"
     _write(active, {"id": path.parent.name})
     record.update(status="running", started_at=_now())
@@ -540,10 +560,11 @@ def _attempt(root, path, state, job, step, record, run_step):
 
 
 def _failure(records):
-    for step in records:
-        if step["status"] in ("failed", "interrupted"):
-            return f"{step['name']}: {step['reason']}"
-    return ""
+    return ", ".join(
+        f"{step['name']}: {step['reason']}"
+        for step in records
+        if step["status"] in ("failed", "interrupted")
+    )
 
 
 def _run(root, job, name, steps, *, preview=False, force=False, task=None):
@@ -557,6 +578,8 @@ def _run(root, job, name, steps, *, preview=False, force=False, task=None):
         state = dict(version=1, **version, pipelines={})
     previous = state["pipelines"].get(name, {})
     manual_ns = previous.get("manual_ns", 0) if task else time.time_ns()
+    if not task and not preview and (latest := _next(root, newest=True)):
+        manual_ns = max(manual_ns, int(latest.name[:20]))
     if task and previous:
         if int(task[:20]) <= manual_ns:
             return "skipped", "already run by hand"
@@ -674,15 +697,20 @@ def _wake():
     )
 
 
-def _next(root):
-    return min((root / "queue").glob("*.json"), default=None)
+def _next(root, *, newest=False):
+    folder = root / "queue"
+    paths = folder.iterdir() if folder.exists() else ()
+    files = (p for p in paths if p.suffix == ".json" and p.is_file())
+    if newest:
+        return max((p for p in files if TICKET.fullmatch(p.stem)), default=None)
+    return min(files, default=None)
 
 
 def _ticket(path):
     job = _read(path)
     try:
         if (
-            not re.fullmatch(r"[0-9]{20}-[0-9a-f]{32}", path.stem)
+            not TICKET.fullmatch(path.stem)
             or not _strings(job["video"], job["output"], job["title"], job["author"])
             or not all(Path(job[k]).is_absolute() for k in ("video", "output"))
             or type(job["size"]) is not int
@@ -703,10 +731,7 @@ def _dispatch(home, path, job):
     """A queue file carries input data, never executable definitions."""
     video = Path(job["video"])
     output = Path(job["output"])
-    try:
-        current = _input(video, output, job["title"], job["author"])
-    except FileNotFoundError:
-        return "failed", "video missing"
+    current = _input(video, output, job["title"], job["author"])
     if not _video(video) or video.resolve() != video or not current.items() <= job.items():
         return "failed", "video replaced"
     try:
@@ -742,10 +767,11 @@ def drain() -> int:
         with _lock(root):
             while (path := _next(root)) is not None:
                 receipt = root / "batches" / (path.stem + ".log")
+                report = _counts()
                 if receipt.exists():
-                    report = _read(receipt)
+                    with suppress(Damaged):
+                        report = _read(receipt)
                 else:
-                    report = _counts()
                     try:
                         job = _ticket(path)
                         report["video"] = job["video"]
@@ -753,11 +779,17 @@ def drain() -> int:
                     except Damaged as exc:
                         status, reason = "failed", str(exc)
                     report[status] += 1
-                    _write(receipt, dict(report, reason=reason))
-                if "video" in report:
+                    report["reason"] = reason
+                    _write(receipt, report)
+                if _strings(report.get("video"), report.get("reason")) and all(
+                    type(report.get(k)) is int for k in _counts()
+                ):
                     path.unlink()
                 else:
                     path.rename(path.with_suffix(".invalid"))
+    except OSError as exc:
+        _storage_error(root, exc)
+        raise
     except StateError as exc:
         if isinstance(exc, Damaged):
             _write(root / "batches/blocked.log", dict(reason=str(exc)))
