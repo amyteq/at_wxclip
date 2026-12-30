@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -12,7 +13,7 @@ import sys
 import tempfile
 import time
 import tomllib
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from datetime import UTC, datetime
 from pathlib import Path, PureWindowsPath
 from uuid import uuid4
@@ -168,7 +169,7 @@ def _load(home: Path, media: list[Path], *, optional=False) -> dict:
             raise ConfigError("expected an unlinked regular file")
         if any(home.resolve().is_relative_to(folder.resolve()) for folder in media):
             raise ConfigError("configuration in a media directory")
-        with path.open("rb") as stream:
+        with _at_path(path), path.open("rb") as stream:
             return _validate(tomllib.load(stream))
     except FileNotFoundError:
         if optional:
@@ -303,10 +304,21 @@ def _write(path: Path, data: dict) -> None:
             tmp.unlink(missing_ok=True)
 
 
+@contextmanager
+def _at_path(path):
+    """Some stream and descriptor operations report only an errno."""
+    try:
+        yield
+    except OSError as exc:
+        if not (exc.filename2 or exc.filename):
+            exc.filename = str(path)
+        raise
+
+
 def _storage_error(root, exc):
     kind = os.strerror(exc.errno) if exc.errno else type(exc).__name__
     message = f"{str(path)!r}: {kind}" if (path := exc.filename2 or exc.filename) else kind
-    if root and not isinstance(exc, BrokenPipeError):
+    if root and path and not isinstance(exc, BrokenPipeError):
         with suppress(OSError):
             _write(root / "batches/blocked.log", dict(reason=message))
     return message
@@ -314,22 +326,21 @@ def _storage_error(root, exc):
 
 def _read(path: Path) -> dict:
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        with _at_path(path):
+            data = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             raise ValueError
         # JSON escapes can decode to lone surrogates that cannot be written back.
         json.dumps(data, ensure_ascii=False).encode()
         return data
     except (ValueError, RecursionError):
-        raise Damaged(f"invalid {path}; original preserved") from None
+        raise Damaged(f"invalid {str(path)!r}; original preserved") from None
 
 
-@contextmanager
-def _lock(root: Path):
-    if root.is_symlink():
-        raise StateError("linked workflow storage")
-    root.mkdir(mode=0o700, exist_ok=True)
-    with (root / "runner.lock").open("a+b") as stream:
+def _acquire(stack, path, *, blocking=True):
+    with _at_path(path):
+        stream = path.open("a+b")
+        stack.callback(_at_path(path)(stream.close))
         if sys.platform == "win32":
             import msvcrt
 
@@ -341,24 +352,50 @@ def _lock(root: Path):
                 try:
                     msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
                     break
-                except PermissionError:
+                except OSError as exc:
+                    if exc.errno != errno.EACCES:
+                        raise
+                    if not blocking:
+                        return False
                     time.sleep(0.1)
         else:
             import fcntl
 
-            fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
+            mode = fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
+            try:
+                fcntl.flock(stream.fileno(), mode)
+            except OSError as exc:
+                if not blocking and exc.errno == errno.EWOULDBLOCK:
+                    return False
+                raise
+    return True
+
+
+@contextmanager
+def _lock(root: Path, *, automatic=False):
+    if root.is_symlink():
+        raise StateError("linked workflow storage")
+    root.mkdir(mode=0o700, exist_ok=True)
+    with ExitStack() as runner:
+        # Every losing candidate has already published its ticket. Release the
+        # waiter before scanning so a save after the last scan can wake a successor.
+        with ExitStack() as waiter:
+            if automatic and not _acquire(waiter, root / "waiter.lock", blocking=False):
+                yield False
+                return
+            _acquire(runner, root / "runner.lock")
         # A different video may have been executing when the previous runner died.
         active = root / "active.json"
         if active.exists():
             key = _read(active).get("id")
             if not isinstance(key, str) or not re.fullmatch("[0-9a-f]{64}", key):
-                raise Damaged(f"invalid {active}")
+                raise Damaged(f"invalid {str(active)!r}")
             path = root / "videos" / key / "state.json"
             if not path.exists():
-                raise Damaged(f"{active} points to missing {path}")
+                raise Damaged(f"{str(active)!r} points to missing {str(path)!r}")
             _recover(path, _state(path), check=True)
             active.unlink()
-        yield
+        yield True
 
 
 def _state(path):
@@ -404,7 +441,7 @@ def _state(path):
                 seen.add(step["name"])
     except (Damaged, ValueError, TypeError, KeyError, AttributeError):
         raise Damaged(
-            f"invalid {path}. Verify the step and its children have stopped. Delete "
+            f"invalid {str(path)!r}. Verify the step and its children have stopped. Delete "
             "workflows/active.json if it points here. Move state.json aside before retrying "
             "manually. All steps run again and may cost money. Title and author are empty."
         ) from None
@@ -450,7 +487,8 @@ def _blocked(path, state, step):
     pid = step.get("pid")
     reason = "cleanup unconfirmed" if step["reason"] else "step may still be active"
     message = (
-        f"{state['video']!r} ({path}): {reason}, PID {pid if type(pid) is int else 'not recorded'}."
+        f"{state['video']!r} ({str(path)!r}): {reason}, "
+        f"PID {pid if type(pid) is int else 'not recorded'}."
         " Verify the process has ended, then delete workflows/active.json and retry"
     )
     _write(path.parents[2] / "batches/blocked.log", dict(reason=message))
@@ -485,7 +523,8 @@ def _complete(directory: Path, uses: str | None, job) -> bool:
         return uses != "summarize" or (directory / "summary.md").is_file()
     except (ValueError, AttributeError, TypeError, frames.MediaError) as exc:
         if isinstance(exc.__cause__, OSError) and not isinstance(exc.__cause__, FileNotFoundError):
-            raise exc.__cause__ from None
+            with _at_path(directory / "shots.json"):
+                raise exc.__cause__ from None
         return False
 
 
@@ -738,7 +777,18 @@ def notify_saved(
         job["pipelines"] = selected
         _enqueue(home / "workflows", job)
     except Exception:
-        print("workflow: handoff failed; check workflows.toml and run manually", file=sys.stderr)
+        stream = sys.stderr
+        if stream is None:
+            return
+        message = "workflow: handoff failed; check workflows.toml and run manually\n"
+        with suppress(Exception):
+            try:
+                fd = stream.fileno()
+            except (AttributeError, OSError):
+                stream.write(message)
+            else:
+                # A buffered write to a broken pipe can fail again at interpreter exit (120).
+                os.write(fd, message.encode("ascii"))
 
 
 def _enqueue(root, job):
@@ -768,11 +818,12 @@ def _wake():
 
 def _next(root, *, newest=False):
     folder = root / "queue"
-    paths = folder.iterdir() if folder.exists() else ()
-    files = (p for p in paths if p.suffix == ".json" and p.is_file())
-    if newest:
-        return max((p for p in files if TICKET.fullmatch(p.stem)), default=None)
-    return min(files, default=None)
+    with _at_path(folder):
+        paths = folder.iterdir() if folder.exists() else ()
+        files = (p for p in paths if p.suffix == ".json" and p.is_file())
+        if newest:
+            return max((p for p in files if TICKET.fullmatch(p.stem)), default=None)
+        return min(files, default=None)
 
 
 def _ticket(path):
@@ -797,6 +848,15 @@ def _ticket(path):
     return job
 
 
+def _queue_config(home, media):
+    try:
+        return _load(home, media, optional=True)
+    except ConfigError as exc:
+        reason = f"{str(home / 'workflows.toml')!r}: configuration damaged: {exc}"
+        _write(home / "workflows/batches/blocked.log", dict(reason=reason))
+        raise StateError(reason) from None
+
+
 def _dispatch(home, path, job):
     """A queue file carries input data, never executable definitions."""
     video = Path(job["video"])
@@ -804,12 +864,9 @@ def _dispatch(home, path, job):
     current = _input(video, output, job["title"], job["author"])
     if not _video(video) or video.resolve() != video or not current.items() <= job.items():
         return "failed", "video replaced"
-    try:
-        if video.parent == home.resolve():
-            return "failed", "configuration next to video"
-        pipes = _load(home, [output], optional=True)
-    except ConfigError:
-        return "failed", "configuration damaged"
+    if video.parent == home.resolve():
+        return "failed", "configuration next to video"
+    pipes = _queue_config(home, [output])
     if not pipes:
         return "failed", "configuration missing"
     statuses, reasons = set(), []
@@ -852,8 +909,12 @@ def drain() -> int:
     if not root.is_dir():
         return 0
     try:
-        with _lock(root):
+        with _lock(root, automatic=True) as acquired:
+            if not acquired:
+                return 0
             while (path := _next(root)) is not None:
+                # Even a completed or malformed ticket must stay put until repair.
+                _queue_config(home, [])
                 receipt = root / "batches" / (path.stem + ".log")
                 report = _counts()
                 if receipt.exists():
@@ -888,6 +949,10 @@ def drain() -> int:
 if __name__ == "__main__":
     try:
         raise SystemExit(drain())
-    except (OSError, ValueError, TypeError, RuntimeError, KeyError):
+    except OSError as exc:
+        if sys.stderr is not None:
+            print(f"workflow: {_storage_error(None, exc)}", file=sys.stderr)
+        raise SystemExit(1) from None
+    except (ValueError, TypeError, RuntimeError, KeyError):
         print("workflow: check local queue and state before resuming", file=sys.stderr)
         raise SystemExit(1) from None
