@@ -639,12 +639,16 @@ class Screen:
     def read(self, x, y, w, h, *, languages="eng", mode="7"):
         self.fresh()
         pgm = f"P5\n{w} {h}\n255\n".encode() + crop(self.gray, x, y, w, h)
-        result = subprocess.run(
-            [media.find_tool("tesseract"), "stdin", "stdout", "-l", languages, "--psm", mode],
-            input=pgm,
-            capture_output=True,
-            timeout=max(0.01, self.start + 5 - time.monotonic()),
-        )
+        tool = media.find_tool("tesseract")
+        try:
+            result = subprocess.run(
+                [tool, "stdin", "stdout", "-l", languages, "--psm", mode],
+                input=pgm,
+                capture_output=True,
+                timeout=max(0.01, self.start + 5 - time.monotonic()),
+            )
+        except subprocess.TimeoutExpired:
+            raise Stop("stale_screen") from None
         require(
             not result.returncode
             and b"Failed loading language" not in result.stderr
@@ -707,8 +711,7 @@ class Screen:
         months = []
         for y in [layout.fixed, *layout.labels]:
             box = (5, y - 14, 170, 40) if y == layout.fixed else (5, y - 6, 171, 40)
-            month = month_label(self.read(*box), self.current)
-            months.append(month if month <= self.current else "")
+            months.append(month_label(self.read(*box), self.current))
         return layout, months
 
     def player(self):
@@ -738,7 +741,7 @@ class Screen:
         try:
             pictures = redroid.read_bar(g[1618 * WIDTH : 1643 * WIDTH]) is not None
         except redroid.Stop:
-            pictures = True
+            pictures = False
         return None, pictures
 
 
@@ -1126,7 +1129,7 @@ def playback(tablet, progress, reopened):
         progress.idle += time.monotonic() - began
         reason = result["reason"]
         tries += 1
-        if result["kind"] != "video" and reason != "multiple_candidates" or tries >= 4:
+        if result["kind"] != "video" and reason != "multiple_candidates" or tries >= 3:
             args.recent_only = False
         info = dict(kind=result["kind"], duration_s=result["duration_s"])
         if code == 0 and result["status"] in SUCCESS:
@@ -1249,7 +1252,11 @@ class Run:
         for reopened in (False, True):
             self.check_count()
             if self.opened:
-                tablet.wait(random.uniform(args.min_pause, args.max_pause))
+                pause = random.uniform(args.min_pause, args.max_pause)
+                tablet.wait(pause)
+                if reopened:
+                    # Only the requested sleep is idle-free. The checks in wait still count.
+                    progress.idle += pause
             screen, layout = tablet.stable(layout)
             targets = [
                 c
@@ -1387,7 +1394,6 @@ class Run:
                 require(attempt < 10, "takeovers")
                 self.tablet.wait(120)
                 self.check_count()
-        raise Stop("takeovers")
 
 
 def command(args):
