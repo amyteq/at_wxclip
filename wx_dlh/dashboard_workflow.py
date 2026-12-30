@@ -50,18 +50,18 @@ def _check(root: Path, path: Path, *, directory=False, output=False) -> bool:
         else "linked or irregular workflow record"
     )
     if ".." in parts:
-        raise workflow.Damaged(reason)
+        raise workflow.Damaged(f"{reason}: {str(path)!r}")
     try:
         for part in ("", *parts):
             current = current / part
             info = current.lstat()
-            if getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-                raise workflow.Damaged(reason)
+            linked = getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
             if directory or current != path:
-                if not stat.S_ISDIR(info.st_mode):
-                    raise workflow.Damaged(reason)
-            elif not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                raise workflow.Damaged(reason)
+                valid = stat.S_ISDIR(info.st_mode)
+            else:
+                valid = stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+            if linked or not valid:
+                raise workflow.Damaged(f"{reason}: {str(current)!r}")
     except FileNotFoundError:
         return False
     return True
@@ -124,8 +124,7 @@ def _snapshot(root, video):
             or not isinstance(data["pipelines"], dict)
         ):
             raise ValueError
-        if (data["size"], data["mtime_ns"]) != (video.size, video.mtime_ns):
-            return {}
+        current = (data["size"], data["mtime_ns"]) == (video.size, video.mtime_ns)
         for name, record in data["pipelines"].items():
             if (
                 not workflow.NAME.fullmatch(name)
@@ -149,11 +148,11 @@ def _snapshot(root, video):
                 ):
                     raise ValueError
                 seen.add(step["name"])
-        return data["pipelines"]
+        return data["pipelines"], current
     except FileNotFoundError:
-        return {}
+        return {}, False
     except INVALID:
-        return None
+        return None, False
 
 
 def _diagnostic(value, allowed):
@@ -207,11 +206,9 @@ def _log(root, video, step):
 def _bundle(output, video, name, record):
     path = Path(record["output_dir"])
     run_id = path.parent.name
-    if not ID.fullmatch(run_id):
-        raise workflow.Damaged("invalid output directory")
     expected = postprocess.bundle_dir(output / video.key / name / run_id, video.path)
-    if record["output_dir"] != str(expected):
-        raise workflow.Damaged("invalid output directory")
+    if not ID.fullmatch(run_id) or record["output_dir"] != str(expected):
+        raise workflow.Damaged(f"invalid output directory: {str(path)!r}")
     _check(output, expected, directory=True, output=True)
     return expected
 
@@ -219,7 +216,10 @@ def _bundle(output, video, name, record):
 def _output_root(path):
     # Reject a linked root before normalizing relative components like ../processed.
     _check(path, path, directory=True, output=True)
-    return path.resolve()
+    output = path.resolve()
+    if re.search(r"[\ud800-\udfff]", str(output)):
+        raise workflow.Damaged(f"output path must be UTF-8: {str(output)!r}")
+    return output
 
 
 def _results(output, video, name, record):
@@ -253,9 +253,14 @@ def _marker(root, path):
         return None
     if not ID.fullmatch(data["batch"]) or data["status"] not in (*BUSY, "failed", "blocked"):
         raise ValueError
-    if data["status"] in BUSY and not workflow._alive(data.get("pid")):
-        data["status"] = "blocked"
     return data
+
+
+def _status(marker):
+    status = marker and marker["status"]
+    if status in BUSY and not workflow._alive(marker.get("pid")):
+        return "blocked"
+    return status
 
 
 def _manual(root, video, name):
@@ -265,25 +270,30 @@ def _manual(root, video, name):
         return {"status": "blocked"}
 
 
-def _revision(records, name):
+def _run_id(snapshot, name):
+    records, _ = snapshot
     if records and name in records:
-        return workflow._digest(records[name])
+        record = records[name]
+        return workflow._digest([record["manual_ns"], record.get("task")])
     return None
 
 
-def _summary(name, records, marker):
-    manual = marker and marker["status"]
+def _summary(name, snapshot, marker):
+    records, current = snapshot
+    manual = _status(marker)
     if not records or name not in records:
         return dict(status="unavailable" if records is None else "new", steps=[], manual=manual)
     record = records[name]
-    revision = _revision(records, name)
     # A dead worker may have left its own newer, unfinished state behind.
     if (
         manual in ("failed", "blocked")
-        and revision not in (marker.get("revision", revision), marker.get("previous"))
-        and not ("pid" in marker and record["status"] == "running")
+        and "run" in marker
+        and _run_id(snapshot, name) not in (marker["run"], marker.get("at_failure"))
+        and not (marker["status"] == record["status"] == "running")
     ):
         manual = None
+    if not current:
+        return dict(status="new", steps=[], manual=manual)
     steps = [
         dict(
             name="[已遮住]" if SECRET.search(s["name"]) else s["name"],
@@ -292,7 +302,9 @@ def _summary(name, records, marker):
         )
         for s in record["steps"]
     ]
-    return dict(status=record["status"], steps=steps, manual=manual, revision=revision)
+    return dict(
+        status=record["status"], steps=steps, manual=manual, revision=workflow._digest(record)
+    )
 
 
 def _definition(pipes):
@@ -393,16 +405,16 @@ class PanelWorkflows:
         page = {}
         for key, video in videos.items():
             markers = {name: _manual(root, video, name) for name in pipes}
-            records = _snapshot(root, video)
-            page[key] = {name: _summary(name, records, markers[name]) for name in pipes}
+            snapshot = _snapshot(root, video)
+            page[key] = {name: _summary(name, snapshot, markers[name]) for name in pipes}
         return page
 
     def detail(self, key, name):
         with self.lock:
             root, _, videos = self._select([key], name)
         video = videos[key]
-        records = _snapshot(root, video)
-        if not records or name not in records:
+        records, current = _snapshot(root, video)
+        if not current or name not in records:
             return dict(logs=[], results=[])
         record = records[name]
         return dict(
@@ -436,11 +448,13 @@ class PanelWorkflows:
 
 def _submit(root, settings, videos, name, mode, definition):
     batch = uuid4().hex
-    markers = [v.marker(root, name) for v in videos]
-    for path in markers:
+    markers = []
+    for video in videos:
+        path = video.marker(root, name)
         old = _marker(root, path)
-        if old and old["status"] in BUSY:
+        if _status(old) in BUSY:
             raise Conflict("所选视频已有等待或运行中的任务")
+        markers.append((video, path, old))
     context = dict(
         batch=batch,
         download=str(settings.download_dir.resolve()),
@@ -451,7 +465,7 @@ def _submit(root, settings, videos, name, mode, definition):
         videos=[[str(v.path), v.size, v.mtime_ns] for v in videos],
     )
     root.mkdir(mode=0o700, exist_ok=True)
-    created = []
+    touched = []
     try:
         group = (
             {"creationflags": subprocess.DETACHED_PROCESS}
@@ -468,18 +482,19 @@ def _submit(root, settings, videos, name, mode, definition):
         )
         with worker.stdin as stream:
             threading.Thread(target=worker.wait, daemon=True).start()
-            for path, video in zip(markers, videos, strict=True):
-                revision = _revision(_snapshot(root, video), name)
-                workflow._write(
-                    path, dict(batch=batch, status="pending", pid=worker.pid, revision=revision)
-                )
-                created.append(path)
+            for video, path, old in markers:
+                run = _run_id(_snapshot(root, video), name)
+                touched.append((path, old))
+                workflow._write(path, dict(batch=batch, status="pending", pid=worker.pid, run=run))
             # EOF releases the worker only after every reservation is visible.
             stream.write(json.dumps(context).encode())
     except Exception:
-        for path in created:
-            with suppress(OSError):
-                path.unlink(missing_ok=True)
+        for path, old in touched:
+            with suppress(*INVALID):
+                if old is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    workflow._write(path, old)
         raise
 
 
@@ -505,18 +520,18 @@ def _guard_lock(root):
     except (ValueError, RecursionError):
         key = None
     if not isinstance(key, str) or not re.fullmatch("[0-9a-f]{64}", key):
-        raise workflow.Damaged("damaged active.json")
+        raise workflow.Damaged(f"damaged {str(root / 'active.json')!r}")
     _guard_state(root, root / "videos" / key / "state.json")
 
 
-def _blocked(root, exc):
+def _blocked(root, reasons, videos, exc):
+    reason = workflow._storage_error(None, exc) if isinstance(exc, OSError) else str(exc)
+    for video in videos:
+        reasons.setdefault(video, f"{str(video.path)!r}: {reason}")
     with suppress(*INVALID):
         log = root / "batches/blocked.log"
         _check(root, log)
-        if isinstance(exc, OSError):
-            workflow._storage_error(root, exc)
-        else:
-            workflow._write(log, dict(reason=str(exc)))
+        workflow._write(log, dict(reason="\n".join(reasons.values())))
 
 
 def _execute(root, video, context, marker):
@@ -552,19 +567,12 @@ def _run_batch(context):
     batch = context["batch"]
     videos = [Video(Path(path), size, mtime) for path, size, mtime in context["videos"]]
     pending = {v.marker(root, context["name"]): v for v in videos}
+    reasons = {}
 
     def unsuccessful(path, video, marker, status):
-        revision = None
-        with suppress(OSError):
-            info = video.path.lstat()
-            if stat.S_ISREG(info.st_mode):
-                current = Video(video.path, info.st_size, info.st_mtime_ns)
-                revision = _revision(_snapshot(root, current), context["name"])
-        # The original file may return after a temporary disappearance.
-        workflow._write(
-            path,
-            dict(batch=batch, status=status, revision=revision, previous=marker.get("revision")),
-        )
+        run = _run_id(_snapshot(root, video), context["name"])
+        marker.pop("pid", None)
+        workflow._write(path, dict(marker, status=status, at_failure=run))
 
     try:
         _guard_lock(root)
@@ -572,11 +580,11 @@ def _run_batch(context):
             for path, video in list(pending.items()):
                 marker = _marker(root, path)
                 if not marker or marker["batch"] != batch or marker["status"] != "pending":
-                    raise workflow.StateError("missing or changed panel request")
+                    raise workflow.StateError(f"missing or changed panel request: {str(path)!r}")
                 try:
                     failure = _execute(root, video, context, marker)
                 except workflow.Damaged as exc:
-                    _blocked(root, exc)
+                    _blocked(root, reasons, [video], exc)
                     failure = "blocked"
                 if failure:
                     unsuccessful(path, video, marker, failure)
@@ -584,7 +592,7 @@ def _run_batch(context):
                     path.unlink()
                 del pending[path]
     except (OSError, workflow.StateError) as exc:
-        _blocked(root, exc)
+        _blocked(root, reasons, pending.values(), exc)
     finally:
         # Never replay an uncertain attempt. Leave runner evidence in place.
         for path, video in pending.items():

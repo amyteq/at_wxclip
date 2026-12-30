@@ -19,6 +19,7 @@ import time
 import urllib.error
 import urllib.request
 from contextlib import closing, contextmanager
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1639,7 +1640,7 @@ with (base/"events").open("a") as stream:
     print(Path(video).name, label, file=stream)
 Path(out,"result.txt").write_text(os.environ["WX_DLH_TITLE"]+"|"+os.environ["WX_DLH_AUTHOR"])
 deadline=time.monotonic()+15
-while (base/"hold").exists():
+while (base/"hold").exists() or (base/("hold-"+Path(video).name)).exists():
     if time.monotonic()>deadline: sys.exit(2)
     time.sleep(.01)
 (base/"done").touch()
@@ -1723,14 +1724,37 @@ def test_panel_workflow_replaced(dashboard, panel_config, tmp_path, batch, chang
     key = ids(dashboard)[1]
     record = finished(dashboard, key)
     assert record["manual"] == expected
-    marker = dashboard.workflows.videos[key].marker(root, "local")
-    revision = record["revision"] if change == "automatic" else None
-    assert workflow._read(marker)["revision"] == revision
+    assert record["status"] == ("success" if change in ("automatic", "missing") else "new")
     output = events.read_text() if events.exists() else ""
     assert output.count("b.mp4") == int(change == "automatic")
     (root / "active.json").unlink(missing_ok=True)
     assert main(["workflow", "local", str(video)]) == 0
     assert progress(dashboard, key)["manual"] is None
+    video.write_bytes(MP4_HEAD + b"another version")
+    fresh = ids(dashboard)[1]
+    assert progress(dashboard, fresh) == dict(status="new", steps=[], manual=None)
+    assert api(dashboard, DETAIL + fresh) == dict(logs=[], results=[])
+
+
+def test_panel_workflow_ticket(dashboard, panel_config, inline_worker):
+    [video] = clips(dashboard, "a.mp4")
+    [key] = ids(dashboard)
+    root = panel_config.with_suffix("")
+    path, state = snapshot(dashboard, video, "success")
+    pipe = state["pipelines"]["local"]
+    pipe.update(task="1" * 20, status="running")
+    workflow._write(path, state)
+    (root / "active.json").write_text("{")
+    assert submit(dashboard, [key])[0] == 202
+    pipe["status"] = "success"
+    workflow._write(path, state)
+    assert progress(dashboard, key)["manual"] == "blocked"
+    pipe["task"] = "2" * 20
+    workflow._write(path, state)
+    assert progress(dashboard, key)["manual"] is None
+    marker = dashboard.workflows.videos[key].marker(root, "local")
+    workflow._write(marker, dict(batch="a" * 32, status="failed", revision="b" * 64))
+    assert progress(dashboard, key)["manual"] == "failed"
 
 
 @pytest.mark.parametrize("change", ["different", "broken"])
@@ -1833,19 +1857,46 @@ dash.close()
     assert (root / "active.json").read_text() == "{" and len(events.read_text().splitlines()) == 2
 
 
-@pytest.mark.parametrize("failure", ["write", "spawn", "pipe"])
-def test_panel_workflow_restart_failure(dashboard, panel_config, tmp_path, monkeypatch, failure):
+@pytest.mark.parametrize(
+    "failure,prior",
+    [
+        ("write", None),
+        ("spawn", None),
+        ("pipe", None),
+        ("write", "blocked"),
+        ("pipe", "blocked"),
+        ("write", "failed"),
+        ("full", "blocked"),
+    ],
+)
+def test_panel_workflow_restart_failure(
+    dashboard, panel_config, tmp_path, monkeypatch, failure, prior
+):
     clips(dashboard, "a.mp4", "b.mp4")
     events = recorder(panel_config, tmp_path, "one")
     keys = ids(dashboard)
+    root = panel_config.with_suffix("")
+    if prior == "blocked":
+        root.mkdir()
+        active = root / "active.json"
+        active.write_text("{")
+        assert submit(dashboard, keys)[0] == 202
+        assert all(finished(dashboard, k)["manual"] == prior for k in keys)
+        active.unlink()
+    elif prior == "failed":
+        for key in keys:
+            path = dashboard.workflows.videos[key].marker(root, "local")
+            workflow._write(path, dict(batch="a" * 32, status=prior, revision=None))
     save = workflow._write
     calls = []
 
     def write(*args):
         calls.append("write")
-        if len(calls) == 2 and failure == "write":
+        if failure == "full" and len(calls) >= 2:
             raise OSError("private")
         save(*args)
+        if len(calls) == 2 and failure == "write":
+            raise OSError("private")
 
     popen = subprocess.Popen
     workers = []
@@ -1867,8 +1918,9 @@ def test_panel_workflow_restart_failure(dashboard, panel_config, tmp_path, monke
     for worker in workers:
         worker.wait(timeout=5)
     assert code == 503 and "private" not in str(body)
-    assert all(progress(dashboard, k)["manual"] is None for k in keys)
+    assert [progress(dashboard, k)["manual"] for k in keys] == [prior, prior]
     assert not events.exists()
+    monkeypatch.setattr(workflow, "_write", save)
     monkeypatch.setattr(subprocess, "Popen", popen)
     assert submit(dashboard, keys)[0] == 202
     assert finished(dashboard, keys[-1])["status"] == "success"
@@ -2039,6 +2091,42 @@ raise SystemExit(main(["workflow","local",sys.argv[1],"--force"]))
         assert proc.wait(timeout=10) == 0
 
 
+def test_panel_workflow_exit_during_cli(dashboard, panel_config, tmp_path, monkeypatch):
+    a, _ = clips(dashboard, "a.mp4", "b.mp4")
+    events = recorder(panel_config, tmp_path, "one")
+    x, y = ids(dashboard)
+    ready = tmp_path / "waiting"
+    popen = subprocess.Popen
+    workers = []
+
+    def start(argv, **kwargs):
+        workers.append(popen(worker_at_lock(argv, ready), **kwargs))
+        return workers[-1]
+
+    hold = tmp_path / "hold"
+    hold.touch()
+    second = tmp_path / "hold-b.mp4"
+    with cli_runner(a.parent, tmp_path):
+        try:
+            until(events.exists)
+            assert progress(dashboard, x)["status"] == "running"
+            with monkeypatch.context() as patch:
+                patch.setattr(subprocess, "Popen", start)
+                assert submit(dashboard, [x], "force")[0] == 202
+            until(ready.exists)
+            hold.rename(second)
+            until(lambda: progress(dashboard, y)["status"] == "running")
+            assert progress(dashboard, x)["manual"] == "pending"
+        finally:
+            for worker in workers:
+                worker.kill()
+                worker.wait(timeout=5)
+            second.unlink(missing_ok=True)
+    record = progress(dashboard, x)
+    assert record["status"] == "success" and record["manual"] == "blocked"
+    assert events.read_text().splitlines() == ["a.mp4 one", "b.mp4 one"]
+
+
 @pytest.mark.parametrize("first", ["panel", "cli"])
 def test_panel_workflow_overlap(dashboard, panel_config, tmp_path, first):
     video, _ = clips(dashboard, "a.mp4", "b.mp4")
@@ -2150,6 +2238,7 @@ def test_panel_workflow_readme():
     readme = (Path(__file__).parents[1] / "README.md").read_text(encoding="utf-8")
     section = readme.split("### 面板（浏览器里挑）")[1].split("\n##")[0]
     assert "compose.yaml" in section and "挂载配置目录" in section and "自定义步骤" in section
+    assert "/data/.config/wx-dlh" in section and "可写" in section
     assert "wx_dlh.dashboard_workflow" in section and "workflows/panel/" in section
     assert "WX_DLH_PROCESS_DIR" in section and "workflows/batches/blocked.log" in section
 
@@ -2208,6 +2297,7 @@ const page={
     assert.equal(url,"/api/workflow");
     posts++;
     assert.deepStrictEqual(JSON.parse(opts.body),{pipeline:"local",mode:"resume",videos:[keys[0]]});
+    if(posts===2)return response({accepted:true});
     await new Promise(r=>release=r);
     return {ok:false,status:409,json:async()=>({error:"刷新重选"})};
   }
@@ -2271,6 +2361,19 @@ const tick=()=>new Promise(r=>setImmediate(r));
     assert(text().includes("changed") && by("input")[0].checked);
     assert(button("收起") && text().includes(poison+"RESULT") && details===1);
   }
+  offline=true;
+  button("清空选择").click();await tick();
+  assert(!get("workflow-read").hidden && !by("input")[0].checked);
+  assert(text().includes(poison+" · 失败") && button("收起") && text().includes(poison+"RESULT"));
+  const again=by("input")[0];
+  again.checked=true;again.change();
+  await button("续跑").click();
+  assert(text().includes("已受理 1 个视频"));
+  await page.poll();
+  assert(!get("workflow-read").hidden && !by("input")[0].checked);
+  assert(button("收起") && text().includes(poison+"RESULT") && details===1);
+  assert(text().includes(poison+" · 失败"));
+  offline=false;
   assert.equal(by("img").length+by("script").length,0);
   button("收起").click();
   empty=true;
@@ -2339,6 +2442,28 @@ def inline_worker(monkeypatch):
         return SimpleNamespace(pid=os.getpid(), stdin=pipe(), wait=lambda: None)
 
     monkeypatch.setattr(subprocess, "Popen", launch)
+
+
+def test_panel_workflow_cleanup_stops_batch(
+    dashboard, panel_config, tmp_path, monkeypatch, inline_worker
+):
+    clips(dashboard, "a.mp4", "b.mp4", "c.mp4")
+    recorder(panel_config, tmp_path, "one")
+    keys = ids(dashboard)
+    calls = []
+
+    def step(argv, *args, **kwargs):
+        calls.append(Path(argv[2]).name)
+        if calls[-1] == "b.mp4":
+            raise workflow.summary_cli.CleanupError
+        return 0
+
+    monkeypatch.setattr(workflow.summary_cli, "run_step", step)
+    assert submit(dashboard, keys)[0] == 202
+    assert calls == ["a.mp4", "b.mp4"]
+    assert progress(dashboard, keys[0])["status"] == "success"
+    assert progress(dashboard, keys[1])["manual"] == "blocked"
+    assert progress(dashboard, keys[2]) == dict(status="new", steps=[], manual="blocked")
 
 
 def test_panel_workflow_rerun_missing_artifact(dashboard, panel_config, monkeypatch, inline_worker):
@@ -2479,7 +2604,7 @@ def test_panel_workflow_block_linked_storage(dashboard, panel_config, tmp_path):
     assert not events.exists() and not list(outside.iterdir())
 
 
-@pytest.mark.parametrize("problem", ["state", "log", "output"])
+@pytest.mark.parametrize("problem", ["state", "log", "output", "round"])
 def test_panel_workflow_damaged_video(dashboard, panel_config, tmp_path, problem):
     _, b, _ = clips(dashboard, "a.mp4", "b.mp4", "c.mp4")
     events = recorder(panel_config, tmp_path, "one")
@@ -2487,12 +2612,18 @@ def test_panel_workflow_damaged_video(dashboard, panel_config, tmp_path, problem
     pipe = data["pipelines"]["local"]
     if problem == "state":
         state.write_text("{")
+        expected = str(state)
+    elif problem == "round":
+        pipe["output_dir"] = str(Path(pipe["output_dir"]).parents[1] / "invalid" / b.stem)
+        workflow._write(state, data)
+        expected = repr(pipe["output_dir"])
     else:
         path = (
             state.parent / pipe["steps"][0]["log"] if problem == "log" else Path(pipe["output_dir"])
         )
         path.parent.mkdir(parents=True)
         path.symlink_to(tmp_path / "outside", target_is_directory=problem == "output")
+        expected = repr(str(path))
     original = state.read_bytes()
     x, y, z = ids(dashboard)
     assert submit(dashboard, [x, y, z])[0] == 202
@@ -2501,11 +2632,48 @@ def test_panel_workflow_damaged_video(dashboard, panel_config, tmp_path, problem
     assert progress(dashboard, y)["manual"] == "blocked"
     assert state.read_bytes() == original and not (tmp_path / "outside").exists()
     reason = workflow._read(panel_config.with_suffix("") / "batches/blocked.log")["reason"]
-    assert ("state.json" if problem == "state" else "link") in reason
+    assert b.name in reason and expected in reason
     assert reason not in str(progress(dashboard, y))
 
 
-@pytest.mark.parametrize("problem", ["linked", "active", "unwritable"])
+def test_panel_workflow_batch_reasons(dashboard, panel_config, tmp_path):
+    a, b, _ = clips(dashboard, "a.mp4", "b.mp4", "c.mp4")
+    events = recorder(panel_config, tmp_path, "one")
+    state, _ = snapshot(dashboard, a, "success")
+    state.write_text("{")
+    link = dashboard.settings.process_dir / workflow._digest(str(b))
+    link.parent.mkdir()
+    link.symlink_to(tmp_path / "outside", target_is_directory=True)
+    x, y, z = ids(dashboard)
+    assert submit(dashboard, [x, y, z])[0] == 202
+    assert finished(dashboard, z)["status"] == "success"
+    assert events.read_text().splitlines() == ["c.mp4 one"]
+    assert all(progress(dashboard, key)["manual"] == "blocked" for key in (x, y))
+    log = panel_config.with_suffix("") / "batches/blocked.log"
+    first, second = workflow._read(log)["reason"].splitlines()
+    assert a.name in first and str(state) in first and "invalid" in first
+    assert b.name in second and repr(str(link)) in second and "linked output" in second
+    assert submit(dashboard, [y])[0] == 202
+    assert finished(dashboard, y)["manual"] == "blocked"
+    assert workflow._read(log) == dict(reason=second)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Undecodable filename")
+@pytest.mark.parametrize("linked", [True, False])
+def test_panel_workflow_bad_output_name(dashboard, panel_config, tmp_path, inline_worker, linked):
+    clips(dashboard, "a.mp4")
+    output = tmp_path / "bad-\udcff"
+    if linked:
+        output.symlink_to(tmp_path / "outside", target_is_directory=True)
+    dashboard.workflows.settings = replace(dashboard.settings, process_dir=output)
+    [key] = ids(dashboard)
+    assert submit(dashboard, [key])[0] == 202
+    assert progress(dashboard, key)["manual"] == "blocked"
+    reason = workflow._read(panel_config.with_suffix("") / "batches/blocked.log")["reason"]
+    assert "a.mp4" in reason and repr(str(output)) in reason
+
+
+@pytest.mark.parametrize("problem", ["linked", "active", "unwritable", "marker"])
 def test_panel_workflow_block_reason(
     dashboard, panel_config, tmp_path, monkeypatch, inline_worker, problem
 ):
@@ -2519,7 +2687,20 @@ def test_panel_workflow_block_reason(
     elif problem == "active":
         root.mkdir()
         (root / "active.json").write_text("{")
-        expected = "active.json"
+        expected = repr(str(root / "active.json"))
+    elif problem == "marker":
+        state, _ = snapshot(dashboard, a, "success")
+        state.write_text("{")
+        write = workflow._write
+
+        def fail_once(path, data):
+            if data.get("status") == "blocked":
+                monkeypatch.setattr(workflow, "_write", write)
+                raise PermissionError(13, "private", str(path))
+            write(path, data)
+
+        monkeypatch.setattr(workflow, "_write", fail_once)
+        expected = str(state)
     else:
         mkdir = Path.mkdir
 
@@ -2536,6 +2717,7 @@ def test_panel_workflow_block_reason(
     assert all(progress(dashboard, key)["manual"] == "blocked" for key in keys)
     reason = workflow._read(root / "batches/blocked.log")["reason"]
     assert expected in reason and reason not in str(body)
+    assert reason.count("a.mp4") == reason.count("b.mp4") == 1
     for query in [PROGRESS + ",".join(keys), DETAIL + keys[0]]:
         response = offline_get(dashboard, query)[2]
         assert expected.encode() not in response and str(tmp_path).encode() not in response
