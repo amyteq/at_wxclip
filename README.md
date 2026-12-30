@@ -244,7 +244,7 @@ wx-dlh process downloads/xxx.mp4 --no-summary # 只到文字，不调模型、�
 processed/xxx/
 ├── shots.json              # 选了哪几帧、为什么选、当时的场景分
 ├── shot-001-t0.00s.jpg …   # 关键帧截屏
-├── text.txt                # 去重后的文字，喂给模型的就是它
+├── text.txt                # 去重后的 OCR 文字
 ├── text.json               # 每张截屏各读出什么，原始输出也留着
 └── summary.md              # 总结、模型和截图数，非默认服务另列服务名和 token 用量
 ```
@@ -261,7 +261,7 @@ wx-dlh summarize <目录> --dry-run      # 把请求体打出来看，不发请�
 
 **截屏**时，`wx-dlh shots` 默认在第 0、1、2 秒各截一张，跳过超出画面范围的时刻（片长未知时片头只截第 0 秒）。片头截图计入 `--max-shots` 上限（默认 12 张）。接着按 ffmpeg 的场景分数挑选后续变化最大的画面，检测结果（含首帧）少于 `--min-shots` 时则在片头之后均匀取帧。如果只选到了片头，第 2 秒之后还有可截的画面且张数未达上限，程序会再截一张。优先选场景切换处，没有合适的切换点就取剩余画面的中点。指定 `--every` 则只按固定间隔截屏，不受张数上限限制。音频可能比画面长，因此程序会用 ffprobe 探测视频末帧，把截图时间限制在末帧及以前。`shots.json` 仍记录文件总时长。若视频流时长未知、探测失败、超时或读满 512 个包，就沿用原来的片长规则。此时仍可能截不到画面，命令会报错退出。
 
-**文字提取先走 OCR 这条路**：视频号下载下来没有字幕流（字幕是烧进画面的），而实测样本本身就是一张文字卡片 —— 内容全在画面上，没有旁白。截屏已经有了，OCR 只是每张多调一次 `tesseract`，不下模型、不加 Python 依赖。同一张卡片跨帧重复的行会按相似度合并，但**数字不同就不算重复**（宁可留一条近似重复，也不能把金额、版本号删掉）。语音转写是记在册上的下一条路，`text.json` 里的 `source` 字段就是留给它区分的。
+**文字提取先走 OCR 这条路**：视频号下载下来没有字幕流（字幕是烧进画面的），而实测样本本身就是一张文字卡片 —— 内容全在画面上，没有旁白。截屏已经有了，OCR 只是每张多调一次 `tesseract`，不下模型、不加 Python 依赖。同一张卡片跨帧重复的行会按相似度合并，但**数字不同就不算重复**（宁可留一条近似重复，也不能把金额、版本号删掉）。语音转写单独保存在 `transcript.txt` 和 `transcript.json`，不改 OCR 结果。
 
 ```bash
 # 缺中文语言包时 extract --check 会把两种装法都告诉你
@@ -269,9 +269,57 @@ sudo pacman -S tesseract-data-chi_sim tesseract-data-eng     # Arch
 wx-dlh extract <目录> --tessdata-dir ~/.local/share/tessdata # 不用 root 的那条路
 ```
 
+#### 本地语音转写（可选）
+
+对一条已能播放的本地视频运行 `wx-dlh transcribe VIDEO [--out DIR] [--redo]`。只做转写，不截屏、不做 OCR、不生成摘要。装好程序和模型后可离线使用，声音和文字都留在本机。跳过这步时，其他命令照常使用，无需安装转写工具或增加 Python 依赖。
+
+在一台 16 GB 的 M5 Mac 上比较了三条视频，包括普通话口播和带背景音乐的片段。SenseVoice 更快，快速口播漏字较多。whisper.cpp 1.9.6 的 large-v3-turbo 自动语言模式在中英混说时比固定中文少漏英文，术语命中也多于 SenseVoice。术语命中是间接指标，没有人工标准答案。这台 Mac 每秒约处理 11 秒音频，峰值内存约 1 GB，其他平台未测。默认用 `whisper-cli`，自动识别语言（`auto`），4 线程。语音活动检测（VAD）始终开启，在 46 段无语音或接近无语音的样本中，出字的片段从 46 段降到 3 段。
+
+**安装工具**。macOS 用 `brew install whisper.cpp`，Arch 用 `pacman -S whisper-cpp`。若缺少 `ffmpeg` 或 `ffprobe`，分别用 `brew install ffmpeg` 或 `pacman -S ffmpeg`。1.9.6 发布页没有现成的 Windows 程序，Windows 未测试。
+
+**准备模型**。在自选的空目录手动下载主模型（约 547 MiB）和 VAD 模型（约 0.9 MiB）。程序不会自动下载。另请为临时的单声道 16 kHz PCM WAV 每分钟留约 1.9 MB 空间。
+
+```sh
+curl -fLO https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin
+curl -fLO https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v5.1.2.bin
+shasum -a 256 ggml-large-v3-turbo-q5_0.bin ggml-silero-v5.1.2.bin
+```
+
+Arch 也可用 `sha256sum` 核对这两个文件。逐项对照下面的 SHA-256，任一不符就停下。
+
+```text
+394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2  ggml-large-v3-turbo-q5_0.bin
+29940d98d42b91fbd05ce489f3ecf7c72f0a42f027e4875919a28fb4c04ea2cf  ggml-silero-v5.1.2.bin
+```
+
+两项都匹配后，在模型目录执行以下命令。单独运行时也可把这两个绝对路径写到当前目录的 `.env`，进程环境优先。流水线只用进程导出的绝对路径。
+
+```sh
+export WX_DLH_WHISPER_MODEL="$PWD/ggml-large-v3-turbo-q5_0.bin"
+export WX_DLH_WHISPER_VAD_MODEL="$PWD/ggml-silero-v5.1.2.bin"
+```
+
+回到视频所在项目目录，按需执行：
+
+```sh
+wx-dlh transcribe downloads/xxx.mp4
+wx-dlh transcribe downloads/xxx.mp4 --out processed --redo
+wx-dlh summarize downloads/xxx.mp4 --dry-run
+```
+
+`--out` 指定产物根目录，默认取 `WX_DLH_PROCESS_DIR` 或 `processed`。在其下的 `xxx/` 中，`transcript.txt` 每段一行，带毫秒起止时间，如 `[00:00:01.250 --> 00:00:03.500] 文字`。`transcript.json` 记录版本、输入指纹、请求和检测语言、语音判定及过滤后的分段。超过面板单文件上限 256 KiB 的文件仍保留本地全文，面板不显示。
+
+无音轨时只需用 ffprobe 探测。对于有音轨的视频，程序按句比较字母和数字，忽略大小写与标点，连续重复至少三次就整组移除。剩下少于 16 个字母或数字（包括汉字）和无音轨一样，写入“没有识别到语音”和空分段，视为成功。这套规则能减少音乐误报，也可能漏掉真实极短句或滤掉正常重复，不能完全区分人声和音乐。
+
+复用要求两份文件完整、时间和文字一致，且视频和两个模型的规范绝对路径、大小、纳秒修改时间、请求语言和过滤规则版本匹配。同名视频不能互用。原位换过内容而大小和修改时间均未变时，用 `--redo` 重做转写，流水线用 `--force` 开新一轮。请勿同时手动写同一目录。单写者下每份文件单独替换，第二份发布失败会回滚。两次替换之间的瞬时读取、断电和强杀不在保证范围内。FFmpeg 和 whisper-cli 各限时 600 秒，流水线的整步超时若先到则提前停止。Linux 和 macOS 上只清理没有自行脱离进程组的前台子树。
+
 #### 总结
 
-`wx-dlh summarize` 和 `wx-dlh process` 每次只用一个服务。实际调用会发送提示词、视频基本信息、去重后的 OCR 文字、所选截图和时标，不发送视频。**即使用本机 CLI，所选文字和图片也会发送给服务商。** 只想在本地截屏和提取文字时，用 `process --no-summary` 跳过模型配置、登录检查和总结。
+自选一个服务生成摘要时，`wx-dlh summarize` 和 `wx-dlh process` 会发送提示词、视频基本信息、去重后的 OCR 文字、有效的语音转写文字、所选截图和时标，不发送视频、音频或转写 JSON。**订阅 CLI 也会把这些资料交给所选服务，可能计费或消耗额度。** 只想在本地截屏和提取文字时，用 `process --no-summary` 跳过转写读取、模型配置、登录检查和总结。
+
+`summarize` 可指定视频或已有 `shots.json` 的目录。它和 `process` 即使加 `--redo` 也不会启动转写。`summarize`、`process` 和流水线只读同目录中与视频匹配的转写，都需沿用转写时的两个模型变量。缺少任一变量就按没有转写处理，流水线可能再次生成摘要并收费。
+
+`summarize --text FILE` 只读指定文字。缺少转写、转写无效或没有语音时，OCR 文字保持原格式和长度。有语音时，画面 OCR 和语音正文分栏，各取前 6,000 个字符（含内部换行），合计最多 12,000 个，不互借额度。十分钟口播约 4,500 字。此时即使 OCR 为空，`--max-images 0` 也能生成摘要，但空 OCR 仍会让 `extract` 和 `process` 退出 1。
 
 先在仓库根目录用公开文字样本预览。下面的模型名是占位值，实际调用前请换成账户可用的模型。预览无需密钥或登录，不调用模型，也不写 `summary.md`。API 预览显示请求体，订阅预览显示服务、模型、标准输入和附图数量。图片数据会隐藏，文字仍可见，请勿公开私人资料的预览。
 
@@ -282,7 +330,7 @@ wx-dlh summarize --provider claude-cli --model your-claude-model --text evals/su
 wx-dlh summarize --provider codex-cli --model your-codex-model --text evals/summarize/m0-mac-duo/text.txt --dry-run
 ```
 
-下面的命令会实际调用所选接口。确认基址和费用后再运行。它发送提示词、基本信息和去重文字，不附图。
+下面的命令会实际调用所选接口。确认基址和费用后再运行。它发送提示词、基本信息、去重文字和有效语音转写文字，不附图。
 
 ```bash
 wx-dlh process downloads/xxx.mp4 --provider openai --model your-openai-model --max-images 0
@@ -349,7 +397,32 @@ wx-dlh workflow local downloads/clip.mp4 --force
 
 首次预览会按顺序列出 `frames ocr`。预览只读快照，不锁定、不写文件、不启动程序。视频和产物目录的路径都要能用 UTF-8 表示。正式运行会等锁并重新读取进度。目标按给定顺序处理，同一路径只取第一次。目录按文件名排序，只取第一层的普通 MP4 文件，扩展名不分大小写，跳过链接和残片。
 
-流水线和步骤名只用英文字母、数字、下划线和连字符，同一条流水线内步骤名不能重复。每步在 `uses` 和 `run` 中选一项。内置步骤有 `shots`、`extract`、`summarize`、`obsidian`、`ds8t`，共用本轮产物，单独写 `summarize` 也会补齐截图和 OCR。**摘要可能把提示词、视频基本信息、OCR 文字和所选截图及时标发给服务商，消耗订阅额度或产生费用。** 先核对前文的服务设置和费用。子进程从程序目录启动，模型设置请通过进程环境提供。
+流水线和步骤名只用英文字母、数字、下划线和连字符，同一条流水线内步骤名不能重复。每步在 `uses` 和 `run` 中选一项。内置步骤有 `shots`、`extract`、`transcribe`、`summarize`、`obsidian`、`ds8t`，共用本轮产物，单独写 `summarize` 也会补齐截图和 OCR。**转写在本地完成。摘要会把提示词、视频基本信息、OCR 文字、有效语音转写文字和所选截图及时标发给所选服务，订阅 CLI 也一样，可能计费或消耗额度。** 先核对前文的服务设置和费用。子进程从程序目录启动，模型设置请通过进程环境提供。
+
+要在摘要前加入本地语音转写，可把下面这段追加到同一份配置。这个示例只手动运行，先导出上文两项模型路径和所选摘要服务的设置。空 OCR 会让 `extract` 退出 1，如需继续可在该步加 `continue_on_error = true`，这一步仍计失败。
+
+~~~toml
+[pipelines.speech]
+on = []
+
+[[pipelines.speech.steps]]
+name = "frames"
+uses = "shots"
+
+[[pipelines.speech.steps]]
+name = "ocr"
+uses = "extract"
+
+[[pipelines.speech.steps]]
+name = "voice"
+uses = "transcribe"
+
+[[pipelines.speech.steps]]
+name = "summary"
+uses = "summarize"
+~~~
+
+用 `wx-dlh workflow speech downloads/clip.mp4 --dry-run` 预览，确认发送范围和费用后去掉 `--dry-run` 执行。单独的 `transcribe` 步骤无需截图和 OCR，缺项时可单独运行 `wx-dlh transcribe VIDEO` 查看安装提示。摘要只复用本轮目录的有效转写。即使只配置了 `summarize`，新增、更换或移走有效转写也会使摘要及后续步骤重跑，完整的无语音结果也计入复用判断。
 
 自定义步骤可写成 `run = ["/opt/my-tools/report", "--file={video}", "{out}"]`。第一项是机主信任的固定前台程序，其余每项是一个参数。`{video}` 和 `{out}` 分别替换为视频和本轮产物目录的绝对路径，只替换一次。标题、作者放在子进程环境变量 `WX_DLH_TITLE` 和 `WX_DLH_AUTHOR` 里，手动续跑和 `--force` 沿用该流水线为同一视频版本记录的标题和作者。没有记录时为空。程序直接启动，拒绝 shell、`env`、`busybox` 和批处理文件。不支持后台脱离或自行并发的命令。自定义程序能读取本机文件和环境，请先检查它是否外发数据或收费。
 
