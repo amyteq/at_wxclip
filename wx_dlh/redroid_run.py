@@ -741,7 +741,7 @@ class Screen:
         try:
             pictures = redroid.read_bar(g[1618 * WIDTH : 1643 * WIDTH]) is not None
         except redroid.Stop:
-            pictures = True
+            pictures = False
         return None, pictures
 
 

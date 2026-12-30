@@ -3219,16 +3219,8 @@ def test_run_suspect_bar_with_original(replay, capsys, suspect_bar, prior_only):
         assert report["reasons"] == {"order_unconfirmed": 1}
 
 
-@pytest.mark.parametrize("preload", ["hole", "long"])
-@pytest.mark.parametrize("broken", [True, False], ids=["unsupported", "readable"])
-def test_run_bad_page_with_preload(replay, capsys, preload, broken):
+def preload_video(replay, preload):
     t = replay.t
-    pages = [t.picture(i) for i in (1, 2, 3)]
-    picture_scores(t, (1, 2, 3) * 40)
-    if broken:
-        pages[2].write_bytes(b"RIFF")
-    for page in pages:
-        stamp(page, OPENED + 100)
     if preload == "hole":
         t.add()
         t.hole = len(clip()) - 2
@@ -3241,6 +3233,65 @@ def test_run_bad_page_with_preload(replay, capsys, preload, broken):
                 os.truncate(source, source.stat().st_size + 1)
 
         replay.before = grow
+
+
+@pytest.mark.parametrize(
+    "state,check",
+    [(state, check) for state in ("hole", "long") for check in ("observe", "before", "after")]
+    + [("pictures", "observe")],
+)
+def test_run_player_bar(replay, capsys, state, check):
+    preload_video(replay, "long" if state == "long" else "hole")
+    strip = bar(4, 1) if state == "pictures" else unreadable_bar()
+    # The first player screen confirms arrival, then come three observations.
+    index, scans, saves = {"observe": (4, 2, 0), "before": (5, 3, 0), "after": (6, 5, 1)}[check]
+    screen = replay.screen
+    shown = []
+
+    def frame():
+        pixels = screen()
+        if replay.page == PLAYER and replay.reads[PLAYER] == index:
+            shown.append((len(replay.scans), len(replay.saves)))
+            return pixels[: 1618 * 1168] + strip + pixels[1643 * 1168 :]
+        return pixels
+
+    def finish(action):
+        if replay.page == PLAYER and BACK in replay.inputs:
+            replay.t.hole = None
+
+    replay.screen = frame
+    replay.on_input = finish
+    report = batch(replay, capsys)
+    assert shown == [(scans, saves)]
+    [row] = rows()
+    assert report["bottom"] and report["seen"] == 1
+    assert not list(Path("process").glob("*"))
+    assert row["attempts"] == row["night_count"] == (2 if state == "hole" else 1)
+    if state == "hole":
+        assert replay.saves == [(3, "video", "hole")] * 2 + [(0, "video", None)]
+        assert report["saved"] == len(logs()) == 1
+        [video] = Path("download").glob("*.mp4")
+        assert video.read_bytes() == clip()
+        return
+    assert not logs() and not list(Path("download").glob("*"))
+    if state == "long":
+        assert (row["status"], row["kind"], row["reason"]) == ("skipped", "video", "possible_long")
+        assert row["duration_s"] == 2460
+    else:
+        assert report["failed"] == 1 and row["reason"] == "hole"
+
+
+@pytest.mark.parametrize("preload", ["hole", "long"])
+@pytest.mark.parametrize("broken", [True, False], ids=["unsupported", "readable"])
+def test_run_bad_page_with_preload(replay, capsys, preload, broken):
+    t = replay.t
+    pages = [t.picture(i) for i in (1, 2, 3)]
+    picture_scores(t, (1, 2, 3) * 40)
+    if broken:
+        pages[2].write_bytes(b"RIFF")
+    for page in pages:
+        stamp(page, OPENED + 100)
+    preload_video(replay, preload)
     report = batch(replay, capsys)
     assert report["bottom"] and report["failed"] == 1 and not logs()
     assert report["reasons"] == {"order_unconfirmed": 1}
@@ -4748,6 +4799,8 @@ def test_run_month_review_guide(run_guide):
 def test_run_timeout_guide(run_guide):
     terms = ("`timeout`", "限时", "下次运行", "重试")
     assert any(all(term in line for term in terms) for line in run_guide.splitlines())
+    waits = ("Tesseract", "标题或作者", "超时一次", "stale_screen", "首页或会话", "同一命令")
+    assert any(all(term in line for term in waits) for line in run_guide.splitlines())
 
 
 @pytest.mark.parametrize(
@@ -4756,7 +4809,16 @@ def test_run_timeout_guide(run_guide):
         ("conflict", ("downloads/", "processed/", ".mp4", "同名目录", "一起移走")),
         (
             "unsupported",
-            ("哪张原图", "微信自行管理缓存", "第 9 节", "redroid-save", "size", "hole", "no_match"),
+            (
+                "哪张原图",
+                "微信自行管理缓存",
+                "第 9 节",
+                "redroid-save",
+                "size",
+                "hole",
+                "no_match",
+                "order_unconfirmed",
+            ),
         ),
     ],
 )
