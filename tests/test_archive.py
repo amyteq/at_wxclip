@@ -997,6 +997,9 @@ FAILURES = [
     ("ssh:Could not resolve name fake-1 as address: failure", 20, "host unreachable"),
     ("ssh:connect_to fake-1: unknown host (failure)", 20, "host unreachable"),
     ("ssh:fake-1: unknown host. (failure)", 20, "host unreachable"),
+    ("ssh:rsync: unknown host. (failure)", 20, "host unreachable"),
+    (f"rsync:255:rsync: unknown host. (failure)\n{CLOSED}", 20, "host unreachable"),
+    ("ssh:rsync-nas: unknown host. (failure)", 20, "host unreachable"),
     ("ssh:No route to host", 20, "host unreachable"),
     ("ssh:Connection refused", 20, "host unreachable"),
     ("ssh:Host is down", 20, "host unreachable"),
@@ -1007,6 +1010,14 @@ FAILURES = [
     ("ssh:Permission denied (password)", 21, "authentication refused"),
     ("ssh:Permission denied (keyboard-interactive)", 21, "authentication refused"),
     (f"rsync:12:Permission denied (publickey)\n{CLOSED}", 21, "authentication refused"),
+    *(
+        (mode, 21, "authentication refused")
+        for login in ("rsync", "rsync-backup", "rsyncuser", "alice")
+        for mode in (
+            f"ssh:{login}@fake-1: Permission denied (publickey,password).",
+            f"rsync:255:{login}@fake-1: Permission denied (publickey,password).\n{CLOSED}",
+        )
+    ),
     ("missing", 22, "target directory missing"),
     (f"rsync:11:rsync: [receiver] No space left on device (28)\n{PIPE}", 23, "disk full"),
     ("interrupt", 24, "connection lost"),
@@ -1037,6 +1048,10 @@ FAILURES = [
     (f"rsync:12:Permission denied, please try again.\n{CLOSED}", 28, "transfer failed"),
     ("rsync:12:rsync: Permission denied (publickey)", 28, "transfer failed"),
     ("rsync:12:rsync error: Connection refused", 28, "transfer failed"),
+    ("rsync:12:rsync error: Broken pipe", 28, "transfer failed"),
+    ("rsync:12:rsync warning: Broken pipe", 28, "transfer failed"),
+    ("rsync:12:rsync(123): error: Broken pipe", 28, "transfer failed"),
+    ("rsync:12:rsync[123] (sender) Broken pipe", 28, "transfer failed"),
     ("ssh:Host key verification failed.", 28, "transfer failed"),
     ("ssh:Connection to fake-1 closed.", 28, "transfer failed"),
     ("ssh:Connection corrupted", 28, "transfer failed"),

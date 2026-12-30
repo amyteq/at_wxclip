@@ -87,7 +87,9 @@ def _run(argv):
     if result.returncode:
         rsync_code = result.returncode if argv[0] == "rsync" else None
         error = result.stderr.lower()
-        ssh = b"\n".join(line for line in error.splitlines() if not line.startswith(b"rsync"))
+        # SSH reports "rsync: unknown host. (...)" when the host itself is named rsync.
+        rsync_prefix = rb"rsync(?!: unknown host\. \()(?:\[\d+\])?[ :(]"
+        ssh = b"\n".join(line for line in error.splitlines() if not re.match(rsync_prefix, line))
         if re.search(rb"permission denied \([a-z]", ssh):
             raise TransferError(21)
         if rsync_code in (30, 35) or re.search(rb"\b(?:timed out|timeout)\b", error):
