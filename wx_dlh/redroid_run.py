@@ -66,6 +66,10 @@ class Stop(Exception):
     """Only fixed, local reason codes may reach the report."""
 
 
+class Dimmed(Stop):
+    """An unknown layer must not be retried as a page transition."""
+
+
 class Takeover(Exception):
     pass
 
@@ -398,13 +402,13 @@ SHEET = bytes(int(abs(v - 247) <= 2) for v in range(256))
 
 
 def arrow(gray):
-    """Contrast of the back arrow, a 14x28 chevron. A panel or a dimmed page hides it."""
+    """Mean brightness on and beside the 14x28 back arrow."""
     ink = off = 0
     for i in range(26):
         x = 38 - i if i < 13 else 12 + i
         ink += gray[(67 + i) * WIDTH + x]
         off += gray[(67 + i) * WIDTH + x - 12] + gray[(67 + i) * WIDTH + x + 12]
-    return (ink - off / 2) / 26
+    return ink / 26, off / 52
 
 
 def fraction(gray, mask, *box):
@@ -768,7 +772,11 @@ class Screen:
 
     def player(self):
         g = self.gray
-        require(arrow(g) >= 20)
+        ink, beside = arrow(g)
+        # The undimmed arrow is white at 45% opacity.
+        if ink - 0.55 * beside < 100:
+            raise Dimmed("unexpected_page")
+        require(ink - beside >= 20)
         if (
             sum(g[100 * WIDTH : 1700 * WIDTH]) <= 3 * 1600 * WIDTH
             and fraction(g, DARK, 539, 276, 90, 91) > 0.65
@@ -991,6 +999,8 @@ class Tablet:
             try:
                 screen = self.screen(page)
                 return screen, look(screen)
+            except Dimmed:
+                raise
             except Stop as exc:
                 if str(exc) not in SETTLING or time.monotonic() - start > limit:
                     raise
@@ -1130,12 +1140,15 @@ class Tablet:
 
     def poll_clipboard(self, before):
         deadline = time.monotonic() + 5
+        old_link = copied(before)["share_link"]
         while time.monotonic() < deadline:
             data = self.clipboard()
             if data is None:
                 return redroid.share(reason="denied")
             if data != before:
-                return copied(data)
+                result = copied(data)
+                if not old_link or result["share_link"] != old_link:
+                    return result
             self.wait(0.5)
         return redroid.share(reason="stale")
 
@@ -1153,27 +1166,35 @@ class Tablet:
                 return redroid.share(reason="icon")
             raise
 
-        def settled(s):
-            sheet = s.share_sheet()
-            require(sheet == opening or time.monotonic() >= deadline)
-            return sheet
-
-        opening, deadline = True, time.monotonic() + 4
-        screen, sheet = self.arrive(PLAYER, settled)
-        if not sheet:
-            return redroid.share(reason="menu")
-        target = screen.copy_target()
-        if target:
-            self.send(PLAYER, screen, "tap", *target)
-            progress.save_after = time.monotonic() + 10
-            opening, deadline = False, time.monotonic() + 4
-            result = self.poll_clipboard(before)
-            screen, sheet = self.arrive(PLAYER, settled)
+        deadline = time.monotonic() + 10
+        result = redroid.share(reason="menu")
+        for opening in (True, False):
+            while True:
+                left = deadline - time.monotonic()
+                screen, sheet = self.arrive(PLAYER, Screen.share_sheet, left)
+                if sheet == opening or time.monotonic() >= deadline:
+                    break
+                self.wait(1)
             if not sheet:
                 return result
-        self.send(PLAYER, screen, "keyevent", "BACK")
+            for attempt in range(2):
+                try:
+                    target = screen.copy_target() if opening else None
+                    action = ("tap", *target) if target else ("keyevent", "BACK")
+                    self.send(PLAYER, screen, *action)
+                    break
+                except Stop as exc:
+                    if attempt or str(exc) != "stale_screen":
+                        raise
+                    screen = self.screen(PLAYER)
+                    if not screen.share_sheet():
+                        return result
+            if not target:
+                break
+            deadline = progress.save_after = time.monotonic() + 10
+            result = self.poll_clipboard(before)
         self.arrive(PLAYER, lambda s: require(not s.share_sheet()))
-        return redroid.share(reason="stale" if target else "menu")
+        return redroid.share(reason="menu" if opening else "stale")
 
     def before_publish(self):
         self.check()
@@ -1182,7 +1203,8 @@ class Tablet:
         self.time_left()
 
     def back(self):
-        self.send(PLAYER, self.screen(PLAYER), "keyevent", "BACK")
+        screen, _, _ = self.player()
+        self.send(PLAYER, screen, "keyevent", "BACK")
 
 
 class Progress:
@@ -1302,8 +1324,6 @@ def playback(tablet, progress, reopened):
     args = tablet.args
     for offset in (10, 20, 30):
         due = start + offset
-        if offset == 30:
-            due = max(due, progress.save_after)
         tablet.wait(max(0, min(progress.left(), due - time.monotonic())))
         if progress.left() <= 0:
             return outcome("failed", "timeout")
@@ -1317,8 +1337,9 @@ def playback(tablet, progress, reopened):
                 "skipped", "possible_long", kind="video", duration_s=seconds, review="possible_long"
             )
 
-    if result := long(progress.growing()):
-        return result
+    delay = min(progress.left(), progress.save_after - time.monotonic())
+    if delay > 0:
+        tablet.wait(delay)
     limited = Counter()
     args.recent_only = True
     tries = 0
@@ -1328,6 +1349,9 @@ def playback(tablet, progress, reopened):
         tablet.check()
         _, before, pictures = tablet.player()
         progress.pictures |= pictures
+        # The clipboard overlay can hide the picture bar during the third scan.
+        if not tries and (skipped := long(progress.growing())):
+            return skipped
         tablet.time_left()
         began = time.monotonic()
         code, result = redroid.save_result(args)

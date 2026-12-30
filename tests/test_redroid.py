@@ -2562,13 +2562,14 @@ def player_icons(data, icon, shift):
         paint(data, (left + 10, 1701 - shift, 10, 7, 205))  # Count below the icon.
         if shape == "missing" or (icon == "no_like" and left == 907):
             continue
+        color = 132 if icon == "colored_like" and left == 907 else 205
         points = shapes.get(shape, shapes["share"])
         for (x, y), (u, v) in zip(points[:-1], points[1:], strict=True):
             n = max(abs(u - x), abs(v - y))
             for step in range(n + 1):
                 dx = round(x + (u - x) * step / n)
                 dy = round(y + (v - y) * step / n)
-                paint(data, (left + dx, 1662 - shift + dy, 1, 1, 205))
+                paint(data, (left + dx, 1662 - shift + dy, 1, 1, color))
     if icon == "merged":
         paint(data, (935, 1676, 48, 1, 205))
 
@@ -2679,6 +2680,7 @@ class Replay:
         self.icon_shift = 0
         self.icon = ""
         self.sheet = False
+        self.dimming = 0.6
         self.clips = [parcel("secret"), parcel(LINK)]
         self.clip_reads = []
         self.copy_times = []
@@ -2734,8 +2736,9 @@ class Replay:
             shade = 0 if self.notice else self.background
             data[:] = bytes([shade]) * len(data)
             # A local shadow keeps the white arrow visible even on a white frame.
-            paint(data, (10, 52, 50, 55, shade * 4 // 5))
-            chevron(data, 255)
+            beside = shade * 4 // 5
+            paint(data, (10, 52, 50, 55, beside))
+            chevron(data, round(0.45 * 255 + 0.55 * beside))
             if self.notice:
                 paint(data, (540, 277, 87, 88, 145), (430, 436, 310, 22, 110))
             else:
@@ -2747,7 +2750,9 @@ class Replay:
                     for x in (921, 988, 1057, 1125):
                         paint(data, (x - 2, 1668 - self.icon_shift, 4, 25, 204 + shade // 5))
                 if self.sheet:
-                    paint(data, (0, 0, 1168, 1258, 40), (0, 1258, 1168, 522, 247))
+                    data = data.translate(bytes(round(v * (1 - self.dimming)) for v in range(256)))
+                    top = 1340 if p == "height" else 1258
+                    paint(data, (0, top, 1168, 1780 - top, 247))
                     x, y = (400, 1455) if p == "moved" else (830, 1605)
                     paint(data, (530, 1722, 108, 25, 25), (x, y, 72, 15, 32))
                     if p == "no_strip":
@@ -2835,8 +2840,6 @@ class Replay:
                     if self.sheet:
                         self.copy_times.append(self.t.now)
                         self.sheet = self.problem == "stuck"
-                        if self.problem == "after_copy":
-                            self.problem = "overlay"
                     else:
                         self.sheet = self.problem != "no_sheet"
                         if self.problem == "other_activity":
@@ -2908,6 +2911,8 @@ def replay(tablet, monkeypatch):
 
     def record_save(args):
         start = tablet.now
+        if ui.copy_times:
+            assert start >= ui.copy_times[-1] + 10
         code, result = save(args)
         if hasattr(args, "before_publish"):
             ui.saves.append((code, result["kind"], result["reason"]))
@@ -2955,7 +2960,7 @@ def test_run_share(replay, capsys, case):
     if case == "higher":
         replay.icon_shift = 18
     if case == "timestamp":
-        replay.clips = [parcel(LINK), parcel(LINK), parcel(LINK, stamp=2)]
+        replay.clips = [parcel(LINK + "2"), parcel(LINK + "2", stamp=2), parcel(LINK)]
     if case == "text_links":
         replay.clips[-1] = parcel(LINK, text_links=LINK)
     if case == "moved":
@@ -3022,12 +3027,13 @@ INVALID_CLIPS = {
     [
         *(
             (case, "icon", [])
-            for case in ("heart", "like", "missing", "no_like", "merged", "bright")
+            for case in ("heart", "like", "missing", "no_like", "colored_like", "merged", "bright")
         ),
         *((case, "denied", []) for case in ("error", "exception", "malformed")),
         ("no_sheet", "menu", [SHARE]),
         *((case, "menu", [SHARE, BACK]) for case in ("absent", "two", "split", "far")),
         ("stale", "stale", [SHARE, COPY]),
+        ("same_link", "stale", [SHARE, COPY]),
         ("stuck", "stale", [SHARE, COPY, BACK]),
         ("empty", "empty", [SHARE, COPY]),
         ("refused", "denied", [SHARE, COPY]),
@@ -3046,6 +3052,8 @@ def test_run_share_refusal(replay, capsys, case, reason, actions):
         ]
     elif case == "stale":
         replay.clips = [parcel(LINK)]
+    elif case == "same_link":
+        replay.clips = [parcel(LINK), parcel(LINK, text_links=LINK)]
     elif case in ("empty", "refused"):
         replay.clips[-1] = parcel() if case == "empty" else None
     elif reason == "format":
@@ -3054,7 +3062,9 @@ def test_run_share_refusal(replay, capsys, case, reason, actions):
     assert replay.inputs == ROUTE + ["tap 295 552", *actions, BACK] + [SWIPE] * 3
     assert report["saved"] == 1 and report["links"] == {reason: 1}
     assert next(Path("download").glob("*.mp4")).read_bytes() == clip()
-    if case == "stale":
+    if case in ("no_sheet", "stuck"):
+        assert replay.scans[1] - replay.scans[0] == (11 if case == "no_sheet" else 13)
+    if case in ("stale", "same_link"):
         assert 4 <= replay.clip_reads[-1] - replay.clip_reads[0] <= 7
     else:
         assert len(replay.clip_reads) == (2 if reason == "icon" or COPY in actions else 1)
@@ -3063,16 +3073,165 @@ def test_run_share_refusal(replay, capsys, case, reason, actions):
         assert "weixin" not in json.dumps(entry) and "secret" not in json.dumps(entry)
 
 
-@pytest.mark.parametrize("case", ["no_strip", "no_cancel", "other_activity", "after_copy"])
-def test_run_share_unknown(replay, capsys, case):
-    replay.icon, replay.problem = "share", case
+@pytest.mark.parametrize("dimming", [0.6, 0.3])
+@pytest.mark.parametrize("shade", [20, 210])
+@pytest.mark.parametrize(
+    "case",
+    ["height", "no_strip", "no_cancel", "after_copy", "after_back"]
+    + ["observe", "save", "publish", "back"],
+)
+def test_run_share_unknown(replay, capsys, case, shade, dimming):
+    replay.icon, replay.dimming = "share", dimming
+    replay.problem = "absent" if case == "after_back" else case
     replay.t.add()
-    stop = "foreground" if case == "other_activity" else "unexpected_page"
-    assert batch(replay, capsys, code=1)["stop"] == stop
-    assert replay.inputs == ROUTE + ["tap 295 552", SHARE] + (
-        [COPY] if case == "after_copy" else []
-    )
+    panels = []
+
+    def cover(command):
+        if command != "screencap -p" or replay.page != PLAYER or SHARE not in replay.inputs:
+            return
+        replay.background = shade
+        if {
+            "after_copy": replay.copy_times,
+            "after_back": BACK in replay.inputs,
+            "observe": len(replay.scans) == 2,
+            "save": len(replay.scans) == 3,
+            "publish": replay.t.compared,
+            "back": replay.saves,
+        }.get(case, True):
+            panels.append(replay.t.now)
+            replay.sheet = True
+            if case not in ("no_strip", "no_cancel"):
+                replay.problem = "height"
+
+    replay.before = cover
+    assert batch(replay, capsys, code=1)["stop"] == "unexpected_page"
+    actions = [] if case in ("height", "no_strip", "no_cancel") else [COPY]
+    if case == "after_back":
+        actions = [BACK]
+    assert replay.inputs == ROUTE + ["tap 295 552", SHARE, *actions]
+    assert len(panels) == 1
+    assert len(replay.saves) == len(logs()) == int(case == "back")
+
+
+def test_run_share_other_activity(replay, capsys):
+    replay.icon, replay.problem = "share", "other_activity"
+    replay.t.add()
+    assert batch(replay, capsys, code=1)["stop"] == "foreground"
+    assert replay.inputs == ROUTE + ["tap 295 552", SHARE]
     assert not replay.saves and not logs()
+
+
+@pytest.mark.parametrize("case", ["ocr", "copy", "back", "twice", "closed", "after_copy"])
+def test_run_share_stale_menu(replay, capsys, case):
+    t = replay.t
+    replay.icon = "share"
+    if case in ("back", "closed"):
+        replay.problem = "absent"
+    if case == "after_copy":
+        replay.problem = "stuck"
+    t.add()
+    reads = delays = 0
+
+    def slow(command):
+        nonlocal reads, delays
+        if not replay.sheet or delays >= (2 if case == "twice" else 1):
+            return
+        if case == "after_copy" and (not replay.copy_times or t.now < replay.copy_times[0] + 11):
+            return
+        if command == "tesseract":
+            reads += 1
+        if case == "ocr":
+            if command != "tesseract" or reads != 2:
+                return
+        elif command != "pmset" or reads < (1 if case == "after_copy" else 2):
+            return
+        t.sleep(6)
+        delays += 1
+        reads = 0
+        if case == "copy":
+            replay.problem = "moved"
+        if case == "closed":
+            replay.sheet = False
+
+    replay.before = slow
+    report = batch(replay, capsys, code=int(case == "twice"))
+    first = ROUTE + ["tap 295 552", SHARE]
+    if case == "twice":
+        assert delays == 2 and report["stop"] == "stale_screen"
+        assert replay.inputs == first and not replay.saves and not logs()
+        return
+    actions = {"back": [BACK], "closed": [], "copy": ["tap 436 1462"], "after_copy": [COPY, BACK]}
+    reason = {"back": "menu", "closed": "menu", "after_copy": "stale"}.get(case, "copied")
+    assert delays == report["saved"] == 1 and report["links"] == {reason: 1}
+    assert replay.inputs == first + actions.get(case, [COPY]) + [BACK] + [SWIPE] * 3
+
+
+@pytest.mark.parametrize("transition", ["open", "close"])
+@pytest.mark.parametrize("seconds", [6, 8])
+def test_run_share_slow_menu(replay, capsys, transition, seconds):
+    replay.icon = "share"
+    replay.t.add()
+    start = None
+
+    def delay(action):
+        nonlocal start
+        if action == (SHARE if transition == "open" else COPY):
+            start = replay.t.now
+            replay.sheet = transition == "close"
+
+    def refresh(command):
+        nonlocal start
+        if start is not None and replay.t.now >= start + seconds:
+            replay.sheet = transition == "open"
+            start = None
+
+    replay.on_input, replay.before = delay, refresh
+    report = batch(replay, capsys)
+    assert replay.inputs == ROUTE + ["tap 295 552", SHARE, COPY, BACK] + [SWIPE] * 3
+    assert report["links"] == {"copied": 1} and report["saved"] == 1
+    assert replay.save_times[0][0] >= replay.copy_times[0] + 10
+
+
+@pytest.mark.parametrize("pictures", [False, True])
+def test_run_share_late_icon_long_video(replay, capsys, pictures):
+    replay.icon, replay.background = "share", 240
+    t = replay.t
+    header = clip(b"")[:-8] + struct.pack(">I4s", 40_000_000, b"mdat")
+    long = t.add(data=header.replace(struct.pack(">I", 12500), struct.pack(">I", 2_460_000)))
+    t.add("preload", header)
+    replay.clips.insert(0, parcel())
+    if pictures:
+        for page in picture_post(t):
+            stamp(page, OPENED + 100)
+        frames, t.frames = t.frames, []
+        masked = bytearray(frames[0])
+        paint(masked, (0, 0, 250, 25, 210))
+
+    def grow(command):
+        if replay.page != PLAYER:
+            return
+        t.sleep(0.25)
+        if command == CLIPBOARD and replay.clip_reads:
+            replay.background = 100
+        if pictures and replay.copy_times and command == "screencap -p":
+            t.frames = [masked] * 2 if t.now - replay.copy_times[0] < 6 else frames
+        if command == "limactl" and len(replay.scans) < 3:
+            if pictures and len(replay.scans) == 2:
+                assert t.frames[0] == masked
+            os.truncate(long, (4 + len(replay.scans)) * 1_000_000)
+
+    replay.before = grow
+    report = batch(replay, capsys)
+    if pictures:
+        assert report["saved"] == 1 and len(logs()[0]["pages"]) == 3
+        assert replay.save_times[0][0] >= replay.copy_times[0] + 10
+    else:
+        assert report["skipped"] == 1 and report["reasons"] == {"possible_long": 1}
+        assert not replay.saves and not logs()
+    assert report["links"] == {"copied": 1}
+    assert replay.scans[1] < replay.copy_times[0] < replay.scans[2]
+    assert replay.scans[2] - replay.scans[0] == 20
+    assert replay.inputs == ROUTE + ["tap 295 552", SHARE, COPY, BACK] + [SWIPE] * 3
 
 
 @pytest.mark.parametrize("case", ["two", "reset", "denied", "timeout", "duplicate"])
@@ -3884,7 +4043,7 @@ def test_run_stop(replay, capsys, case):
     report = batch(replay, capsys, code=1)
     assert not report["bottom"]
     if case == "overlay":
-        assert report["stop"] == "unexpected_page" and replay.reads[PLAYER] == 12
+        assert report["stop"] == "unexpected_page" and replay.reads[PLAYER] == 1
     assert replay.inputs == (ROUTE + ["tap 295 552"] if case == "overlay" else [])
 
 
