@@ -319,7 +319,7 @@ const REASON = {
 const MANUAL = {
   pending: "面板请求等待中", running: "面板请求运行中",
   failed: "面板请求失败，请检查文件和流水线配置后重新选择",
-  blocked: "面板请求受阻，请检查运行锁、进程和本地记录",
+  blocked: "面板请求受阻，请查看本机的 blocked.log 并核对进程",
 };
 const selected = new Set();
 const expanded = new Map();
@@ -364,7 +364,7 @@ function setupToolbar(names) {
   const count = element("span");
   const reset = action("清空选择", () => {
     selected.clear();
-    lastPage = null;
+    if (lastPage) lastPage.files = null;
     updateSelection();
     poll();
   });
@@ -404,7 +404,7 @@ async function submitWorkflow(mode) {
     if (!response.ok) throw new Error(data.error || "HTTP " + response.status);
     notice("workflow-message", "已受理 " + videos.length + " 个视频，进度将在下方更新。");
     for (const id of videos) selected.delete(id);
-    lastPage = null;
+    if (lastPage) lastPage.files = null;
   } catch (err) {
     notice("workflow-message", "提交失败：" + err.message);
   } finally {
@@ -460,7 +460,9 @@ async function updateFiles(state, current) {
   } catch {
     if (current !== generation) return;
     notice("workflow-read", "暂时读不到流水线进度，正在等待下一次刷新。");
-    if (lastPage && lastPage.files === JSON.stringify(page)) return false;
+    for (const id of ids) {
+      if (lastPage?.progress[id]) progress[id] = lastPage.progress[id];
+    }
   }
   for (const [key, entry] of expanded) {
     const record = progress[entry.id]?.[entry.name];
@@ -470,7 +472,7 @@ async function updateFiles(state, current) {
   const summary = JSON.stringify(progress);
   if (lastPage?.files !== listing || lastPage?.summary !== summary) {
     renderFiles(page, progress);
-    lastPage = { files: listing, summary };
+    lastPage = { files: listing, summary, progress };
   }
   return Object.values(progress).some(row => Object.values(row).some(record =>
     record.status === "running" || ["pending", "running"].includes(record.manual)));

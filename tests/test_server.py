@@ -1375,6 +1375,10 @@ def test_panel_workflow_poll(dashboard, panel_config, monkeypatch):
     assert not (panel_config.with_suffix("") / "runner.lock").exists()
 
 
+def idle_worker(*args, **kwargs):
+    return SimpleNamespace(pid=os.getpid(), stdin=io.BytesIO(), wait=lambda: None)
+
+
 def test_panel_workflow_poll_budget(dashboard, panel_config, monkeypatch):
     paths = clips(dashboard, *(f"{i:04}.mp4" for i in range(2000)))
     for video in paths:
@@ -1383,7 +1387,7 @@ def test_panel_workflow_poll_budget(dashboard, panel_config, monkeypatch):
     # Populate both markers per row on the cold/hot and last pages, without starting steps.
     keys = ids(dashboard)
     with monkeypatch.context() as patch:
-        patch.setattr(subprocess, "Popen", lambda *a, **kw: None)
+        patch.setattr(subprocess, "Popen", idle_worker)
         for pipe in ("local", "other"):
             assert submit(dashboard, keys[:50] + keys[-50:], pipeline=pipe)[0] == 202
     reads = []
@@ -1568,7 +1572,7 @@ def test_panel_workflow_origin(dashboard, panel_config, host, address, monkeypat
     clips(dashboard, "one.mp4")
     [key] = ids(dashboard)
     launches = []
-    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: launches.append(a))
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: launches.append(a) or idle_worker())
     body = json.dumps(dict(pipeline="local", mode="resume", videos=[key])).encode()
     for origin, bad in BAD_ORIGINS:
         for payload in [b"{", body]:
@@ -1638,6 +1642,7 @@ deadline=time.monotonic()+15
 while (base/"hold").exists():
     if time.monotonic()>deadline: sys.exit(2)
     time.sleep(.01)
+(base/"done").touch()
 if (base/label).exists(): sys.exit(3)
 """)
     text = '[pipelines.local]\non=["download"]\n' if auto else ""
@@ -1690,6 +1695,83 @@ def test_panel_workflow_stale(dashboard, panel_config, tmp_path, change):
     assert offline_get(dashboard, DETAIL + fresh)[0] == 409
 
 
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize("change", ["replaced", "blocked", "missing", "automatic"])
+def test_panel_workflow_replaced(dashboard, panel_config, tmp_path, batch, change):
+    _, video = clips(dashboard, "a.mp4", "b.mp4")
+    events = recorder(panel_config, tmp_path, "one", auto=True)
+    root = panel_config.with_suffix("")
+    snapshot(dashboard, video, "success")
+    keys = ids(dashboard)
+    with workflow._lock(root):
+        assert submit(dashboard, keys if batch else keys[1:], "force")[0] == 202
+        if change == "missing":
+            moved = video.rename(tmp_path / "away")
+        else:
+            video.write_bytes(MP4_HEAD + b"new")
+        if change == "blocked":
+            (root / "active.json").write_text("{")
+        if change == "automatic":
+            job = workflow._input(video, dashboard.settings.process_dir)
+            steps = workflow._load(panel_config.parent, [])["local"]["steps"]
+            workflow._run(root, job, "local", steps, task="1" * 20)
+            assert progress(dashboard, ids(dashboard)[1])["manual"] == "pending"
+    expected = "blocked" if change == "blocked" else "failed"
+    if change == "missing":
+        until(lambda: any('"failed"' in p.read_text() for p in root.glob("panel/*.json")))
+        moved.rename(video)
+    key = ids(dashboard)[1]
+    record = finished(dashboard, key)
+    assert record["manual"] == expected
+    marker = dashboard.workflows.videos[key].marker(root, "local")
+    revision = record["revision"] if change == "automatic" else None
+    assert workflow._read(marker)["revision"] == revision
+    output = events.read_text() if events.exists() else ""
+    assert output.count("b.mp4") == int(change == "automatic")
+    (root / "active.json").unlink(missing_ok=True)
+    assert main(["workflow", "local", str(video)]) == 0
+    assert progress(dashboard, key)["manual"] is None
+
+
+@pytest.mark.parametrize("change", ["different", "broken"])
+def test_panel_workflow_stale_running(dashboard, panel_config, tmp_path, change):
+    clips(dashboard, "clip.mp4")
+    events = recorder(panel_config, tmp_path, "first", "second")
+    hold = tmp_path / "hold"
+    hold.touch()
+    original = panel_config.read_text()
+    assert submit(dashboard, ids(dashboard))[0] == 202
+    try:
+        until(events.exists)
+        panel_config.write_text(
+            original.replace("second", "replacement") if change == "different" else "{"
+        )
+    finally:
+        hold.unlink()
+    with workflow._lock(panel_config.with_suffix("")):
+        assert events.read_text().splitlines() == ["clip.mp4 first", "clip.mp4 second"]
+
+
+def worker_at_lock(argv, ready):
+    assert argv[1:] == ["-m", "wx_dlh.dashboard_workflow"]
+    return [
+        sys.executable,
+        "-c",
+        """
+import runpy, sys
+from pathlib import Path
+from wx_dlh import workflow
+lock = workflow._lock
+def announce(root):
+    Path(sys.argv[1]).touch()
+    return lock(root)
+workflow._lock = announce
+runpy.run_module("wx_dlh.dashboard_workflow", run_name="__main__")
+""",
+        str(ready),
+    ]
+
+
 def test_panel_workflow_restart(settings, dashboard, panel_config, tmp_path):
     clips(dashboard, "a.mp4", "b.mp4")
     events = recorder(panel_config, tmp_path, "one")
@@ -1703,14 +1785,23 @@ def test_panel_workflow_restart(settings, dashboard, panel_config, tmp_path):
                 sys.executable,
                 "-c",
                 """
-import sys
+import os, signal, subprocess, sys
 from pathlib import Path
-from tests.test_server import ids, submit, Dashboard, Settings
+from tests.test_server import ids, submit, Dashboard, Settings, until, worker_at_lock
 from wx_dlh import server
 server.port_open=lambda *args: False
+ready=Path(sys.argv[1]).parent/"waiting"
+popen=subprocess.Popen
+subprocess.Popen=lambda argv,**kw: popen(worker_at_lock(argv,ready),**kw)
 dash=Dashboard(Settings(download_dir=Path(sys.argv[1]),process_dir=Path(sys.argv[2]),
                         capture_dir=Path(sys.argv[3])))
 assert submit(dash,ids(dash))[0]==202
+until(ready.exists,seconds=5)
+if os.name == "posix":
+    try:
+        os.killpg(os.getpgrp(), signal.SIGINT)
+    except KeyboardInterrupt:
+        pass
 dash.close()
 """,
                 str(settings.download_dir),
@@ -1718,6 +1809,7 @@ dash.close()
                 str(settings.capture_dir),
             ],
             check=True,
+            start_new_session=True,
             timeout=8,
         )
         a, b = ids(dashboard)
@@ -1741,7 +1833,7 @@ dash.close()
     assert (root / "active.json").read_text() == "{" and len(events.read_text().splitlines()) == 2
 
 
-@pytest.mark.parametrize("failure", ["write", "spawn"])
+@pytest.mark.parametrize("failure", ["write", "spawn", "pipe"])
 def test_panel_workflow_restart_failure(dashboard, panel_config, tmp_path, monkeypatch, failure):
     clips(dashboard, "a.mp4", "b.mp4")
     events = recorder(panel_config, tmp_path, "one")
@@ -1755,16 +1847,104 @@ def test_panel_workflow_restart_failure(dashboard, panel_config, tmp_path, monke
             raise OSError("private")
         save(*args)
 
-    def fail(*args, **kw):
-        assert failure == "spawn"
-        raise OSError("private")
+    popen = subprocess.Popen
+    workers = []
+
+    def start(argv, **kw):
+        if failure == "spawn":
+            raise OSError("private")
+        if failure == "pipe":
+            argv = [sys.executable, "-c", "raise SystemExit(1)"]
+        worker = popen(argv, **kw)
+        workers.append(worker)
+        if failure == "pipe":
+            worker.wait(timeout=5)
+        return worker
 
     monkeypatch.setattr(workflow, "_write", write)
-    monkeypatch.setattr(subprocess, "Popen", fail)
+    monkeypatch.setattr(subprocess, "Popen", start)
     code, body = submit(dashboard, keys)
+    for worker in workers:
+        worker.wait(timeout=5)
     assert code == 503 and "private" not in str(body)
     assert all(progress(dashboard, k)["manual"] is None for k in keys)
     assert not events.exists()
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    assert submit(dashboard, keys)[0] == 202
+    assert finished(dashboard, keys[-1])["status"] == "success"
+
+
+@pytest.mark.parametrize("pid", [None, -1, "unknown"])
+def test_panel_workflow_unknown_worker(dashboard, panel_config, monkeypatch, pid):
+    monkeypatch.setattr(subprocess, "Popen", idle_worker)
+    [video] = clips(dashboard, "a.mp4")
+    [key] = ids(dashboard)
+    root = panel_config.with_suffix("")
+    path = dashboard.workflows.videos[key].marker(root, "local")
+    marker = dict(batch="0" * 32, status="pending", revision=None)
+    if pid is not None:
+        marker["pid"] = pid
+    workflow._write(path, marker)
+    snapshot(dashboard, video, "success")
+    assert progress(dashboard, key)["manual"] == "pending"
+    assert submit(dashboard, [key], "force")[0] == 409
+    assert workflow._read(path) == marker
+
+
+@pytest.mark.parametrize("stage", ["startup", "waiting", "running"])
+def test_panel_workflow_worker_exit(dashboard, panel_config, tmp_path, monkeypatch, stage):
+    a, _ = clips(dashboard, "a.mp4", "b.mp4")
+    events = recorder(panel_config, tmp_path, "one")
+    root = panel_config.with_suffix("")
+    snapshot(dashboard, a, "success")
+    x, y = ids(dashboard)
+    workers = []
+    popen = subprocess.Popen
+
+    def start(argv, **kwargs):
+        if stage == "startup":
+            argv = [sys.executable, "-c", "raise SystemExit(1)"]
+        if stage == "waiting":
+            argv = worker_at_lock(argv, tmp_path / "waiting")
+        workers.append(popen(argv, **kwargs))
+        return workers[-1]
+
+    hold = tmp_path / "hold"
+    if stage == "running":
+        hold.touch()
+    try:
+        with workflow._lock(root), monkeypatch.context() as patch:
+            patch.setattr(subprocess, "Popen", start)
+            code, _ = submit(dashboard, [x, y], "force")
+            if stage == "waiting":
+                until((tmp_path / "waiting").exists)
+                workers[0].kill()
+            assert code == 202 or (stage == "startup" and code == 503)
+        if stage == "running":
+            until(events.exists)
+            workers[0].kill()
+        if code == 202:
+            until(lambda: progress(dashboard, x)["manual"] == "blocked", seconds=3)
+            assert progress(dashboard, y)["manual"] == "blocked"
+        if stage == "running":
+            assert progress(dashboard, x)["status"] == "running"
+            assert submit(dashboard, [x], "force")[0] == 202
+            assert finished(dashboard, x)["manual"] == "blocked"
+            assert "step may still be active" in (root / "batches/blocked.log").read_text()
+            assert events.read_text().splitlines() == ["a.mp4 one"]
+            return
+        assert not events.exists()
+        assert main(["workflow", "local", str(a)]) == 0
+        assert progress(dashboard, x)["manual"] is None
+    finally:
+        hold.unlink(missing_ok=True)
+        for worker in workers:
+            worker.wait(timeout=5)
+        if stage == "running":
+            until((tmp_path / "done").exists)
+    assert submit(dashboard, [y])[0] == 202
+    assert finished(dashboard, y)["status"] == "success"
+    assert events.read_text().splitlines() == ["a.mp4 one", "b.mp4 one"]
 
 
 @pytest.mark.parametrize("keep", [False, True])
@@ -1944,6 +2124,36 @@ def test_panel_workflow_compat(redroid_feed, monkeypatch, broken):
     assert len(ids(dash)) == 2
 
 
+@pytest.mark.parametrize("location", ["base", "home", "relative"])
+def test_panel_workflow_compat_missing(dashboard, monkeypatch, tmp_path, location):
+    clips(dashboard, "clip.mp4")
+    monkeypatch.setattr("wx_dlh.server._now", lambda: "fixed")
+    original = api(dashboard)
+    home = workflow._home()
+    if location == "relative":
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("XDG_CONFIG_HOME", "config")
+    else:
+        target = tmp_path / "target"
+        target.mkdir()
+        link = home.parent if location == "base" else home
+        link.parent.mkdir(exist_ok=True)
+        link.symlink_to(target, target_is_directory=True)
+    assert api(dashboard) == original
+    assert not (home / "workflows").exists()
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "workflows.toml").write_text(LOCAL)
+    assert "workflow_error" in api(dashboard)
+
+
+def test_panel_workflow_readme():
+    readme = (Path(__file__).parents[1] / "README.md").read_text(encoding="utf-8")
+    section = readme.split("### 面板（浏览器里挑）")[1].split("\n##")[0]
+    assert "compose.yaml" in section and "挂载配置目录" in section and "自定义步骤" in section
+    assert "wx_dlh.dashboard_workflow" in section and "workflows/panel/" in section
+    assert "WX_DLH_PROCESS_DIR" in section and "workflows/batches/blocked.log" in section
+
+
 def test_panel_workflow_text_dom(dashboard, panel_config):
     clips(dashboard, "a.mp4", "b.mp4")
     script = r"""
@@ -1968,6 +2178,7 @@ const button=t=>by("button").find(n=>n.textContent.includes(t));
 state.downloads[0].title=poison;
 const keys=state.downloads.map(f=>f.video_id);
 let revision="a", hold=false, posts=0, release, detail, details=0, reads=0;
+let manual, status="failed", empty=false, offline=false;
 const response=data=>({ok:true,json:async()=>data});
 const page={
   document:{getElementById:get, createElement:t=>new Element(t)},
@@ -1976,18 +2187,21 @@ const page={
     if(url==="/api/state")return response(state);
     if(url.startsWith("/api/workflow/state?ids=")){
       reads++;
+      if(offline)return {ok:false};
       const ids=url.split("=")[1].split(",");
       assert(ids.length<=50);
       const steps=["pending","running","success","failed","skipped","interrupted"].map(
         status=>({status,name:poison,reason:poison}));
       return response(Object.fromEntries(ids.map(id=>[id,{
-        local:{revision,status:"failed",steps}, other:{status:"new",steps:[]}
+        local:{revision,status,manual,steps},
+        other:{status:id===keys[0]?"new":"unavailable",steps:[]}
       }])));
     }
     if(url.startsWith("/api/workflow/detail?")){
       details++;
-      const result=response({revision,logs:[{reason:poison},null],
-        results:[{name:poison,text:poison+"RESULT"}]});
+      const result=response({revision,logs:[{reason:poison},null,
+        {status:"pending",started_at:null,finished_at:null,reason:null,exit_code:null}],
+        results:empty?[]:[{name:poison,text:poison+"RESULT"}]});
       if(hold)await new Promise(r=>detail=r);
       return result;
     }
@@ -2006,11 +2220,37 @@ const tick=()=>new Promise(r=>setImmediate(r));
   await tick();
   assert.equal(reads,0);
   assert(!button("续跑"));
+  state.workflow_error="流水线配置不可用，请检查 workflows.toml";
+  await page.poll();
+  assert(!get("workflow-config").hidden);
+  assert.equal(get("workflow-config").textContent,state.workflow_error);
+  assert(get("workflow-tools").hidden && !by("input").length && reads===0);
+  delete state.workflow_error;
   state.pipelines=names;
   await page.poll();
+  assert(get("workflow-config").hidden && !get("workflow-tools").hidden);
   assert.equal(details,0);
-  for(const s of ["等待","运行中","成功","失败","跳过","中断","未运行",poison])
+  for(const s of ["等待","运行中","成功","失败","跳过","中断","未运行","状态不可用",poison])
     assert(text().includes(s),s);
+  for(const [value,message] of [["pending","面板请求等待中"],["running","面板请求运行中"],
+      ["failed","面板请求失败"],["blocked","面板请求受阻"]]){
+    manual=value;
+    status="success";
+    await page.poll();
+    const heading=by("div").find(n=>n.children.some(c=>c.textContent==="local"&&c.tag==="strong"));
+    assert(heading.children.some(c=>c.textContent.startsWith(message)),message);
+    assert(heading.children.some(c=>c.textContent==="已记录进度：成功"));
+    if(value==="blocked")assert(text().includes("blocked.log"));
+  }
+  manual="pending";
+  for(const [value,label] of [["running","运行中"],["failed","失败"]]){
+    status=value;
+    await page.poll();
+    assert(text().includes("面板请求等待中 已记录进度："+label));
+  }
+  manual=undefined;
+  status="failed";
+  await page.poll();
   const check=by("input")[0];
   check.checked=true;check.change();
   await page.poll();
@@ -2022,10 +2262,22 @@ const tick=()=>new Promise(r=>setImmediate(r));
   assert(text().includes("刷新重选"));
   await button("详情").click();await tick();
   assert(text().includes(poison+"RESULT") && text().includes("日志不可用"));
-  await page.poll();
-  assert(text().includes(poison+"RESULT") && details===1);
+  assert(text().includes("开始 — · 结束 — · 原因 — · 退出码 —"));
+  state.downloads[1].title="changed";
+  for(const failed of [true,false]){
+    offline=failed;
+    await page.poll();
+    assert.equal(get("workflow-read").hidden,!failed);
+    assert(text().includes("changed") && by("input")[0].checked);
+    assert(button("收起") && text().includes(poison+"RESULT") && details===1);
+  }
   assert.equal(by("img").length+by("script").length,0);
   button("收起").click();
+  empty=true;
+  await button("详情").click();await tick();
+  assert(text().includes("无可用结果"));
+  button("收起").click();
+  empty=false;
   hold=true;
   button("详情").click();await tick();
   revision="b";await page.poll();
@@ -2073,15 +2325,26 @@ const tick=()=>new Promise(r=>setImmediate(r));
     )
 
 
-def test_panel_workflow_rerun_missing_artifact(dashboard, panel_config, monkeypatch):
-    [video] = clips(dashboard, "video.mp4")
-    [key] = ids(dashboard)
-    calls = []
+@pytest.fixture
+def inline_worker(monkeypatch):
+    @contextmanager
+    def pipe():
+        stream = io.BytesIO()
+        yield stream
+        dashboard_workflow._run_batch(json.loads(stream.getvalue()))
 
     def launch(argv, **kwargs):
         # Exercise the child entry point in-process so no real media tools can be launched.
         assert argv[1:] == ["-m", "wx_dlh.dashboard_workflow"]
-        dashboard_workflow._run_batch(json.load(kwargs["stdin"]))
+        return SimpleNamespace(pid=os.getpid(), stdin=pipe(), wait=lambda: None)
+
+    monkeypatch.setattr(subprocess, "Popen", launch)
+
+
+def test_panel_workflow_rerun_missing_artifact(dashboard, panel_config, monkeypatch, inline_worker):
+    [video] = clips(dashboard, "video.mp4")
+    [key] = ids(dashboard)
+    calls = []
 
     def shots(argv, *args, **kwargs):
         assert argv[3] == "shots"
@@ -2091,7 +2354,6 @@ def test_panel_workflow_rerun_missing_artifact(dashboard, panel_config, monkeypa
         workflow._write(out / "shots.json", dict(shots=[dict(file="frame.jpg")]))
         return 0
 
-    monkeypatch.setattr(subprocess, "Popen", launch)
     monkeypatch.setattr(workflow.summary_cli, "run_step", shots)
     assert submit(dashboard, [key])[0] == 202
     [folder] = calls
@@ -2215,3 +2477,85 @@ def test_panel_workflow_block_linked_storage(dashboard, panel_config, tmp_path):
     assert submit(dashboard, [key])[0] == 202
     assert finished(dashboard, key)["manual"] == "blocked"
     assert not events.exists() and not list(outside.iterdir())
+
+
+@pytest.mark.parametrize("problem", ["state", "log", "output"])
+def test_panel_workflow_damaged_video(dashboard, panel_config, tmp_path, problem):
+    _, b, _ = clips(dashboard, "a.mp4", "b.mp4", "c.mp4")
+    events = recorder(panel_config, tmp_path, "one")
+    state, data = snapshot(dashboard, b, "success")
+    pipe = data["pipelines"]["local"]
+    if problem == "state":
+        state.write_text("{")
+    else:
+        path = (
+            state.parent / pipe["steps"][0]["log"] if problem == "log" else Path(pipe["output_dir"])
+        )
+        path.parent.mkdir(parents=True)
+        path.symlink_to(tmp_path / "outside", target_is_directory=problem == "output")
+    original = state.read_bytes()
+    x, y, z = ids(dashboard)
+    assert submit(dashboard, [x, y, z])[0] == 202
+    assert finished(dashboard, z)["status"] == "success"
+    assert events.read_text().splitlines() == ["a.mp4 one", "c.mp4 one"]
+    assert progress(dashboard, y)["manual"] == "blocked"
+    assert state.read_bytes() == original and not (tmp_path / "outside").exists()
+    reason = workflow._read(panel_config.with_suffix("") / "batches/blocked.log")["reason"]
+    assert ("state.json" if problem == "state" else "link") in reason
+    assert reason not in str(progress(dashboard, y))
+
+
+@pytest.mark.parametrize("problem", ["linked", "active", "unwritable"])
+def test_panel_workflow_block_reason(
+    dashboard, panel_config, tmp_path, monkeypatch, inline_worker, problem
+):
+    a, _ = clips(dashboard, "a.mp4", "b.mp4")
+    events = recorder(panel_config, tmp_path, "one")
+    root = panel_config.with_suffix("")
+    output = dashboard.settings.process_dir
+    if problem == "linked":
+        output.symlink_to(tmp_path / "elsewhere", target_is_directory=True)
+        expected = "linked output directory"
+    elif problem == "active":
+        root.mkdir()
+        (root / "active.json").write_text("{")
+        expected = "active.json"
+    else:
+        mkdir = Path.mkdir
+
+        def reject(path, *args, **kwargs):
+            if path.is_relative_to(output / workflow._digest(str(a))):
+                raise PermissionError(13, "private", str(path))
+            mkdir(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "mkdir", reject)
+        expected = os.strerror(13)
+    keys = ids(dashboard)
+    code, body = submit(dashboard, keys)
+    assert code == 202 and not events.exists()
+    assert all(progress(dashboard, key)["manual"] == "blocked" for key in keys)
+    reason = workflow._read(root / "batches/blocked.log")["reason"]
+    assert expected in reason and reason not in str(body)
+    for query in [PROGRESS + ",".join(keys), DETAIL + keys[0]]:
+        response = offline_get(dashboard, query)[2]
+        assert expected.encode() not in response and str(tmp_path).encode() not in response
+
+
+@pytest.mark.parametrize("directory", [True, False])
+def test_panel_workflow_block_linked_log(dashboard, panel_config, tmp_path, directory):
+    clips(dashboard, "a.mp4")
+    events = recorder(panel_config, tmp_path, "one")
+    root = panel_config.with_suffix("")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    target = outside / "blocked.log"
+    target.write_text("original")
+    link = root / "batches"
+    if not directory:
+        link /= "blocked.log"
+    link.parent.mkdir(parents=True)
+    link.symlink_to(outside if directory else target, target_is_directory=directory)
+    [key] = ids(dashboard)
+    assert submit(dashboard, [key])[0] == 202
+    assert finished(dashboard, key)["manual"] == "blocked"
+    assert link.is_symlink() and target.read_text() == "original" and not events.exists()

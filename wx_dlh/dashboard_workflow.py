@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import stat
 import subprocess
 import sys
-import tempfile
 import threading
 from contextlib import suppress
 from dataclasses import dataclass
@@ -16,6 +16,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from wx_dlh import postprocess, workflow
+from wx_dlh.config import _config_home
 
 ID = re.compile("[a-f0-9]{32}")
 STATES = ("pending", "running", "success", "failed", "skipped", "interrupted")
@@ -36,26 +37,31 @@ class Unavailable(Exception):
     """The batch could not be handed off."""
 
 
-def _check(root: Path, path: Path, *, directory=False) -> bool:
+def _check(root: Path, path: Path, *, directory=False, output=False) -> bool:
     """Check each component from a trusted root before use, including dangling links.
 
     Missing paths are normal before a first run. The owner controls these local roots.
     """
     current = root
     parts = path.relative_to(root).parts
+    reason = (
+        "linked output directory or irregular output"
+        if output
+        else "linked or irregular workflow record"
+    )
     if ".." in parts:
-        raise ValueError
+        raise workflow.Damaged(reason)
     try:
         for part in ("", *parts):
             current = current / part
             info = current.lstat()
             if getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-                raise ValueError
+                raise workflow.Damaged(reason)
             if directory or current != path:
                 if not stat.S_ISDIR(info.st_mode):
-                    raise ValueError
+                    raise workflow.Damaged(reason)
             elif not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                raise ValueError
+                raise workflow.Damaged(reason)
     except FileNotFoundError:
         return False
     return True
@@ -202,17 +208,17 @@ def _bundle(output, video, name, record):
     path = Path(record["output_dir"])
     run_id = path.parent.name
     if not ID.fullmatch(run_id):
-        raise ValueError
+        raise workflow.Damaged("invalid output directory")
     expected = postprocess.bundle_dir(output / video.key / name / run_id, video.path)
     if record["output_dir"] != str(expected):
-        raise ValueError
-    _check(output, expected, directory=True)
+        raise workflow.Damaged("invalid output directory")
+    _check(output, expected, directory=True, output=True)
     return expected
 
 
 def _output_root(path):
     # Reject a linked root before normalizing relative components like ../processed.
-    _check(path, path, directory=True)
+    _check(path, path, directory=True, output=True)
     return path.resolve()
 
 
@@ -247,6 +253,8 @@ def _marker(root, path):
         return None
     if not ID.fullmatch(data["batch"]) or data["status"] not in (*BUSY, "failed", "blocked"):
         raise ValueError
+    if data["status"] in BUSY and not workflow._alive(data.get("pid")):
+        data["status"] = "blocked"
     return data
 
 
@@ -264,14 +272,18 @@ def _revision(records, name):
 
 
 def _summary(name, records, marker):
-    revision = _revision(records, name)
     manual = marker and marker["status"]
-    if marker and marker.get("revision", revision) != revision:
-        # A later CLI or automatic attempt supersedes a failed panel handoff.
-        manual = None
     if not records or name not in records:
         return dict(status="unavailable" if records is None else "new", steps=[], manual=manual)
     record = records[name]
+    revision = _revision(records, name)
+    # A dead worker may have left its own newer, unfinished state behind.
+    if (
+        manual in ("failed", "blocked")
+        and revision not in (marker.get("revision", revision), marker.get("previous"))
+        and not ("pid" in marker and record["status"] == "running")
+    ):
+        manual = None
     steps = [
         dict(
             name="[已遮住]" if SECRET.search(s["name"]) else s["name"],
@@ -298,6 +310,8 @@ class PanelWorkflows:
         self.videos = {}
 
     def _config(self):
+        if not os.path.lexists(_config_home(os.environ) / "wx-dlh/workflows.toml"):
+            return None, {}
         home = workflow._home()
         pipes = workflow._load(
             home, [self.settings.download_dir, self.settings.process_dir], optional=True
@@ -439,27 +453,29 @@ def _submit(root, settings, videos, name, mode, definition):
     root.mkdir(mode=0o700, exist_ok=True)
     created = []
     try:
-        # A private inherited file avoids a command-line length limit, executable
-        # instructions in tickets, and any queue scan or replay on panel startup.
-        with tempfile.TemporaryFile(dir=root) as stream:
-            stream.write(json.dumps(context).encode())
-            stream.seek(0)
-            for path in markers:
-                workflow._write(path, dict(batch=batch, status="pending"))
+        group = (
+            {"creationflags": subprocess.DETACHED_PROCESS}
+            if sys.platform == "win32"
+            else {"start_new_session": True}
+        )
+        worker = subprocess.Popen(
+            [sys.executable, "-m", "wx_dlh.dashboard_workflow"],
+            cwd=workflow.PROGRAM_DIR,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            **group,
+        )
+        with worker.stdin as stream:
+            threading.Thread(target=worker.wait, daemon=True).start()
+            for path, video in zip(markers, videos, strict=True):
+                revision = _revision(_snapshot(root, video), name)
+                workflow._write(
+                    path, dict(batch=batch, status="pending", pid=worker.pid, revision=revision)
+                )
                 created.append(path)
-            group = (
-                {"creationflags": subprocess.DETACHED_PROCESS}
-                if sys.platform == "win32"
-                else {"start_new_session": True}
-            )
-            subprocess.Popen(
-                [sys.executable, "-m", "wx_dlh.dashboard_workflow"],
-                cwd=workflow.PROGRAM_DIR,
-                stdin=stream,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                **group,
-            )
+            # EOF releases the worker only after every reservation is visible.
+            stream.write(json.dumps(context).encode())
     except Exception:
         for path in created:
             with suppress(OSError):
@@ -474,8 +490,7 @@ def _guard_state(root, path):
     records = workflow._state(path)["pipelines"]
     for record in records.values():
         for step in record["steps"]:
-            if step["status"] == "running":
-                _check(root, path.parent / step["log"])
+            _check(root, path.parent / step["log"])
     return records
 
 
@@ -484,16 +499,27 @@ def _guard_lock(root):
     _check(root, root / "queue", directory=True)
     _check(root, root / "batches/blocked.log")
     try:
-        active = _json(root, root / "active.json")
+        key = _json(root, root / "active.json").get("id")
     except FileNotFoundError:
         return
-    key = active["id"]
-    if not re.fullmatch("[0-9a-f]{64}", key):
-        raise ValueError
+    except (ValueError, RecursionError):
+        key = None
+    if not isinstance(key, str) or not re.fullmatch("[0-9a-f]{64}", key):
+        raise workflow.Damaged("damaged active.json")
     _guard_state(root, root / "videos" / key / "state.json")
 
 
-def _execute(root, video, context):
+def _blocked(root, exc):
+    with suppress(*INVALID):
+        log = root / "batches/blocked.log"
+        _check(root, log)
+        if isinstance(exc, OSError):
+            workflow._storage_error(root, exc)
+        else:
+            workflow._write(log, dict(reason=str(exc)))
+
+
+def _execute(root, video, context, marker):
     name = context["name"]
     output = _output_root(Path(context["output"]))
     downloads = Path(context["download"])
@@ -504,19 +530,19 @@ def _execute(root, video, context):
         job = workflow._input(video.path, output)
         if (job["size"], job["mtime_ns"]) != (video.size, video.mtime_ns):
             return "failed"
-    except (OSError, ValueError, workflow.Damaged):
+    except (FileNotFoundError, ValueError, workflow.Damaged):
         return "failed"
 
     records = _guard_state(root, video.state(root))
     _check(root, video.state(root).parent / "logs", directory=True)
     base = output / video.key / name
-    _check(output, base, directory=True)
+    _check(output, base, directory=True, output=True)
     force = context["mode"] == "force"
     if not force and name in records and Path(records[name]["output_dir"]).parent.parent == base:
         previous = _bundle(output, video, name, records[name])
         for filename in ("shots.json", "text.txt", "text.json", "summary.md"):
-            _check(output, previous / filename)
-    workflow._write(video.marker(root, name), dict(batch=context["batch"], status="running"))
+            _check(output, previous / filename, output=True)
+    workflow._write(video.marker(root, name), dict(marker, status="running"))
     workflow._run(root, job, name, pipes[name]["steps"], force=force)
     return None  # The runner's state is now authoritative, including ordinary step failures.
 
@@ -527,29 +553,45 @@ def _run_batch(context):
     videos = [Video(Path(path), size, mtime) for path, size, mtime in context["videos"]]
     pending = {v.marker(root, context["name"]): v for v in videos}
 
-    def unsuccessful(path, video, status):
-        revision = _revision(_snapshot(root, video), context["name"])
-        workflow._write(path, dict(batch=batch, status=status, revision=revision))
+    def unsuccessful(path, video, marker, status):
+        revision = None
+        with suppress(OSError):
+            info = video.path.lstat()
+            if stat.S_ISREG(info.st_mode):
+                current = Video(video.path, info.st_size, info.st_mtime_ns)
+                revision = _revision(_snapshot(root, current), context["name"])
+        # The original file may return after a temporary disappearance.
+        workflow._write(
+            path,
+            dict(batch=batch, status=status, revision=revision, previous=marker.get("revision")),
+        )
 
     try:
         _guard_lock(root)
         with workflow._lock(root):
             for path, video in list(pending.items()):
-                if _marker(root, path) != dict(batch=batch, status="pending"):
-                    raise ValueError
-                failure = _execute(root, video, context)
+                marker = _marker(root, path)
+                if not marker or marker["batch"] != batch or marker["status"] != "pending":
+                    raise workflow.StateError("missing or changed panel request")
+                try:
+                    failure = _execute(root, video, context, marker)
+                except workflow.Damaged as exc:
+                    _blocked(root, exc)
+                    failure = "blocked"
                 if failure:
-                    unsuccessful(path, video, failure)
+                    unsuccessful(path, video, marker, failure)
                 else:
                     path.unlink()
                 del pending[path]
+    except (OSError, workflow.StateError) as exc:
+        _blocked(root, exc)
     finally:
         # Never replay an uncertain attempt. Leave runner evidence in place.
         for path, video in pending.items():
             with suppress(*INVALID):
                 marker = _marker(root, path)
                 if marker and marker["batch"] == batch and marker["status"] in BUSY:
-                    unsuccessful(path, video, "blocked")
+                    unsuccessful(path, video, marker, "blocked")
 
 
 if __name__ == "__main__":
