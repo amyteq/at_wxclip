@@ -435,6 +435,7 @@ class Card:
     month: str = ""
     precision: str = ""
     plain: bool = False
+    prior_cover: list | None = None
     prior_month: str = ""
     handled: bool = False
 
@@ -524,6 +525,8 @@ class Gallery:
         require((anchored or not swiped) and dy <= END - TOP - 894, "lost_overlap")
         if not swiped:
             for a, b in pairs:
+                if b.plain:
+                    b.prior_cover = a.prior_cover if a.plain else a.cover
                 if not a.complete or a.cover == b.cover:
                     continue
                 # A closer match across positions can reveal a swap despite identical text.
@@ -1201,18 +1204,19 @@ class Run:
         require(self.book.used() < self.args.count, "count")
 
     def identify(self, card):
+        cover = card.prior_cover or card.cover
         matches = [
             r
             for r in self.ordered
             if r["card_date"] == card.month
             and r["text"] == card.text
-            and similar(r["cover"], card.cover)
+            and similar(r["cover"], cover)
         ]
         key = dict(
             conversation=self.book.owner,
             card_date=card.month,
             text=card.text,
-            cover=card.cover,
+            cover=cover,
             occurrence=len(matches) + 1,
         )
         row = self.book.find(key) or dict(key, date_precision=card.precision)

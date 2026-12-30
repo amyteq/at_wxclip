@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import inspect
 import json
@@ -377,6 +378,9 @@ def writer(directory, *, single=False):
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise Stop("busy") from None
+        except OSError as exc:
+            if not single or exc.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP):
+                raise
         yield
     finally:
         os.close(fd)
@@ -1102,7 +1106,7 @@ def observe(args, temp):
     return listing, screens, count, pages, suspect
 
 
-def decode_image(source, png):
+def decode_image(source, png, *, run=text_run):
     raw = source.read_bytes()
     codec = []
     if raw.startswith(b"wxgf"):
@@ -1127,7 +1131,7 @@ def decode_image(source, png):
             "1",
             str(png),
         ],
-        run=text_run,
+        run=run,
         timeout=45,
     )
     if not png.is_file() or not png.stat().st_size:
@@ -1135,6 +1139,11 @@ def decode_image(source, png):
 
 
 def picture_candidates(args, items, directory, *, strict):
+    def run(argv, **kwargs):
+        if (result := text_run(argv, **kwargs)).returncode and hasattr(args, "before_publish"):
+            raise Stop("unsupported", "pictures")
+        return result
+
     pictures = []
     error = None
     for item in sorted(items, key=lambda p: p["token"]):
@@ -1142,8 +1151,8 @@ def picture_candidates(args, items, directory, *, strict):
         digest = receive(args, item, raw)
         png = raw.with_suffix(".png")
         try:
-            decode_image(raw, png)
-            pictures.append(Candidate(media.probe(png, run=text_run), digest))
+            decode_image(raw, png, run=run)
+            pictures.append(Candidate(media.probe(png, run=run), digest))
         except (Stop, media.MediaError) as exc:
             if strict:
                 raise
