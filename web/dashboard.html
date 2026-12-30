@@ -94,6 +94,28 @@
   #files a { white-space: nowrap; }
   #pictures img { display: block; max-width: 100%; margin: 12px auto; border-radius: 6px; }
   #pictures pre { font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; }
+  #workflow-tools { margin-bottom: 12px; }
+  #workflow-tools .row { gap: 8px; align-items: center; margin: 8px 0; }
+  #workflow-tools .row[hidden] { display: none; }
+  #workflow-tools select { max-width: 100%; padding: 5px; font: inherit; color: inherit; background: var(--bg); }
+  .warning { color: var(--warn); }
+  .workflow { background: var(--bg); overflow-wrap: anywhere; }
+  .workflow > div { padding: 6px; }
+  .workflow ol { margin: 4px 0; padding-left: 24px; }
+  .workflow pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 50vh; overflow-y: auto; }
+  .workflow button { background: var(--panel); }
+  .workflow label { display: inline-flex; gap: 6px; align-items: center; }
+  .workflow input { width: 16px; height: 16px; accent-color: var(--accent); }
+  .workflow .detail { padding: 8px 12px; background: var(--panel); }
+  .workflow .detail p { margin: 6px 0; }
+  @media (max-width: 800px) {
+    #local.paged table, #local.paged tbody { display: block; }
+    #local.paged thead { display: none; }
+    #local.paged tr { display: flex; flex-wrap: wrap; align-items: center; }
+    #local.paged td { padding: 4px 6px; border: 0; overflow-wrap: anywhere; }
+    #local.paged td:first-child { width: 100%; padding-top: 12px; }
+    #local.paged td:last-child { width: 100%; padding-bottom: 10px; border-bottom: 1px solid var(--line); }
+  }
   video { width: 100%; max-width: 420px; margin-top: 8px; border-radius: 6px; background: #000; }
 </style>
 </head>
@@ -154,7 +176,11 @@
 
   <section>
     <h2>本地视频和图文</h2>
-    <div class="scroll">
+    <div id="workflow-config" class="warning" role="status" hidden></div>
+    <div id="workflow-tools" hidden></div>
+    <div id="workflow-message" role="status" class="warning" hidden></div>
+    <div id="workflow-read" role="status" class="warning" hidden></div>
+    <div class="scroll" id="local">
       <table>
         <thead>
           <tr><th>标题 / 文件</th><th>作者</th><th>卡片日期</th><th>时长</th><th>来源</th>

@@ -41,9 +41,9 @@ from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qsl, unquote, urlparse
 
-from wx_dlh import __version__, downloader, inject, pipeline, redroid, workflow
+from wx_dlh import __version__, dashboard_workflow, downloader, inject, pipeline, redroid, workflow
 from wx_dlh.capture import Media
 from wx_dlh.config import Settings
 from wx_dlh.downloader import Progress, human_size
@@ -179,6 +179,7 @@ class Dashboard:
         echo: Callable[[str], None] = echo_line,
     ) -> None:
         self.settings = settings
+        self.workflows = dashboard_workflow.PanelWorkflows(settings)
         self._download = download
         self.echo = echo
         self._jobs: dict[int, Job] = {}
@@ -236,7 +237,7 @@ class Dashboard:
 
     # -- what is on disk -----------------------------------------------------------------
 
-    def downloads(self) -> list[dict[str, Any]]:
+    def downloads(self, identify=None) -> list[dict[str, Any]]:
         directory = Path(self.settings.download_dir)
         out = []
         videos = {}
@@ -268,7 +269,8 @@ class Dashboard:
             )
         files = directory.iterdir() if directory.is_dir() else ()
         for path in sorted(files, key=lambda p: p.name):
-            if self.file_path(path.name) is None:
+            candidate = self.file_path(path.name)
+            if candidate is None:
                 continue
             try:
                 stat = path.stat()
@@ -277,6 +279,7 @@ class Dashboard:
             out.append(
                 {
                     **videos.get(path.name, {}),
+                    **(identify(candidate, stat) if identify else {}),
                     "name": path.name,
                     "size": stat.st_size,
                     "human_size": human_size(stat.st_size),
@@ -391,11 +394,11 @@ class Dashboard:
                 | {"capture_time": row.capture_time, "liteapp": row.liteapp}
                 for row in self._media_rows()
             ],
-            "downloads": self.downloads(),
+            **self.workflows.catalog(self.downloads),
             "jobs": [job.as_json() for job in self.jobs()],
         }
 
-    def start_download(self, url: str, *, overwrite: bool = False, automatic: bool = False) -> Job:
+    def start_download(self, url: str, *, overwrite: bool = False) -> Job:
         """Queue a captured clip. Raises LookupError for a url that was never captured
         and ValueError for one whose key cannot work."""
         media = self.find(url)
@@ -430,10 +433,10 @@ class Dashboard:
             job.state = JOB_SKIPPED
             return job
 
-        self._pool.submit(self._fetch, job, media, dest, overwrite, automatic)
+        self._pool.submit(self._fetch, job, media, dest, overwrite)
         return job
 
-    def _fetch(self, job: Job, media: Media, dest: Path, overwrite: bool, automatic: bool) -> None:
+    def _fetch(self, job: Job, media: Media, dest: Path, overwrite: bool) -> None:
         job.state = JOB_RUNNING
         job.started_at = _now()
         size = f" ({human_size(media.file_size)})" if media.file_size else ""
@@ -467,7 +470,7 @@ class Dashboard:
         job.looks_like_mp4 = result.looks_like_mp4
         job.finished_at = _now()
         job.state = JOB_DONE
-        if automatic and result.looks_like_mp4:
+        if result.looks_like_mp4:
             workflow.notify_saved(
                 result.path, media.description, media.nickname, settings=self.settings
             )
@@ -496,6 +499,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self._send_asset(ASSETS[path])
         elif path == "/api/state":
             self._send_json(200, self.dashboard.state())
+        elif path in ("/api/workflow/state", "/api/workflow/detail"):
+            self._workflow_get(path)
         elif path.startswith(PICTURES_PREFIX):
             asset = self.dashboard.picture(path[len(PICTURES_PREFIX) :])
             if asset is None:
@@ -505,42 +510,84 @@ class DashboardHandler(BaseHTTPRequestHandler):
         elif path.startswith(FILES_PREFIX):
             self._send_file(unquote(path[len(FILES_PREFIX) :]))
         else:
-            self._send_json(404, {"error": f"no such path: {path}"})
+            self._send_json(404, {"error": "no such path"})
+
+    def _workflow_get(self, path):
+        try:
+            if not self.path.startswith(path + "?") or "#" in self.path:
+                raise ValueError
+            pairs = parse_qsl(
+                self.path.split("?", 1)[1],
+                keep_blank_values=True,
+                strict_parsing=True,
+                max_num_fields=2,
+            )
+            query = dict(pairs)
+            if len(query) != len(pairs):
+                raise ValueError
+            if path == "/api/workflow/state" and query.keys() == {"ids"}:
+                data = self.dashboard.workflows.progress(query["ids"].split(","))
+            elif path == "/api/workflow/detail" and query.keys() == {"video", "pipeline"}:
+                data = self.dashboard.workflows.detail(query["video"], query["pipeline"])
+            else:
+                raise ValueError
+        except ValueError:
+            self._send_json(400, {"error": "请求参数无效"})
+        except dashboard_workflow.Conflict as exc:
+            self._send_json(409, {"error": str(exc)})
+        else:
+            self._send_json(200, data)
 
     def _panel_origin(self) -> bool:
-        """Only the page served on this actual loopback listener may trigger workflows."""
-        host, port = self.server.server_address[:2]
+        """Compare the browser's literal authority, including any published/forwarded port."""
+        hosts = self.headers.get_all("Host", [])
+        if len(hosts) != 1 or self.headers.get_all("Origin") != ["http://" + hosts[0]]:
+            return False
+        match = re.fullmatch(r"(localhost|\[::1\]|[0-9.]+)(?::([0-9]+))?", hosts[0])
+        if not match:
+            return False
+        host, port = match.groups()
         try:
-            address = ipaddress.ip_address(host)
+            if port and not 1 <= int(port) <= 65535:
+                return False
+            return host in ("localhost", "[::1]") or ipaddress.IPv4Address(host).is_loopback
         except ValueError:
             return False
-        if not address.is_loopback:
-            return False
-        authority = f"[{host}]" if address.version == 6 else host
-        if port != 80:
-            authority += f":{port}"
-        return self.headers.get_all("Host") == [authority] and self.headers.get_all("Origin") == [
-            f"http://{authority}"
-        ]
 
     def do_POST(self) -> None:
-        path = urlparse(self.path).path
-        if path != "/api/download":
-            self._send_json(404, {"error": f"no such path: {path}"})
+        path = self.path.partition("?")[0]
+        if path not in ("/api/download", "/api/workflow"):
+            self.close_connection = True
+            self._send_json(404, {"error": "no such path"})
+            return
+        if not self._panel_origin():
+            self.close_connection = True
+            self._send_json(403, {"error": "请从本机面板提交请求"})
             return
         try:
+            if self.path != path:
+                raise ValueError
             payload = self._read_json()
-        except ValueError as exc:
-            self._send_json(400, {"error": str(exc)})
+            if path == "/api/workflow":
+                self.dashboard.workflows.submit(payload)
+                self._send_json(202, {"accepted": True})
+                return
+        except ValueError:
+            self.close_connection = True
+            self._send_json(400, {"error": "请求无效"})
             return
-        url = str(payload.get("url") or "")
-        if not url:
+        except dashboard_workflow.Conflict as exc:
+            self._send_json(409, {"error": str(exc)})
+            return
+        except dashboard_workflow.Unavailable:
+            self._send_json(503, {"error": "无法登记或启动流水线，请检查本机存储和程序"})
+            return
+        url = payload.get("url")
+        if not isinstance(url, str) or not url:
             self._send_json(400, {"error": "which clip? post the url of a captured entry"})
             return
         try:
-            job = self.dashboard.start_download(
-                url, overwrite=bool(payload.get("overwrite")), automatic=self._panel_origin()
-            )
+            job = self.dashboard.start_download(url, overwrite=bool(payload.get("overwrite")))
         except LookupError as exc:
             self._send_json(404, {"error": str(exc)})
         except ValueError as exc:
@@ -551,18 +598,35 @@ class DashboardHandler(BaseHTTPRequestHandler):
     # -- responses -----------------------------------------------------------------------
 
     def _read_json(self) -> dict[str, Any]:
+        lengths = self.headers.get_all("Content-Length", [])
+        if (
+            "Transfer-Encoding" in self.headers
+            or len(lengths) != 1
+            or not re.fullmatch("[0-9]+", lengths[0])
+        ):
+            raise ValueError
+        length = int(lengths[0])
+        if not 0 < length <= MAX_BODY:
+            raise ValueError
+        body = self.rfile.read(length)
+        if len(body) != length:
+            raise ValueError
+
+        def unique(pairs):
+            data = dict(pairs)
+            if len(data) != len(pairs):
+                raise ValueError
+            return data
+
+        def invalid(value):
+            raise ValueError
+
         try:
-            length = int(self.headers.get("content-length") or 0)
-        except ValueError as exc:
-            raise ValueError("content-length is not a number") from exc
-        if length > MAX_BODY:
-            raise ValueError(f"body of {length} bytes is too large")
-        try:
-            payload = json.loads(self.rfile.read(length) or b"{}")
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"body is not json: {exc}") from exc
+            payload = json.loads(body.decode(), object_pairs_hook=unique, parse_constant=invalid)
+        except RecursionError as exc:
+            raise ValueError from exc
         if not isinstance(payload, dict):
-            raise ValueError(f"expected a json object, got {type(payload).__name__}")
+            raise ValueError
         return payload
 
     def _send(

@@ -619,44 +619,103 @@ def test_no_trigger(config, wakes, monkeypatch):
     assert not queue(config) and not wakes
 
 
-def post(dash, origin, host=HOST, url=URL, overwrite=False):
+def post(
+    dash,
+    origin,
+    host=HOST,
+    url=URL,
+    overwrite=False,
+    *,
+    address=("127.0.0.1", 8709),
+    body=None,
+    length=None,
+    path="/api/download",
+    automatic=False,
+):
     handler = object.__new__(server.DashboardHandler)
-    handler.server = SimpleNamespace(server_address=("127.0.0.1", 8709), dashboard=dash)
-    handler.path = "/api/download"
+    handler.server = SimpleNamespace(server_address=address, dashboard=dash)
+    handler.path = path
     handler.headers = Message()
     for key, values in [("Origin", origin), ("Host", host)]:
         for value in values if isinstance(values, list) else [values]:
             if value is not None:
                 handler.headers[key] = value
-    payload = json.dumps(dict(url=url, overwrite=overwrite, automatic=True)).encode()
-    handler.headers["Content-Length"] = str(len(payload))
-    handler.rfile = io.BytesIO(payload)
+    handler.headers["Referer"] = HERE
+    handler.headers["X-Forwarded-Host"] = HOST
+    if body is None:
+        body = json.dumps(dict(url=url, overwrite=overwrite, automatic=automatic)).encode()
+    handler.headers["Content-Length"] = str(len(body) if length is None else length)
+    handler.rfile = io.BytesIO(body)
     reply = []
     handler._send_json = lambda *args: reply.append(args)
     handler.do_POST()
+    if reply[0][0] == 403:
+        assert handler.close_connection and handler.rfile.tell() == 0
     return reply[0]
 
 
+PANEL_HOSTS = [
+    (HOST, ("127.0.0.1", 8709)),
+    ("localhost:8709", ("127.0.0.1", 8709)),
+    ("[::1]:8709", ("::1", 8709)),
+    ("127.0.0.1", ("127.0.0.1", 80)),
+    ("127.0.0.2:65535", ("0.0.0.0", 8080)),
+    ("localhost:1", ("127.0.0.1", 8080)),
+]
+BAD_ORIGINS = [
+    (None, HOST),
+    ("", HOST),
+    (HERE, ""),
+    (HERE, None),
+    ("null", HOST),
+    ([HERE, HERE], HOST),
+    ([HERE, "http://other"], HOST),
+    (HERE, [HOST, HOST]),
+    (HERE, [HOST, "other"]),
+    (HERE + "," + HERE, HOST),
+    ("https://" + HOST, HOST),
+    (HERE + "/", HOST),
+    ("http://localhost:8709", HOST),
+    ("http://127.0.0.1:8080", HOST),
+    ("http://other", HOST),
+    *(
+        ("http://" + host, host)
+        for host in [
+            "localhost.evil",
+            "elsewhere",
+            "0.0.0.0",
+            "192.0.2.1",
+            "user@localhost",
+            "127.1",
+            "127.00.0.1",
+            "127.0.0.1/",
+            "localhost:",
+            "localhost:0",
+            "localhost:65536",
+            "localhost:１２",
+            "localhost:+8",
+            "localhost: 8",
+            "[::2]",
+            "::1",
+            HOST + "," + HOST,
+        ]
+    ),
+]
+BAD_BODIES = [
+    (b"bad", None),
+    (b"[]", None),
+    (b"{}", -1),
+    (b"{}", "invalid"),
+    (b"{}", 0),
+    (b"{}", "+2"),
+    (b"{}", 3),
+    (b" " * 65536 + b"{}", None),
+]
+
+
 @pytest.mark.parametrize("enabled", [True, False])
-@pytest.mark.parametrize(
-    "origin,host,duplicate",
-    [
-        (HERE, HOST, None),
-        ("http://other", HOST, None),
-        (None, HOST, None),
-        ("null", HOST, None),
-        ([HERE, HERE], HOST, None),
-        (HERE, "other", None),
-        (HERE, None, None),
-        (HERE, [HOST, HOST], None),
-        ("https://" + HOST, HOST, None),
-        ("http://127.0.0.1:8080", HOST, None),
-        ("http://other:8709", "other:8709", None),
-        ("http://other", HOST, HERE),
-        (HERE, HOST, "http://other"),
-    ],
-)
-def test_dashboard_trigger(config, wakes, enabled, origin, host, duplicate):
+@pytest.mark.parametrize("host,address", PANEL_HOSTS)
+def test_dashboard_trigger(config, wakes, enabled, host, address):
     config.write_text(builtin("shots", auto=enabled))
     release = Event()
     started = Event()
@@ -678,19 +737,25 @@ def test_dashboard_trigger(config, wakes, enabled, origin, host, duplicate):
             404,
             {"error": "that clip is not in the capture logs"},
         )
-        assert not calls
-        status, body = post(dash, origin, host)
+        assert post(dash, HERE, path="/api/nope")[0] == 404
+        for body, length in BAD_BODIES:
+            assert post(dash, HERE, body=body, length=length)[0] == 400
+        for origin, bad in BAD_ORIGINS:
+            assert post(dash, origin, bad, automatic=True)[0] == 403
+            assert post(dash, origin, bad, body=b"bad")[0] == 403
+        assert not calls and not dash.jobs() and not queue(config) and not wakes
+        status, body = post(dash, "http://" + host, host, address=address)
         assert status == 202 and started.wait(5)
         job = dash._jobs[body["id"]]
         assert body.keys() == job.as_json().keys() and "automatic" not in body
-        if duplicate:
-            assert post(dash, duplicate) == (202, job.as_json())
+        assert post(dash, "http://other")[0] == 403
+        assert post(dash, HERE, automatic=True) == (202, job.as_json())
         assert not queue(config) and not wakes
     finally:
         release.set()
         dash.close()
     assert job.state == "done" and len(calls) == 1
-    assert len(queue(config)) == len(wakes) == int(enabled and origin == HERE and host == HOST)
+    assert len(queue(config)) == len(wakes) == int(enabled)
 
 
 @pytest.mark.parametrize(
@@ -2115,3 +2180,35 @@ def test_damaged_run_evidence(config, video, tmp_path, wakes, capsys, damage):
     assert workflow.drain() == 0 and read(path) == bad
     assert receipt(ticket)["failed"] == 1 and "private" not in str(receipt(ticket))
     assert cli(video) == 1 and "private" not in capsys.readouterr().err
+
+
+def test_dashboard_trigger_notifications(config, wakes, monkeypatch):
+    config.write_text(TWO)
+    notifications = []
+    original = workflow.notify_saved
+
+    def notify(*args, **kw):
+        notifications.append(args[0])
+        return original(*args, **kw)
+
+    monkeypatch.setattr(workflow, "notify_saved", notify)
+
+    def bad_header(url, dest, **kwargs):
+        dest.write_bytes(b"invalid")
+        return downloader.DownloadResult(dest, 7, 0, 7, b"invalid", 0.1)
+
+    def fail(*args, **kwargs):
+        raise OSError()
+
+    for download, overwrite, state, count in [
+        (transfer, False, "done", 1),
+        (transfer, False, "skipped", 1),
+        (transfer, True, "done", 2),
+        (fail, True, "failed", 2),
+        (bad_header, True, "done", 2),
+    ]:
+        dash = server.Dashboard(Settings.from_env(), download=download)
+        status, body = post(dash, HERE, overwrite=overwrite)
+        dash.close()
+        assert status == 202 and dash._jobs[body["id"]].state == state
+        assert len(notifications) == len(queue(config)) == len(wakes) == count

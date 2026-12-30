@@ -20,6 +20,12 @@
 
    两条不能破的规矩：**`decode_key` 永远是文本**（64 位整数，`Number()` 或任何算术都会静默丢精度，页面里用不到它的值）；**从 WeChat 页面来的文本一律走 `textContent` / `createElement`，不碰 `innerHTML`**（说明、昵称、文件名都属于此列）。
 
-   页面只跟三个端点打交道：`GET /api/state`（轮询，忙时 1 s、闲时 3 s）、`POST /api/download`（只提交它刚展示过的那条记录的裸 `url`）、`GET /files/<name>`（播放或另存，支持 Range）。
+   `GET /api/state` 轮询面板，忙时每秒一次，闲时每 3 秒一次。`POST /api/download` 只回传已展示的捕获记录的裸 `url` 和是否重下的 `overwrite`。`GET /files/<name>` 用于播放或另存，支持 Range。`GET /pictures/<摘要>/<页码或 text>` 只提供已登记的图文。
+
+   配置有效时，「本地视频和图文」增加流水线名称和成品 MP4 的临时 ID。页面用 `GET /api/workflow/state?ids=…` 查询当前页 1 至 50 个 ID（逗号分隔）的进度，包括面板单独登记的等待状态。点击「详情」才发 `GET /api/workflow/detail?video=…&pipeline=…`，只查看该视频和流水线各步的日志字段及本轮文字，不读取程序标准输出或错误输出。结果限本轮目录直接包含的普通 UTF-8 文本（`.md`、`.txt`、`.json`，每个最多 256 KiB），排除链接、隐藏文件、内部清单及备份。标题、诊断和结果一律按纯文本显示。
+
+   勾选一个或多个成品后，`POST /api/workflow` 只提交 `pipeline`（配置名）、`videos`（按勾选顺序排列的 ID 数组）和 `mode`（`resume` 续跑或 `force` 全部重跑）。只执行机主配置的步骤，重复外部操作可能再次收费。独立进程与命令行共用运行锁，等待记录在配置旁的 `workflows/panel/`，面板重启不会重发。受理返回 202，输入无效返回 400，文件或配置已变更、已有同一任务时返回 409，登记或启动失败返回 503。无配置时不请求流水线接口，配置错误只显示提示。
+
+   两个 POST 均先检查唯一的 `Host` 和 `Origin`。主机只接受 `localhost`、标准点分十进制 IPv4 回环地址或 `[::1]`，可带 1 至 65535 的十进制端口。`Origin` 须逐字等于 `http://` 加完整 `Host`，否则返回 403。Compose 回环发布和 SSH 本地转发都用浏览器看到的端口。此检查不提供身份认证。
 
 构建工具与是否上 TypeScript：M2 的结论是都不要 —— 面板这个体量用原生 DOM 更省事，所以 `package.json` 和依赖仍然没有铺。真需要了再说。构建产物（`dist/`、`node_modules/`）不进 Git。
