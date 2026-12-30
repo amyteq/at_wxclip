@@ -20,7 +20,7 @@ from tests.test_redroid import tablet as tablet
 from tests.test_workflow import config as config
 from tests.test_workflow import fake_tools as fake_tools
 from tests.test_workflow import wakes as wakes
-from wx_dlh import redroid, server, summary_cli, workflow
+from wx_dlh import ds8t, obsidian, redroid, server, summary_cli, workflow
 from wx_dlh.__main__ import main
 from wx_dlh.capture import Media
 from wx_dlh.config import Settings
@@ -76,8 +76,12 @@ def properties(note):
 @pytest.fixture
 def inline(monkeypatch, fake_tools):
     calls = []
+    monkeypatch.setattr(flow.shutil, "which", lambda name, **kwargs: name)
 
     def step(argv, cwd, env, timeout, started, **kwargs):
+        if argv[1] == "count":
+            calls.append(("count", argv[2]))
+            return 0
         assert argv[:3] == [sys.executable, "-m", "wx_dlh"]
         assert cwd == flow.ROOT and argv[5] == "--out"
         calls.append(argv[3])
@@ -192,6 +196,139 @@ def test_note_refresh(config, video, vault, wakes, inline, monkeypatch):
     assert note.read_bytes() == b"private"
 
 
+def test_note_resume_after_config_error(config, video, vault, wakes, inline, monkeypatch):
+    config.write_text(flow.builtin("summarize", "obsidian", auto=True))
+    with monkeypatch.context() as patch:
+        patch.delenv(VAULT)
+        workflow.notify_saved(video, "title", "author", source="Redroid", card_date="2024-02-29")
+        [ticket] = flow.queue(config)
+        assert workflow.drain() == 0 and not flow.queue(config) and not inline
+        batch = flow.read(config.with_suffix("") / "batches" / (ticket.stem + ".log"))
+        assert (
+            batch["reason"] == f"local: configuration error: {VAULT}: invalid or unsafe directory"
+        )
+    [state] = flow.snapshots(config)
+    pipe = workflow._state(state)["pipelines"]["local"]
+    assert pipe["status"] == "failed"
+    for step in pipe["steps"]:
+        assert step["status"] == "pending" and step["started_at"] is step["exit_code"] is None
+        assert not (state.parent / step["log"]).exists()
+    assert workflow.drain() == 0 and not inline
+    assert flow.cli(video) == 0
+    fields = properties(next(vault.iterdir()))
+    assert (fields["title"], fields["author"]) == ("title", "author")
+    assert (fields["source"], fields["date"]) == ("Redroid", "2024-02-29")
+    saved = state.read_bytes()
+    assert workflow.drain() == 0 and state.read_bytes() == saved
+    monkeypatch.delenv(VAULT)
+    workflow.notify_saved(video, "new", "metadata")
+    assert workflow.drain() == 0 and state.read_bytes() == saved
+    assert inline == ["summarize", "obsidian"]
+
+
+def test_config_error_with_run(config, video, wakes, inline, monkeypatch):
+    copy = flow.builtin("ds8t", auto=True)
+    config.write_text(
+        copy + flow.command(sys.executable, "count", "{video}") + copy.replace("local", "only")
+    )
+    monkeypatch.delenv(HOST, raising=False)
+    workflow.notify_saved(video, "needed", "writer")
+    assert workflow.drain() == 0 and not inline
+    [state] = flow.snapshots(config)
+    pipes = workflow._state(state)["pipelines"]
+    assert set(pipes) == {"local"} and "source" not in pipes["local"]
+    assert (pipes["local"]["title"], pipes["local"]["author"]) == ("needed", "writer")
+
+
+def test_automatic_metadata(config, video, wakes, inline):
+    config.write_text(
+        flow.builtin("shots", auto=True)
+        + (flow.AUTO + flow.command(sys.executable, "count", "{video}")).replace(
+            "pipelines.local", "pipelines.other"
+        )
+    )
+    workflow.notify_saved(video, "shared", "author")
+    assert workflow.drain() == 0
+    [state] = flow.snapshots(config)
+    pipelines = flow.read(state)["pipelines"]
+    assert set(pipelines) == {"local", "other"}
+    for pipe in pipelines.values():
+        assert pipe["status"] == "success"
+        assert (pipe["title"], pipe["author"]) == ("shared", "author")
+
+
+def test_stale_note_reuses_later_steps(config, video, vault, inline, capsys):
+    config.write_text(
+        flow.builtin("summarize", "obsidian")
+        + flow.command(sys.executable, "count", "{video}", name="count")
+    )
+    other = video.with_name("z.mp4")
+    other.write_bytes(video.read_bytes())
+    note = vault / f"{digest(video)}.md"
+    for _ in range(3):
+        assert flow.cli(video.parent) == 0
+        assert properties(note)["video"] == other.as_uri()
+    assert (
+        inline
+        == [
+            "summarize",
+            "obsidian",
+            ("count", str(video)),
+            "summarize",
+            "obsidian",
+            ("count", str(other)),
+        ]
+        + ["obsidian"] * 4
+    )
+    state = next(p for p in flow.snapshots(config) if flow.read(p)["video"] == str(video))
+    pipe = flow.read(state)["pipelines"]["local"]
+    steps = pipe["steps"]
+    saved = note.read_bytes()
+    note.write_bytes(saved.replace(b"synthetic", b"edited"))
+    for result in (1, 0):
+        capsys.readouterr()
+        inline.clear()
+        assert flow.cli(video, "--dry-run") == 0 and not inline
+        assert capsys.readouterr().out == f"{video}: obsidian\n"
+        assert flow.cli(video) == result and inline == ["obsidian"]
+        current = flow.read(state)["pipelines"]["local"]["steps"]
+        assert current[0] == steps[0] and current[2] == steps[2]
+        assert current[2]["status"] == "success"
+        if result:
+            assert current[1]["reason"] == "note markers invalid"
+            note.write_bytes(saved)
+    assert properties(note)["video"] == video.as_uri()
+    (Path(pipe["output_dir"]) / "summary.md").unlink()
+    inline.clear()
+    assert flow.cli(video) == 0 and inline == ["summarize", "obsidian", ("count", str(video))]
+
+
+def test_note_changed_inputs_repeat_later_steps(config, video, vault, wakes, inline, monkeypatch):
+    config.write_text(
+        flow.builtin("summarize", "obsidian", auto=True)
+        + flow.command(sys.executable, "count", "{video}")
+    )
+    data = dict(title="one", author="two", source="capture", card_date="")
+    for change in (
+        {},
+        {"title": "new"},
+        {"author": "writer"},
+        {"source": "Redroid"},
+        {"card_date": "2024-02"},
+        {"card_date": "2024-02-29"},
+    ):
+        data.update(change)
+        workflow.notify_saved(video, **data)
+        assert workflow.drain() == 0
+        assert inline == ([] if change else ["summarize"]) + ["obsidian", ("count", str(video))]
+        inline.clear()
+    monkeypatch.setenv(SUBDIR, "视频")
+    assert flow.cli(video) == 0 and inline == ["obsidian", ("count", str(video))]
+    inline.clear()
+    config.write_text(config.read_text().replace('uses="obsidian"', 'uses="obsidian"\ntimeout=10'))
+    assert flow.cli(video) == 0 and inline == ["obsidian", ("count", str(video))]
+
+
 def test_note_records(config, video, vault, wakes, inline):
     config.write_text(flow.builtin("summarize", "obsidian", auto=True))
     workflow.notify_saved(video, "one", "two")
@@ -224,42 +361,74 @@ def test_vault_boundary(config, video, vault, monkeypatch, capsys):
     config.write_text(flow.builtin("obsidian"))
     summary(video)
     outside = Path.cwd() / "outside"
-    outside.mkdir()
-    sentinel = outside / "keep"
-    sentinel.write_bytes(b"unchanged")
+    subdir = os.environ[SUBDIR]
+    (outside / subdir).mkdir(parents=True)
+    (Path("relative") / subdir).mkdir(parents=True)
+    assert direct("obsidian", video) == 0
+    note = vault / f"{digest(video)}.md"
+    sentinel = note.rename(outside / note.name)
+    original = sentinel.read_bytes()
+    summary(video, "updated")
     base = vault.parents[1]
     (base / "linked").symlink_to(outside)
     (base / "broken").symlink_to("absent")
+    (base / "file").touch()
+    invalid = [" ", "　", "x\\y", "C:abc", "a\n"]
+    for part in invalid:
+        (base / part / subdir).mkdir(parents=True)
+    before = set(Path.cwd().rglob("*"))
     monkeypatch.setattr(subprocess, "Popen", flow.forbid)
+    parts = [*invalid, ".", "视频/..", "linked", "broken", "file", "missing"]
     for key, values in [
-        (VAULT, ["relative", f"{base}/.", f"{base}/linked", f"{base}//视频", f"{base}/missing"]),
+        (
+            VAULT,
+            [
+                "relative",
+                f"{base}/",
+                f"{base.parent}//{base.name}",
+                *(f"{base}/{part}" for part in parts),
+            ],
+        ),
         (
             SUBDIR,
-            ["/", str(outside), "../outside", "linked", "broken", "missing", "视频/", "视频/."],
+            [
+                *parts,
+                "/",
+                f"/{subdir}",
+                str(outside),
+                "../outside",
+                "视频/",
+                "视频//归档 1",
+                "视频/.",
+            ],
         ),
     ]:
-        for value in [None, "", " ", *values, "a//b", "a/../b", ".", "x\\y", "C:abc", "a\n"]:
+        for value in [None, "", " ", *values]:
             with monkeypatch.context() as patch:
                 if value is None:
                     patch.delenv(key)
                 else:
                     patch.setenv(key, value)
-                assert direct("obsidian", video) == flow.cli(video) == 2
+                assert direct("obsidian", video) == 2
+                assert flow.cli(video) == 2
                 err = capsys.readouterr().err
                 assert key in err and str(base) not in err and str(outside) not in err
                 assert not config.with_suffix("").exists()
-    assert not list(vault.iterdir()) and not (base / "missing").exists()
-    note = vault / f"{digest(video)}.md"
+    assert set(Path.cwd().rglob("*")) == before
     for target in (sentinel, outside / "missing"):
         note.symlink_to(target)
-        assert direct("obsidian", video) != 0 and note.is_symlink()
+        assert direct("obsidian", video) == 33 and note.is_symlink()
         note.unlink()
     note.hardlink_to(sentinel)
-    assert direct("obsidian", video) != 0 and note.samefile(sentinel)
+    assert direct("obsidian", video) == 33 and note.samefile(sentinel)
     note.unlink()
     note.mkdir()
-    assert direct("obsidian", video) != 0 and note.is_dir()
-    assert sentinel.read_bytes() == b"unchanged" and list(outside.iterdir()) == [sentinel]
+    assert direct("obsidian", video) == 33 and note.is_dir()
+    note.rmdir()
+    os.mkfifo(note)
+    assert direct("obsidian", video) == 33 and note.is_fifo()
+    note.unlink()
+    assert sentinel.read_bytes() == original and set(Path.cwd().rglob("*")) == before
 
 
 def test_note_update(video, vault, monkeypatch):
@@ -267,11 +436,14 @@ def test_note_update(video, vault, monkeypatch):
     assert direct("obsidian", video) == 0
     note = vault / f"{digest(video)}.md"
     assert properties(note)["title"] == ""
+    assert note.stat().st_mode & 0o777 == 0o600
+    note.chmod(0o644)
     old = note.read_bytes()
     note.write_bytes(old + HAND)
     path.write_text("new")
     assert direct("obsidian", video) == 0
     good = note.read_bytes()
+    assert note.stat().st_mode & 0o777 == 0o600
     assert good.endswith(HAND) and b"new" in good and old != good
     other = video.with_name("other.mp4")
     other.write_bytes(video.read_bytes() + b"more")
@@ -377,6 +549,38 @@ def test_note_overlap(video, vault, monkeypatch, edit):
         assert note.read_bytes() == (before if edit in ("replace", "temporary") else HAND)
 
 
+def test_note_exclusive_create(video, vault, monkeypatch):
+    summary(video)
+    note = vault / f"{digest(video)}.md"
+    snapshot = obsidian._snapshot
+    checks = 0
+
+    def create_after_check(fd, name):
+        nonlocal checks
+        result = snapshot(fd, name)
+        if name == note.name:
+            checks += 1
+            if checks == 2:
+                note.write_bytes(HAND)
+        return result
+
+    monkeypatch.setattr(obsidian, "_snapshot", create_after_check)
+    assert direct("obsidian", video) == 31
+    assert note.read_bytes() == HAND and list(vault.iterdir()) == [note]
+
+
+def test_note_leftover(video, vault):
+    path = summary(video)
+    assert direct("obsidian", video) == 0
+    [note] = vault.iterdir()
+    leftover = vault / ".wx-dlh-leftover.tmp"
+    leftover.hardlink_to(note)
+    path.write_text("updated")
+    assert direct("obsidian", video) == 33 and properties(note)["sha256"] == digest(video)
+    leftover.unlink()
+    assert direct("obsidian", video) == 0 and b"updated" in note.read_bytes()
+
+
 def test_note_literals(video, vault, monkeypatch):
     note = vault / f"{digest(video)}.md"
     monkeypatch.setenv("WX_DLH_TITLE", " \n")
@@ -438,12 +642,19 @@ if tool == "ssh":
     if mode == "after" and any((home / "archive").glob("*/*.mp4")):
         fail("Broken pipe")
     os.chdir(home)
+    if mode == "occupied" and "set -C" in command:
+        [name] = shlex.split(command.split(": > ", 1)[1].split(" &&", 1)[0])
+        Path(name).write_bytes(b"owner")
+    if mode == "reserved" and "set -C" in command:
+        subprocess.run(["/bin/sh", "-c", command], check=True)
+        fail("Broken pipe")
     os.execv("/bin/sh", ["sh", "-c", command])
 
 elif tool == "stat":
     assert args[:-1] == ["-c", "%s %h %d:%i"]
     st = Path(args[-1]).stat()
-    print(st.st_size, st.st_nlink, f"{st.st_dev}:{st.st_ino}")
+    device = st.st_dev + (mode == "reboot")
+    print(st.st_size, st.st_nlink, f"{device}:{st.st_ino}")
 
 elif tool == "sha256sum":
     h = hashlib.sha256(sys.stdin.buffer.read()).hexdigest()
@@ -466,6 +677,12 @@ elif tool == "rsync":
         fail("No space left on device", 11)
     if mode == "timeout":
         fail("timeout in data send/receive", 30)
+    if mode == "no-rsync":
+        fail("rsync: not found\nconnection unexpectedly closed", 127)
+    if mode == "unwritable":
+        fail("rsync: open failed: Permission denied (13)", 23)
+    if mode == "replaced":
+        dest.rename(dest.with_suffix(".old"))
     with dest.open("ab" if "--append" in args else "wb") as f:
         f.write(b"damaged" if mode == "corrupt" else chunk)
     record("bytes", [dest.name, offset, len(chunk)])
@@ -559,6 +776,7 @@ def test_copy_args(config, video, remote, monkeypatch, capsys, implementation):
         assert call[:-1] == [*SSH[1:], "fake-1"]
         assert video.name not in call[-1]
     assert (remote / f"{digest(video)}.mp4").read_bytes() == video.read_bytes()
+    assert (remote / f"{digest(video)}.mp4").stat().st_mode & 0o777 == 0o600
 
 
 def test_copy_resume(video, remote, monkeypatch):
@@ -579,7 +797,9 @@ def test_copy_resume(video, remote, monkeypatch):
     assert direct("ds8t", video) == 0
     assert trace("bytes") == [[part.name, 0, 11], [part.name, 11, video.stat().st_size - 11]]
     assert list(remote.iterdir()) == [final] and final.read_bytes() == video.read_bytes()
+    probes = len(trace("ssh.log"))
     assert direct("ds8t", video) == 0
+    assert len(trace("ssh.log")) == probes + 2
     final.write_bytes(b"owner")
     assert direct("ds8t", video) == 27 and final.read_bytes() == b"owner"
     final.unlink()
@@ -598,14 +818,21 @@ def test_copy_staging(video, remote, monkeypatch, keep_video):
     [record] = (Path("out") / video.stem).iterdir()
     [part] = remote.iterdir()
     receipt = record.read_bytes()
-    record.write_bytes(b"../../foreign; command")
-    assert direct("ds8t", video) == 27
+    assert re.fullmatch(rb"[0-9a-f]{32}", receipt) and receipt.decode() in part.name
+    for invalid in (b"../../foreign; command", receipt * 2, b"!" * 32):
+        record.write_bytes(invalid)
+        assert direct("ds8t", video) == 27 and record.read_bytes() == invalid
     assert "foreign" not in Path("ssh.log").read_text()
     record.write_bytes(receipt)
+    alias = Path("alias")
+    alias.hardlink_to(record)
+    assert direct("ds8t", video) == 27 and record.samefile(alias)
+    record.unlink()
+    record.symlink_to(alias.resolve())
+    assert direct("ds8t", video) == 27 and record.is_symlink()
+    record.unlink()
+    alias.rename(record)
     original = part.rename(remote / "original")
-    part.write_bytes(original.read_bytes())
-    assert direct("ds8t", video) == 27 and part.read_bytes() == original.read_bytes()
-    part.unlink()
     part.symlink_to(original)
     assert direct("ds8t", video) == 27 and part.is_symlink()
     part.unlink()
@@ -613,6 +840,82 @@ def test_copy_staging(video, remote, monkeypatch, keep_video):
     part.write_bytes(video.read_bytes())
     assert direct("ds8t", video) == 0 and len(trace("bytes")) == 1
     assert digest(next(remote.iterdir())) == digest(video)
+
+
+@pytest.mark.parametrize("fault", ["deleted", "empty", "reboot", "reserved"])
+def test_copy_restart(video, remote, monkeypatch, keep_video, fault):
+    monkeypatch.setenv("FAULT", "reserved" if fault == "reserved" else "interrupt")
+    assert direct("ds8t", video) == 24
+    [part] = remote.iterdir()
+    [record] = (Path("out") / video.stem).iterdir()
+    if fault == "deleted":
+        part.unlink()
+    elif fault == "empty":
+        record.write_bytes(b"")
+    monkeypatch.setenv("FAULT", "reboot" if fault == "reboot" else "")
+    assert direct("ds8t", video) == 0
+    assert (
+        not record.exists() and (remote / f"{digest(video)}.mp4").read_bytes() == video.read_bytes()
+    )
+    name, offset, sent = trace("bytes")[-1]
+    assert offset == (11 if fault == "reboot" else 0)
+    assert sent == video.stat().st_size - offset
+    if fault == "empty":
+        assert name != part.name and part.read_bytes() == video.read_bytes()[:11]
+    else:
+        assert name == part.name and not part.exists()
+
+
+def test_copy_reserved_by_other(video, remote, monkeypatch, keep_video):
+    monkeypatch.setattr(ds8t.secrets, "token_hex", lambda n: "ab" * n)
+    occupied = remote / f".wx-dlh-{digest(video)}-{'ab' * 16}.part"
+    occupied.write_bytes(video.read_bytes()[:11])
+    for _ in range(2):
+        assert direct("ds8t", video) == 27
+        assert occupied.read_bytes() == video.read_bytes()[:11] and not Path("rsync.log").exists()
+
+
+def test_copy_reservation_conflict(video, remote, monkeypatch, keep_video):
+    monkeypatch.setenv("FAULT", "interrupt")
+    assert direct("ds8t", video) == 24
+    [part] = remote.iterdir()
+    [record] = (Path("out") / video.stem).iterdir()
+    token = record.read_bytes()
+    part.unlink()
+    monkeypatch.setenv("FAULT", "occupied")
+    for _ in range(2):
+        assert direct("ds8t", video) == 27
+        assert part.read_bytes() == b"owner" and record.read_bytes() == token
+
+
+def test_copy_replaced_during_append(video, remote, monkeypatch, keep_video):
+    monkeypatch.setenv("FAULT", "replaced")
+    assert direct("ds8t", video) == 27
+    [part] = remote.glob("*.part")
+    assert part.read_bytes() == video.read_bytes() and not list(remote.glob("*.mp4"))
+
+
+@pytest.mark.parametrize("content", ["partial", "different", "same"])
+def test_copy_existing_with_record(video, remote, monkeypatch, keep_video, content):
+    monkeypatch.setenv("FAULT", "interrupt")
+    assert direct("ds8t", video) == 24
+    monkeypatch.delenv("FAULT")
+    [record] = (Path("out") / video.stem).iterdir()
+    [part] = remote.iterdir()
+    data = video.read_bytes()
+    final = remote / f"{digest(video)}.mp4"
+    final.write_bytes(data)
+    if content != "partial":
+        part.write_bytes(data if content == "same" else b"x" * len(data))
+    before = part.read_bytes()
+    foreign = remote / ".wx-dlh-foreign.part"
+    foreign.write_bytes(data)
+    assert direct("ds8t", video) == 0 and len(trace("bytes")) == 1
+    assert final.read_bytes() == foreign.read_bytes() == data
+    if content == "same":
+        assert not part.exists() and not record.exists()
+    else:
+        assert part.read_bytes() == before and record.exists()
 
 
 def test_copy_unsafe_target(video, remote, keep_video):
@@ -639,8 +942,12 @@ def test_copy_overlap(video, remote, monkeypatch, mode, code):
     else:
         assert direct("ds8t", video) == code
         if mode == "after":
+            [record] = (Path("out") / video.stem).iterdir()
+            [duplicate] = remote.glob("*.part")
+            assert duplicate.samefile(final)
             monkeypatch.delenv("FAULT")
             assert direct("ds8t", video) == 0
+            assert not duplicate.exists() and not record.exists()
             assert len(trace("bytes")) == 1
     assert final.read_bytes() == (b"owner" if mode == "other" else video.read_bytes())
 
@@ -649,7 +956,12 @@ FAILURES = [
     ("ssh:Could not resolve hostname", 20, "host unreachable"),
     ("ssh:No route to host", 20, "host unreachable"),
     ("ssh:Connection refused", 20, "host unreachable"),
+    ("ssh:Host is down", 20, "host unreachable"),
+    ("ssh:Network is down", 20, "host unreachable"),
     ("ssh:Permission denied (publickey)", 21, "authentication refused"),
+    ("ssh:Too many authentication failures", 21, "authentication refused"),
+    ("ssh:Permission denied (password)", 21, "authentication refused"),
+    ("ssh:Permission denied (keyboard-interactive)", 21, "authentication refused"),
     ("missing", 22, "target directory missing"),
     ("full", 23, "disk full"),
     ("interrupt", 24, "connection lost"),
@@ -659,6 +971,8 @@ FAILURES = [
     ("ssh:Connection timed out", 26, "timeout"),
     ("other", 27, "remote conflict"),
     ("ssh:Unknown failure", 28, "transfer failed"),
+    ("no-rsync", 28, "transfer failed"),
+    ("unwritable", 28, "transfer failed"),
     ("ssh:Bad configuration option: ConnectTimeout", 28, "transfer failed"),
     ("unsupported", 28, "transfer failed"),
     ("malformed", 28, "transfer failed"),
@@ -842,6 +1156,10 @@ def test_archive_readme(config, video, vault, remote, monkeypatch, request, caps
     text = (flow.ROOT / "README.md").read_text(encoding="utf-8")
     examples = text.split("### 可配置的后处理流水线")[1].split("## 目录")[0].split("```toml\n")
     assert len(examples) == 3
+    archive = examples[2]
+    assert "笔记权限为 600" in archive and "远端视频权限为 600" in archive
+    assert "note write failed" in archive and ".wx-dlh-*.tmp" in archive
+    assert ".wx-dlh-*.part" in archive and ".ds8t-*" in archive
     config.write_text(examples[2].split("```")[0], encoding="utf-8")
     workflow.notify_saved(video)
     with monkeypatch.context() as patch:

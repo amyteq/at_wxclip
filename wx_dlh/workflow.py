@@ -514,7 +514,7 @@ def _plan(job, name, steps, previous, directory, run_id, resume):
             if _complete(directory, uses, job):
                 records.append(old)
                 continue
-            reusable = False
+            reusable = uses == "obsidian"
         records.append(
             dict(
                 name=step["name"],
@@ -604,16 +604,18 @@ def _failure(records):
     )
 
 
-def _run(root, job, name, steps, *, preview=False, force=False, task=None):
+def _run(root, job, name, steps, *, preview=False, force=False, task=None, config_error=None):
     key = _digest(job["video"])
     path = root / "videos" / key / "state.json"
     version = {k: job[k] for k in ("video", "size", "mtime_ns")}
     state = _state(path) if path.exists() else {}
-    if state and not preview:
+    if state and not preview and not config_error:
         _recover(path, state)
     if not version.items() <= state.items():
         state = dict(version=1, **version, pipelines={})
     previous = state["pipelines"].get(name, {})
+    if config_error and previous:
+        return "failed", config_error
     manual_ns = previous.get("manual_ns", 0) if task else time.time_ns()
     if not task and not preview and (latest := _next(root, newest=True)):
         manual_ns = max(manual_ns, int(latest.name[:20]))
@@ -662,12 +664,15 @@ def _run(root, job, name, steps, *, preview=False, force=False, task=None):
             previous["manual_ns"] = manual_ns
             _write(path, state)
         return "skipped", reuse_reason or "already completed"
-    pipe = dict(output_dir=str(directory), status="running", steps=records, task=task)
+    status = "failed" if config_error else "running"
+    pipe = dict(output_dir=str(directory), status=status, steps=records, task=task)
     pipe.update(title=job["title"], author=job["author"], manual_ns=manual_ns)
     if "obsidian" in job["archives"]:
         pipe.update(source=job.get("source", "local"), card_date=job.get("card_date", ""))
     state["pipelines"][name] = pipe
     _write(path, state)
+    if config_error:
+        return "failed", config_error
     stop = False
     for step, record in zip(steps, records, strict=True):
         if record["status"] == "failed":
@@ -810,19 +815,24 @@ def _dispatch(home, path, job):
             status, reason = "failed", "steps changed"
         else:
             steps = pipe["steps"]
+            error = None
             try:
                 targets = _archive_settings(steps)
             except ConfigError as exc:
-                status, reason = "failed", f"configuration error: {exc}"
+                error = f"configuration error: {exc}"
+                targets = {s["uses"]: None for s in steps if s.get("uses") in ARCHIVES}
+            inputs = dict(current, archives=targets)
+            needs_text = "obsidian" in targets or any("run" in step for step in steps)
+            if "obsidian" in targets:
+                inputs.update(source=job.get("source", "local"), card_date=job.get("card_date", ""))
+            elif targets and not needs_text:
+                inputs.update(title="", author="")
+            if error and not needs_text:
+                status, reason = "failed", error
             else:
-                inputs = dict(current, archives=targets)
-                if "obsidian" in targets:
-                    inputs.update(
-                        source=job.get("source", "local"), card_date=job.get("card_date", "")
-                    )
-                elif not any("run" in step for step in steps):
-                    inputs.update(title="", author="")
-                status, reason = _run(home / "workflows", inputs, name, steps, task=path.stem)
+                status, reason = _run(
+                    home / "workflows", inputs, name, steps, task=path.stem, config_error=error
+                )
         statuses.add(status)
         if reason:
             reasons.append(f"{name}: {reason}")

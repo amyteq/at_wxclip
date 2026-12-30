@@ -33,9 +33,11 @@ DIAGNOSTICS = {
         b"name or service not known",
         b"no route to host",
         b"network is unreachable",
+        b"host is down",
+        b"network is down",
         b"connection refused",
     ),
-    21: (b"permission denied (publickey", b"authentication failed"),
+    21: (b"too many authentication failures", b"authentication failed"),
     23: (b"no space left on device",),
     24: (
         b"connection reset",
@@ -78,7 +80,11 @@ def _run(argv):
         stderr=subprocess.PIPE,
     )
     if result.returncode:
+        if argv[0] == "rsync" and result.returncode == 127:
+            raise TransferError(28)
         diagnostic = result.stderr.lower()
+        if re.search(rb"permission denied \([a-z]", diagnostic):
+            raise TransferError(21)
         if re.search(rb"\b(?:timed out|timeout)\b", diagnostic) or (
             argv[0] == "rsync" and result.returncode in (30, 35)
         ):
@@ -144,28 +150,19 @@ def _prefix(video, length):
     return digest.hexdigest()
 
 
-def _staging(host, directory, digest, record):
-    """Only an exclusive reservation made by this round authorizes a resume."""
-    if os.path.lexists(record):
-        info = record.lstat()
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 100:
-            raise TransferError(27)
-        match = re.fullmatch(rb"([a-f0-9]{32}) (\d+:\d+)", record.read_bytes())
-        if not match:
-            raise TransferError(27)
-        token, identity = (group.decode() for group in match.groups())
-    else:
-        token, identity = secrets.token_hex(16), None
-    name = f"{directory}/.wx-dlh-{digest}-{token}.part"
-    part = _probe(host, name, reserve=identity is None)
-    if not part or part.links != 1 or (identity and identity != part.identity):
+def _token(record):
+    if not os.path.lexists(record):
+        return None
+    info = record.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size not in (0, 32):
         raise TransferError(27)
-    if not identity:
-        if part.size:
-            raise TransferError(27)
-        with record.open("x", encoding="ascii") as stream:
-            stream.write(f"{token} {part.identity}")
-    return name, part
+    if not info.st_size:
+        record.unlink()
+        return None
+    token = record.read_bytes()
+    if not re.fullmatch(rb"[a-f0-9]{32}", token):
+        raise TransferError(27)
+    return token.decode()
 
 
 def _publish(host, name, final, digest):
@@ -184,6 +181,17 @@ def _publish(host, name, final, digest):
         raise TransferError(25 if created else 27)
 
 
+def _cleanup(host, name, record, digest, identity=None):
+    duplicate = _probe(host, name)
+    if (
+        duplicate
+        and duplicate.digest == digest
+        and (not identity or duplicate.identity == identity)
+    ):
+        _ssh(host, f"rm {shlex.quote(name)}")
+        record.unlink()
+
+
 def _copy(host, directory, video, bundle):
     digest = video_digest(video)
     video = video.resolve(strict=True)
@@ -191,16 +199,35 @@ def _copy(host, directory, video, bundle):
     _check_directory(host, directory)
     final = f"{directory}/{digest}.mp4"
     existing = _probe(host, final)
-    if existing:
-        if existing.digest != digest:
-            raise TransferError(27)
-        return
+    if existing and existing.digest != digest:
+        raise TransferError(27)
 
     key = hashlib.sha256(f"{host}:{final}".encode()).hexdigest()
-    bundle.mkdir(parents=True, exist_ok=True)
     record = bundle / f".ds8t-{key}"
-    name, part = _staging(host, directory, digest, record)
-    if part.size > size:
+    token = _token(record)
+    fresh = token is None
+    if fresh:
+        if existing:
+            return
+        bundle.mkdir(parents=True, exist_ok=True)
+        token = secrets.token_hex(16)
+        with record.open("x", encoding="ascii") as stream:
+            stream.write(token)
+    name = f"{directory}/.wx-dlh-{digest}-{token}.part"
+    if existing:
+        return _cleanup(host, name, record, digest)
+    part = None if fresh else _probe(host, name)
+    if not part:
+        try:
+            part = _probe(host, name, reserve=True)
+        except TransferError as exc:
+            # A fresh name collision must not authorize a later resume.
+            if fresh and exc.code == 27:
+                record.unlink()
+            raise
+        if part.size:
+            raise TransferError(27)
+    if part.links != 1 or part.size > size:
         raise TransferError(27)
     expected = digest if part.size == size else _prefix(video, part.size)
     if part.digest != expected:
@@ -227,11 +254,7 @@ def _copy(host, directory, video, bundle):
         if complete.digest != digest:
             raise TransferError(25)
     _publish(host, name, final, digest)
-    # Only remove our own verified staging name, even if another machine won.
-    duplicate = _probe(host, name)
-    if duplicate and duplicate.identity == part.identity and duplicate.digest == digest:
-        _ssh(host, f"rm {shlex.quote(name)}")
-        record.unlink()
+    _cleanup(host, name, record, digest, part.identity)
 
 
 def command(args):
