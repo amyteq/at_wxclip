@@ -624,7 +624,7 @@ def record(label, data):
         print(json.dumps(data), file=f)
 
 def fail(message, code=255):
-    print("private detail", message, file=sys.stderr)
+    print(message, "private detail", file=sys.stderr)
     sys.exit(code)
 
 if tool in ("ssh", "rsync"):
@@ -677,18 +677,9 @@ elif tool == "rsync":
     data = src.read_bytes()
     offset = dest.stat().st_size if "--append" in args else 0
     chunk = data[offset:11] if mode == "interrupt" else data[offset:]
-    if mode == "full":
-        fail("No space left on device", 11)
-    if mode == "timeout":
-        fail("timeout in data send/receive", 30)
-    if mode == "no-rsync":
-        fail("rsync: not found\nconnection unexpectedly closed", 127)
-    if mode == "not-executable":
-        fail("rsync: Permission denied\nconnection unexpectedly closed", 126)
-    if mode == "closed-transfer":
-        fail("Connection to fake-1 closed by remote host.")
-    if mode == "unwritable":
-        fail("rsync: open failed: Permission denied (13)", 23)
+    if mode.startswith("rsync:"):
+        _, code, message = mode.split(":", 2)
+        fail(message, int(code))
     if mode == "replaced":
         dest.rename(dest.with_suffix(".old"))
     with dest.open("ab" if "--append" in args else "wb") as f:
@@ -998,6 +989,8 @@ def test_copy_overlap(video, remote, monkeypatch, mode, code):
     assert final.read_bytes() == (b"owner" if mode == "other" else video.read_bytes())
 
 
+CLOSED = "rsync: connection unexpectedly closed"
+PIPE = "rsync: [sender] write error: Broken pipe (32)"
 FAILURES = [
     ("ssh:Could not resolve hostname", 20, "host unreachable"),
     ('ssh:Could not resolve host "fake-1"', 20, "host unreachable"),
@@ -1008,32 +1001,46 @@ FAILURES = [
     ("ssh:Connection refused", 20, "host unreachable"),
     ("ssh:Host is down", 20, "host unreachable"),
     ("ssh:Network is down", 20, "host unreachable"),
+    (f"rsync:255:ssh: Connection refused\n{CLOSED}", 20, "host unreachable"),
     ("ssh:Permission denied (publickey)", 21, "authentication refused"),
     ("ssh:Too many authentication failures", 21, "authentication refused"),
     ("ssh:Permission denied (password)", 21, "authentication refused"),
     ("ssh:Permission denied (keyboard-interactive)", 21, "authentication refused"),
-    ("ssh:Permission denied, please try again.", 21, "authentication refused"),
+    (f"rsync:12:Permission denied (publickey)\n{CLOSED}", 21, "authentication refused"),
     ("missing", 22, "target directory missing"),
-    ("full", 23, "disk full"),
+    (f"rsync:11:rsync: [receiver] No space left on device (28)\n{PIPE}", 23, "disk full"),
     ("interrupt", 24, "connection lost"),
     ("ssh:Connection to fake-1 closed by remote host.", 24, "connection lost"),
-    ("closed-transfer", 24, "connection lost"),
+    (f"rsync:255:Connection to fake-1 closed by remote host.\n{CLOSED}", 24, "connection lost"),
+    (f"rsync:12:{CLOSED}\nConnection reset by peer", 24, "connection lost"),
+    (f"rsync:255:{CLOSED}", 24, "connection lost"),
     ("closed-part", 24, "connection lost"),
     ("closed-final", 24, "connection lost"),
     ("ssh:Received disconnect from fake-1 port 22:11: Bye", 24, "connection lost"),
     ("ssh:Disconnected from fake-1 port 22", 24, "connection lost"),
     ("corrupt", 25, "checksum mismatch"),
     ("changed", 25, "checksum mismatch"),
-    ("timeout", 26, "timeout"),
+    ("rsync:30:rsync error: timeout in data send/receive", 26, "timeout"),
+    (f"rsync:30:{PIPE}", 26, "timeout"),
+    (f"rsync:35:{CLOSED}", 26, "timeout"),
     ("ssh:Connection timed out", 26, "timeout"),
     ("other", 27, "remote conflict"),
     ("ssh:Unknown failure", 28, "transfer failed"),
-    ("no-rsync", 28, "transfer failed"),
-    ("not-executable", 28, "transfer failed"),
+    ("ssh:Permission denied, please try again.", 28, "transfer failed"),
+    (f"ssh:{PIPE}", 28, "transfer failed"),
+    (f"rsync:127:rsync: not found\n{CLOSED}", 28, "transfer failed"),
+    (f"rsync:126:rsync: Permission denied\n{CLOSED}", 28, "transfer failed"),
+    (f"rsync:11:rsync: [receiver] Disk quota exceeded\n{PIPE}", 28, "transfer failed"),
+    (f"rsync:11:rsync: [receiver] File too large\n{PIPE}", 28, "transfer failed"),
+    (f"rsync:12:rsync: [receiver] Input/output error\n{CLOSED}", 28, "transfer failed"),
+    (f"rsync:12:{CLOSED}", 28, "transfer failed"),
+    (f"rsync:12:Permission denied, please try again.\n{CLOSED}", 28, "transfer failed"),
+    ("rsync:12:rsync: Permission denied (publickey)", 28, "transfer failed"),
+    ("rsync:12:rsync error: Connection refused", 28, "transfer failed"),
     ("ssh:Host key verification failed.", 28, "transfer failed"),
     ("ssh:Connection to fake-1 closed.", 28, "transfer failed"),
     ("ssh:Connection corrupted", 28, "transfer failed"),
-    ("unwritable", 28, "transfer failed"),
+    ("rsync:23:rsync: open failed: Permission denied (13)", 28, "transfer failed"),
     ("ssh:Bad configuration option: ConnectTimeout", 28, "transfer failed"),
     ("unsupported", 28, "transfer failed"),
     ("malformed", 28, "transfer failed"),
@@ -1227,6 +1234,8 @@ def test_archive_readme(config, video, vault, remote, monkeypatch, request, caps
     assert "note write failed" in archive and ".wx-dlh-*.tmp" in archive
     assert ".wx-dlh-*.part" in archive and ".ds8t-*" in archive
     assert "校验值.mp4" in archive and "删除暂存件无效" in archive
+    assert "若内容不同，或是符号链接、目录等非普通文件，请核对后移走该项" in archive
+    assert "同内容硬链接无需移走" in archive
     assert "读不出标识" in archive and "只会让复制从头开始" in archive
     config.write_text(examples[2].split("```")[0], encoding="utf-8")
     workflow.notify_saved(video)

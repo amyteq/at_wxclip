@@ -27,7 +27,7 @@ REASONS = {
     28: "transfer failed",
 }
 SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=yes"]
-DIAGNOSTICS = {
+SSH_DIAGNOSTICS = {
     20: (
         b"could not resolve host",
         b"could not resolve name",
@@ -41,7 +41,6 @@ DIAGNOSTICS = {
         b"connection refused",
     ),
     21: (b"too many authentication failures", b"authentication failed"),
-    23: (b"no space left on device",),
     24: (
         b"connection reset",
         b"broken pipe",
@@ -86,19 +85,19 @@ def _run(argv):
         stderr=subprocess.PIPE,
     )
     if result.returncode:
-        if argv[0] == "rsync" and result.returncode in (126, 127):
-            raise TransferError(28)
-        diagnostic = result.stderr.lower()
-        if re.search(rb"permission denied(?: \([a-z]|, please try again\.)", diagnostic):
+        rsync_code = result.returncode if argv[0] == "rsync" else None
+        error = result.stderr.lower()
+        ssh = b"\n".join(line for line in error.splitlines() if not line.startswith(b"rsync"))
+        if re.search(rb"permission denied \([a-z]", ssh):
             raise TransferError(21)
-        if re.search(rb"\b(?:timed out|timeout)\b", diagnostic) or (
-            argv[0] == "rsync" and result.returncode in (30, 35)
-        ):
+        if rsync_code in (30, 35) or re.search(rb"\b(?:timed out|timeout)\b", error):
             raise TransferError(26)
-        for code, fragments in DIAGNOSTICS.items():
-            if any(fragment in diagnostic for fragment in fragments):
+        if b"no space left on device" in error:
+            raise TransferError(23)
+        for code, fragments in SSH_DIAGNOSTICS.items():
+            if any(fragment in ssh for fragment in fragments):
                 raise TransferError(code)
-        raise TransferError(28)
+        raise TransferError(24 if rsync_code == 255 else 28)
     return result.stdout
 
 
