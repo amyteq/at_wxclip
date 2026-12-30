@@ -1,0 +1,1277 @@
+"""Offline workflow contracts. Only synthetic MP4 headers and local stand-ins."""
+
+import io
+import json
+import os
+import random
+import subprocess
+import sys
+import time
+from email.message import Message
+from pathlib import Path
+from threading import Event
+from types import SimpleNamespace
+
+import pytest
+
+from tests import test_redroid as device
+from tests.test_redroid import replay as replay
+from tests.test_redroid import tablet as tablet
+from tests.test_summarize import _FAKE_CLI, _running
+from wx_dlh import downloader, redroid, server, summarize, summary_cli, workflow
+from wx_dlh import pipeline as capture
+from wx_dlh.__main__ import main
+from wx_dlh.capture import Media
+from wx_dlh.config import Settings
+
+ROOT = Path(__file__).resolve().parents[1]
+HEADER = b"0000ftypisom"
+LOCAL = '[pipelines.local]\n[[pipelines.local.steps]]\nname="frames"\nuses="shots"\n'
+
+
+@pytest.fixture
+def config(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PYTHONPATH", str(ROOT))
+    monkeypatch.setenv("WX_DLH_PROCESS_DIR", str(tmp_path / "results"))
+    path = Path(os.environ["XDG_CONFIG_HOME"]) / "wx-dlh/workflows.toml"
+    path.parent.mkdir(parents=True)
+    return path
+
+
+def cli(*targets, name="local"):
+    return main(["workflow", name, *map(str, targets)])
+
+
+def command(*argv, name="one", **options):
+    step = f'[[pipelines.local.steps]]\nname="{name}"\nrun={json.dumps(argv)}\n'
+    return step + "".join(f"{k}={json.dumps(v)}\n" for k, v in options.items())
+
+
+def forbid(*args, **kwargs):
+    pytest.fail("unexpected launch")
+
+
+def test_config_source(config, video, monkeypatch, capsys):
+    monkeypatch.setattr(subprocess, "Popen", forbid)
+    Path("downloads").mkdir()
+    for folder in [Path.cwd(), Path("downloads")]:
+        (folder / "workflows.toml").write_text(LOCAL)
+    Path(".env").write_text(f"XDG_CONFIG_HOME={Path.cwd()}\n")
+    assert cli(video, "--dry-run") == 2
+    assert not config.with_suffix("").exists()
+    config.write_text(LOCAL)
+    assert cli(video, "--dry-run") == 0
+    config.write_text(LOCAL + LOCAL.replace("local", "other"))
+    assert cli(video, "--dry-run", name="other") == 0
+    config.unlink()
+    config.symlink_to(Path.cwd() / "workflows.toml")
+    assert cli(video, "--dry-run") == 2
+    monkeypatch.setenv("XDG_CONFIG_HOME", "config")
+    assert cli(video, "--dry-run") == 2
+    assert "XDG_CONFIG_HOME" in capsys.readouterr().err
+    monkeypatch.delenv("XDG_CONFIG_HOME")
+    default = Path.home() / ".config/wx-dlh/workflows.toml"
+    default.parent.mkdir(parents=True)
+    default.write_text(LOCAL)
+    assert cli(video, "--dry-run") == 0
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "!!!",
+        'unknown="private"',
+        'uses="private"',
+        'uses="extract"\nrun=["private"]',
+        "",
+        "run=[]",
+        'run=["private", 4]',
+        'uses="shots"\ntimeout=true',
+        'uses="shots"\ntimeout=0',
+        'uses="shots"\ncontinue_on_error=1',
+        'uses="shots"\n[[pipelines.other.steps]]\nname="two"\nuses="shots"',
+        'uses="shots"\n[[pipelines.other.steps]]\nname="bad name"\nuses="shots"',
+        'uses="shots"\n[pipelines.third]\non=["private"]\nsteps=[]',
+    ],
+)
+def test_config_error(config, video, bad, monkeypatch, capsys):
+    monkeypatch.setattr(subprocess, "Popen", forbid)
+    config.write_text(LOCAL + '[[pipelines.other.steps]]\nname="two"\n' + bad)
+    assert cli(video) == 2
+    error = capsys.readouterr().err
+    assert "workflows.toml" in error and ("pipelines" in error or "line" in error)
+    assert "private" not in error
+    assert not config.with_suffix("").exists()
+
+
+@pytest.mark.parametrize(
+    "run",
+    [
+        '"private"',
+        '[""]',
+        '["{video}"]',
+        '["x{out}"]',
+        '["tool","{title}"]',
+        '["tool","\\u0000"]',
+        '["/bin/sh","-c","private"]',
+        '["cmd.exe","/c","private"]',
+        '["Powershell","-Command","private"]',
+        '["job.BAT"]',
+        '["job.cmd"]',
+    ],
+)
+def test_run_rejected(config, run, video, monkeypatch, capsys):
+    monkeypatch.setattr(subprocess, "Popen", forbid)
+    config.write_text(f'[[pipelines.local.steps]]\nname="x"\nrun={run}')
+    assert cli(video) == 2
+    assert "private" not in capsys.readouterr().err
+
+
+def test_targets(config, tmp_path, capsys):
+    config.write_text(LOCAL)
+    folder = tmp_path / "videos"
+    sub = folder / "sub"
+    sub.mkdir(parents=True)
+    a, b = folder / "a.Mp4", folder / "b.mp4"
+    assert cli(folder, "--dry-run") == 2
+    assert cli(a, "--dry-run") == 2
+    for path in [b, a, sub / "nested.mp4", folder / "part.mp4.part"]:
+        path.write_bytes(HEADER)
+    (folder / "link.mp4").symlink_to(a)
+    assert cli(a, name="unknown") == 2
+    for targets, expected in [([b], [b]), ([b, a, folder], [b, a]), ([folder], [a, b])]:
+        assert cli(*targets, "--dry-run") == 0
+        assert capsys.readouterr().out.splitlines() == [f"{p}: frames" for p in expected]
+
+
+def test_preview(config, video, monkeypatch, capsys):
+    config.write_text(command(sys.executable, "-V") + command(sys.executable, "-V", name="two"))
+
+    def preview(expected, *flags):
+        before = {p: p.stat().st_mtime_ns for p in Path.cwd().rglob("*")}
+        with monkeypatch.context() as patch:
+            patch.setattr(subprocess, "Popen", forbid)
+            assert cli(video, "--dry-run", *flags) == 0
+        assert capsys.readouterr().out.strip() == f"{video}: {expected}"
+        assert before == {p: p.stat().st_mtime_ns for p in Path.cwd().rglob("*")}
+
+    preview("one two")
+    assert cli(video) == 0
+    capsys.readouterr()
+    preview("skipped")
+    preview("one two", "--force")
+
+
+def read(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def snapshots(config):
+    return list(config.with_suffix("").glob("videos/*/state.json"))
+
+
+def pipeline(config):
+    [path] = snapshots(config)
+    return read(path)["pipelines"]["local"]
+
+
+def recording(tmp_path, *labels):
+    script = tmp_path / "record.py"
+    script.write_text(
+        "import sys, pathlib\n"
+        "with pathlib.Path(sys.argv[1]).open('a') as log: print(sys.argv[2], file=log)\n"
+        "sys.exit(int(pathlib.Path(sys.argv[3]).name.startswith('bad')))\n"
+    )
+    return "".join(
+        command(
+            sys.executable, str(script), str(tmp_path / "calls"), label, "{video}", name=label[0]
+        )
+        for label in labels
+    )
+
+
+def test_resume(config, tmp_path, video, capsys):
+    config.write_text(recording(tmp_path, "a", "b", "c"))
+
+    def attempt(want, *flags):
+        (tmp_path / "calls").write_text("")
+        assert cli(video, *flags) == 0
+        assert Path("calls").read_text().splitlines() == want.split()
+        return pipeline(config)
+
+    first = attempt("a b c")
+    config.write_text(config.read_text() + "# note\n")
+    assert attempt("") == first
+    config.write_text(recording(tmp_path, "a", "b2", "c"))
+    second = attempt("b2 c")
+    assert second["steps"][0] == first["steps"][0]
+    assert second["steps"][1]["log"] != first["steps"][1]["log"]
+    config.write_text(recording(tmp_path, "c", "b2", "a"))
+    attempt("c b2 a")
+    video.write_bytes(HEADER + b"replacement")
+    new = attempt("c b2 a")
+    forced = attempt("c b2 a", "--force")
+    assert len({p["output_dir"] for p in [first, new, forced]}) == 3
+    [path] = snapshots(config)
+    path.write_text('{"version":1}')
+    assert cli(video) == 1
+    assert path.read_text() == '{"version":1}'
+    assert "state" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("keep", [True, False])
+@pytest.mark.parametrize("failure", ["missing", "exit", "timeout"])
+def test_failure_policy(config, tmp_path, video, capsys, failure, keep):
+    bad = tmp_path / "bad.mp4"
+    bad.write_bytes(HEADER)
+    good = tmp_path / "good.mp4"
+    good.write_bytes(HEADER)
+    if failure == "exit":
+        step = recording(tmp_path, "a")
+    elif failure == "timeout":
+        step = command(
+            sys.executable,
+            "-c",
+            "import sys,time;time.sleep(30 if 'bad.mp4' in sys.argv[1] else 0)",
+            "{video}",
+            name="a",
+            timeout=1,
+        )
+    else:
+        step = command("wx-dlh-missing-test-command", name="a")
+    config.write_text(step + f"continue_on_error={json.dumps(keep)}\n" + recording(tmp_path, "z"))
+    if failure != "missing":
+        assert cli(video) == 0
+        capsys.readouterr()
+        assert cli(bad, good, video) == 1
+        assert "success=1 failed=1 skipped=1" in capsys.readouterr().out
+    else:
+        assert cli(bad) == 1
+    state = next(read(p) for p in snapshots(config) if read(p)["video"] == str(bad))
+    first, last = state["pipelines"]["local"]["steps"]
+    assert first["status"] == "failed" and first["reason"]
+    if failure == "timeout":
+        assert "timeout" in first["reason"]
+    assert last["status"] == ("failed" if keep else "skipped")
+
+
+def test_run_argv(config, tmp_path, video):
+    target = video.rename(tmp_path / "-{out} a b.mp4")
+    script = tmp_path / "fake tool.py"
+    script.write_text(
+        "import sys,json,os,pathlib\n"
+        "pathlib.Path(sys.argv[1]).write_text(json.dumps([sys.argv[2:],os.getcwd(),"
+        " os.environ['WX_DLH_TITLE'],os.environ['WX_DLH_AUTHOR']]))\n"
+        "print('sensitive output')\n"
+    )
+    config.write_text(
+        command(
+            sys.executable,
+            str(script),
+            str(tmp_path / "args"),
+            "private={video}:{out}",
+            "{video}",
+            "--",
+            "",
+        )
+    )
+    assert cli(target) == 0
+    output = pipeline(config)["output_dir"]
+    argv, cwd, title, author = read(Path("args"))
+    assert argv == [f"private={target}:{output}", str(target), "--", ""]
+    assert Path(cwd) == ROOT and title == author == ""
+    [path] = snapshots(config)
+    log = path.parent / pipeline(config)["steps"][0]["log"]
+    assert "private=" not in path.read_text() + log.read_text()
+    assert "sensitive output" not in log.read_text()
+
+
+def test_state_snapshot(config, video, tmp_path, monkeypatch):
+    config.write_text(recording(tmp_path, "a", "b"))
+    assert cli(video) == 0
+    [path] = snapshots(config)
+    before = path.read_bytes()
+    state = read(path)
+    assert (state["version"], state["video"], state["size"], state["mtime_ns"]) == (
+        1,
+        str(video),
+        video.stat().st_size,
+        video.stat().st_mtime_ns,
+    )
+    for step in pipeline(config)["steps"]:
+        assert step["started_at"] <= step["finished_at"]
+        assert step["status"] == "success" and step["exit_code"] == 0
+        assert "success" in (path.parent / step["log"]).read_text()
+    original = os.replace
+
+    def fail(src, dst):
+        if Path(dst) == path:
+            raise OSError()
+        original(src, dst)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", fail)
+        assert cli(video, "--force") != 0
+    assert path.read_bytes() == before
+    other = tmp_path / "elsewhere" / video.name
+    other.parent.mkdir()
+    other.write_bytes(HEADER)
+    assert cli(other) == 0
+    assert len({read(p)["pipelines"]["local"]["output_dir"] for p in snapshots(config)}) == 2
+
+
+def builtin(*names, auto=False):
+    body = "[pipelines.local]\n" + ('on=["download"]\n' if auto else "")
+    return body + "".join(
+        f'[[pipelines.local.steps]]\nname="{name}"\nuses="{name}"\n' for name in names
+    )
+
+
+@pytest.fixture
+def fake_tools(config, ffmpeg, monkeypatch):
+    ffmpeg.rules.append(("tesseract", "synthetic OCR\n"))
+    monkeypatch.setattr(subprocess, "run", ffmpeg)
+    monkeypatch.setattr(subprocess, "Popen", forbid)
+
+    def model(text, shots, **kwargs):
+        assert text.strip() == "synthetic OCR"
+        assert shots.shots and all(shot.path.exists() for shot in shots.shots)
+        return summarize.Summary("synthetic summary")
+
+    monkeypatch.setattr(summarize, "summarize", model)
+    return ffmpeg
+
+
+@pytest.mark.parametrize("standalone", [False, True])
+def test_builtin_steps(config, video, fake_tools, monkeypatch, standalone):
+    names = ["summarize"] if standalone else ["shots", "extract", "summarize"]
+    config.write_text(builtin(*names))
+    calls = []
+
+    def step(argv, cwd, env, timeout, started):
+        assert argv[:3] == [sys.executable, "-m", "wx_dlh"] and timeout == 600
+        assert argv[4:6] == [str(video), "--out"]
+        calls.append(argv[3])
+        return main(argv[3:])
+
+    monkeypatch.setattr(summary_cli, "run_step", step)
+    assert cli(video) == 0
+    folder = Path(pipeline(config)["output_dir"])
+    assert calls == names and folder.name == video.stem
+    assert read(folder / "shots.json")["shots"]
+    assert (folder / "text.txt").read_text().strip() == "synthetic OCR"
+    assert "synthetic summary" in (folder / "summary.md").read_text()
+    assert len(fake_tools.calls_matching("-frames:v")) == len(
+        fake_tools.calls_matching("tesseract")
+    )
+    assert len(fake_tools.calls_matching("tesseract")) == len(list(folder.glob("*.jpg")))
+    assert cli(video) == 0 and calls == names
+    (folder / "text.txt").unlink()
+    calls.clear()
+    assert cli(video) == 0 and calls == names[-2:]
+    assert (folder / "text.txt").exists()
+    calls.clear()
+    assert cli(video, "--force") == 0 and calls == names
+    assert Path(pipeline(config)["output_dir"]) != folder
+    assert (folder / "summary.md").exists()
+    monkeypatch.setattr(summarize, "summarize", lambda *a, **kw: summarize.Summary(""))
+    assert cli(video, "--force") == 1
+    assert pipeline(config)["steps"][-1]["exit_code"] == 1
+
+
+def test_process_compat(config, video, fake_tools, capsys, monkeypatch):
+    config.write_text("[broken")
+    args = ["process", str(video)]
+    folder = Path("results") / video.stem
+    assert main(args) == 0
+    out, err = capsys.readouterr()
+    assert not err and "-> summary.md" in out and (folder / "summary.md").is_file()
+    original = (folder / "summary.md").read_bytes()
+    grabs = len(fake_tools.calls_matching("-frames:v"))
+    monkeypatch.setattr(summarize, "summarize", forbid)
+    assert main([*args, "--no-summary"]) == 0
+    assert len(fake_tools.calls_matching("-frames:v")) == grabs
+    monkeypatch.setattr("wx_dlh.extract.ocr_image", lambda *a, **kw: "")
+    assert main([*args, "--no-summary", "--redo"]) == 1
+    assert "nothing was read" in capsys.readouterr().out
+    assert len(fake_tools.calls_matching("-frames:v")) == 2 * grabs
+
+    def fail(*args, **kwargs):
+        raise summarize.SummarizeError("model failed")
+
+    monkeypatch.setattr(summarize, "summarize", fail)
+    assert main(args) == 1 and capsys.readouterr().err == "model failed\n"
+    assert (folder / "summary.md").read_bytes() == original
+    assert not config.with_suffix("").exists()
+
+
+def until(predicate, seconds=10):
+    deadline = time.monotonic() + seconds
+    while not predicate():
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+
+
+@pytest.mark.skipif(sys.platform not in ("linux", "darwin"), reason="POSIX process groups")
+@pytest.mark.parametrize("stage", ["external", "shots", "preflight", "summary"])
+def test_step_timeout(config, video, tmp_path, monkeypatch, stage):
+    # No host binaries on PATH. A subscription CLI has its own session inside summarize.
+    from tests.conftest import PROBE_OUTPUT, SCENE_OUTPUT
+
+    def tool(name, code):
+        with os.fdopen(
+            os.open(tmp_path / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o700), "w"
+        ) as f:
+            f.write(f"#!{sys.executable}\n" + code)
+
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setenv("WX_DLH_PROVIDER", "claude-cli")
+    monkeypatch.setenv("WX_DLH_CLAUDE_CLI_MODEL", "fake")
+    tool("claude", _FAKE_CLI)
+    Path("target").write_text(stage)
+    tool(
+        "ffmpeg",
+        f"import sys,pathlib\nif '-frames:v' in sys.argv: "
+        "pathlib.Path(sys.argv[-1]).write_bytes(bytes([255,216,255]))\n"
+        f"else: print({SCENE_OUTPUT!r})",
+    )
+    tool("tesseract", "print('synthetic OCR')")
+    if stage in ("preflight", "summary"):
+        tool("ffprobe", f"print({PROBE_OUTPUT!r})")
+        config.write_text(builtin("summarize") + "timeout=2\n")
+    else:
+        tool(
+            "ffprobe", _FAKE_CLI.replace('if stage != (home / "target").read_text():', "if False:")
+        )
+        config.write_text(
+            builtin("shots") + "timeout=1\n"
+            if stage == "shots"
+            else command("ffprobe", "x", "y", timeout=1)
+        )
+    assert cli(video) == 1
+    step = pipeline(config)["steps"][0]
+    assert step["reason"] == "timeout" and step["status"] == "failed"
+    parent, grandchild, _ = read(tmp_path / "info")
+    pid = int(Path("pid").read_text())
+    until(lambda: not _running(pid) and not _running(grandchild))
+    with pytest.raises(ChildProcessError):
+        os.waitpid(step["pid"], os.WNOHANG)
+    if stage in ("preflight", "summary"):
+        assert parent == step["pid"]
+        assert Path("calls").read_text().splitlines() == (
+            ["preflight"] if stage == "preflight" else ["preflight", "summary"]
+        )
+
+
+def test_step_timeout_isolation(config, video, monkeypatch):
+    config.write_text(command(sys.executable, "-V"))
+    monkeypatch.setattr(subprocess, "Popen", forbid)
+    monkeypatch.delattr(os, "killpg", raising=False)
+    assert cli(video) == 1
+    assert "isolate" in pipeline(config)["steps"][0]["reason"]
+
+
+AUTO = '[pipelines.local]\non=["download"]\n'
+TWO = (
+    builtin("shots", auto=True)
+    + LOCAL.replace("local", "manual")
+    + builtin("extract", auto=True).replace("local", "last")
+)
+TWO_WITH_COMMAND = TWO.replace('uses="shots"', f"run={json.dumps([sys.executable, '-V'])}", 1)
+URL = "https://cdn.invalid/test"
+TITLE = """--title "a" '; $(echo unsafe)
+{video} {out}"""
+MEDIA = dict(url=URL, decode_key="12345", url_token="?secret", description=TITLE, nickname="中文")
+HOST = "127.0.0.1:8709"
+HERE = "http://" + HOST
+
+
+def transfer(url, dest, **kwargs):
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(HEADER)
+    return downloader.DownloadResult(dest, len(HEADER), 0, len(HEADER), HEADER, 0.1)
+
+
+def queue(config):
+    return sorted(config.with_suffix("").glob("queue/*.json"))
+
+
+@pytest.fixture
+def wakes(config, monkeypatch):
+    Path("captures").mkdir()
+    Path("captures/captures-test.jsonl").write_text(json.dumps({"media": [MEDIA]}))
+    calls = []
+
+    def wake(*args, **kwargs):
+        assert queue(config)
+        calls.append((args, kwargs))
+
+    monkeypatch.setattr(workflow, "_wake", wake, raising=False)
+    monkeypatch.setattr(downloader, "download", transfer)
+    return calls
+
+
+@pytest.mark.parametrize("source", ["capture", "download", "record", "dashboard"])
+def test_saved_video(config, wakes, source):
+    config.write_text(TWO_WITH_COMMAND)
+    if source == "capture":
+        runner = capture.CaptureRunner(Path("downloads"), download=transfer)
+        runner.on_finished = lambda: wakes.append("finished")
+        runner._fetch(Media(**MEDIA))
+        runner.close()
+        assert wakes.pop() == "finished" and len(runner.results) == 1
+    elif source == "dashboard":
+        dash = server.Dashboard(Settings.from_env(), download=transfer)
+        assert post(dash, HERE)[0] == 202
+        dash.close()
+    else:
+        assert (
+            main(
+                [
+                    "download",
+                    *([URL, "--key", "123"] if source == "download" else ["--from-capture"]),
+                ]
+            )
+            == 0
+        )
+    [path] = queue(config)
+    task = read(path)
+    assert task["pipelines"] == ["local", "last"] and len(wakes) == 1
+    assert task["title"] == ("" if source == "download" else TITLE)
+    assert task["author"] == ("" if source == "download" else "中文")
+    assert Path(task["video"]).read_bytes() == HEADER
+    assert task["output"] == str(Path.cwd() / "results")
+    assert "secret" not in path.read_text() and "decode_key" not in task
+
+
+def test_no_trigger(config, wakes, monkeypatch):
+    args = ["download", URL, "--key", "123", "--force", "--out", "clip.mp4"]
+    assert main(args) == 0
+    for text in [LOCAL, LOCAL.replace("[pipelines.local]", "[pipelines.local]\non=[]")]:
+        config.write_text(text)
+        assert main(args) == 0
+    assert not config.with_suffix("").exists()
+    config.write_text(TWO)
+    assert main([*args, "--no-decrypt"]) == 0
+    assert main([*args[:-1], "clip.mp4.part"]) == 0
+    assert main([arg for arg in args if arg != "--force"]) == 1
+
+    def failure(*args, **kw):
+        raise OSError()
+
+    monkeypatch.setattr(downloader, "download", failure)
+    assert main(args) == 1
+    for fail in [False, True]:
+        dash = server.Dashboard(Settings.from_env(), download=failure if fail else transfer)
+        if not fail:
+            dest = dash.destination(dash.find(URL))
+            dest.parent.mkdir(exist_ok=True)
+            dest.write_bytes(HEADER)
+        status, body = post(dash, HERE, overwrite=fail)
+        dash.close()
+        assert status == 202
+        assert dash._jobs[body["id"]].state == ("failed" if fail else "skipped")
+    assert not queue(config) and not wakes
+
+
+def post(dash, origin, host=HOST, url=URL, overwrite=False):
+    handler = object.__new__(server.DashboardHandler)
+    handler.server = SimpleNamespace(server_address=("127.0.0.1", 8709), dashboard=dash)
+    handler.path = "/api/download"
+    handler.headers = Message()
+    for key, values in [("Origin", origin), ("Host", host)]:
+        for value in values if isinstance(values, list) else [values]:
+            if value is not None:
+                handler.headers[key] = value
+    payload = json.dumps(dict(url=url, overwrite=overwrite, automatic=True)).encode()
+    handler.headers["Content-Length"] = str(len(payload))
+    handler.rfile = io.BytesIO(payload)
+    reply = []
+    handler._send_json = lambda *args: reply.append(args)
+    handler.do_POST()
+    return reply[0]
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize(
+    "origin,host,duplicate",
+    [
+        (HERE, HOST, None),
+        ("http://other", HOST, None),
+        (None, HOST, None),
+        ("null", HOST, None),
+        ([HERE, HERE], HOST, None),
+        (HERE, "other", None),
+        (HERE, None, None),
+        (HERE, [HOST, HOST], None),
+        ("https://" + HOST, HOST, None),
+        ("http://127.0.0.1:8080", HOST, None),
+        ("http://other:8709", "other:8709", None),
+        ("http://other", HOST, HERE),
+        (HERE, HOST, "http://other"),
+    ],
+)
+def test_dashboard_trigger(config, wakes, enabled, origin, host, duplicate):
+    config.write_text(builtin("shots", auto=enabled))
+    release = Event()
+    started = Event()
+    calls = []
+
+    def wait(*args, **kwargs):
+        calls.append(args)
+        started.set()
+        assert release.wait(5)
+        return transfer(*args, **kwargs)
+
+    dash = server.Dashboard(Settings.from_env(), download=wait)
+    try:
+        assert post(dash, HERE, url="") == (
+            400,
+            {"error": "which clip? post the url of a captured entry"},
+        )
+        assert post(dash, HERE, url="missing") == (
+            404,
+            {"error": "that clip is not in the capture logs"},
+        )
+        assert not calls
+        status, body = post(dash, origin, host)
+        assert status == 202 and started.wait(5)
+        job = dash._jobs[body["id"]]
+        assert body.keys() == job.as_json().keys() and "automatic" not in body
+        if duplicate:
+            assert post(dash, duplicate) == (202, job.as_json())
+        assert not queue(config) and not wakes
+    finally:
+        release.set()
+        dash.close()
+    assert job.state == "done" and len(calls) == 1
+    assert len(queue(config)) == len(wakes) == int(enabled and origin == HERE and host == HOST)
+
+
+@pytest.mark.parametrize(
+    "status,kind,reason,code",
+    [
+        ("saved", "video", None, 0),
+        ("already_saved", "video", None, 0),
+        ("saved", "pictures", None, 0),
+        ("error", None, "tool_error", 1),
+        ("incomplete", "video", "hole", 3),
+        ("ambiguous", "video", "no_match", 4),
+        ("nothing_playing", None, "no_active_media", 5),
+    ],
+)
+def test_redroid_save_trigger(
+    config, video, wakes, monkeypatch, capsys, status, kind, reason, code
+):
+    def save(*args):
+        if reason:
+            raise redroid.Stop(reason, kind)
+        return dict(status=status, kind=kind, path=str(video))
+
+    monkeypatch.setattr(redroid, "_save", save)
+
+    def run():
+        assert (
+            main(["redroid-save", "--card-date", "2024-01-01", "--title=--x", "--author", "甲"])
+            == code
+        )
+        out, err = capsys.readouterr()
+        assert len(out.splitlines()) == 1 and json.loads(out)["status"] == status
+        assert "private" not in err
+        return out
+
+    baseline = run()
+    config.write_text(TWO_WITH_COMMAND)
+    assert run() == baseline
+    eligible = status == "saved" and kind == "video"
+    assert len(queue(config)) == len(wakes) == int(eligible)
+    if eligible:
+        job = read(queue(config)[0])
+        assert job["title"] == "--x" and job["author"] == "甲"
+        assert job["pipelines"] == ["local", "last"]
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("private")
+
+    monkeypatch.setattr(workflow, "_enqueue", fail)
+    assert run() == baseline and video.read_bytes().startswith(b"\x00\x00\x00\x20ftyp")
+    assert len(wakes) == int(eligible)
+
+
+@pytest.mark.parametrize("mode", ["off", "on", "error"])
+def test_redroid_run_trigger(config, replay, monkeypatch, capsys, mode):
+    if mode != "off":
+        config.write_text(TWO)
+    replay.pages = [device.gallery([(12, 270, 700, 60), (590, 270, 700, 65)])]
+    replay.t.add()
+    attempts, draws, starts = [], [], []
+    save = redroid._save
+
+    def delayed(args, tmp):
+        attempts.append(replay.t.now)
+        if len(attempts) == 1:
+            replay.t.sleep(100)
+            raise redroid.Stop("no_match", "video")
+        return save(args, tmp)
+
+    def wake():
+        starts.append(replay.t.now)
+        if mode == "error":
+            raise OSError("private")
+
+    monkeypatch.setattr(random, "uniform", lambda a, b: draws.append((a, b)) or 20)
+    monkeypatch.setattr(redroid, "_save", delayed)
+    monkeypatch.setattr(workflow, "_wake", wake)
+
+    def run():
+        assert main(device.RUN) == 0
+        out, err = capsys.readouterr()
+        assert "private" not in err and len(out.splitlines()) == 1
+        return json.loads(out)
+
+    report = run()
+    assert report == dict(
+        stop="bottom",
+        bottom=True,
+        seen=2,
+        saved=1,
+        already_saved=1,
+        skipped=0,
+        failed=0,
+        reasons={"first_already_saved": 1},
+        items=[dict(card=2, month="2024-02", reason="first_already_saved")],
+    )
+    assert len(attempts) == 3 and attempts[1] - attempts[0] == 115
+    assert draws == [(5, 20)] and attempts[2] - attempts[1] >= 50
+    replay.page = device.CHAT
+    replay.t.links.clear()
+    assert run()["already_saved"] == 2 and len(attempts) == 3
+    assert len(queue(config)) == len(starts) == int(mode != "off")
+    if starts:
+        assert starts[0] < attempts[2]
+        [job] = queue(config)
+        assert read(job)["pipelines"] == ["local", "last"]
+        assert Path(read(job)["video"]).read_bytes() == device.clip()
+
+
+@pytest.mark.parametrize("case", ["pictures", "count", "until", "failures", "timeout"])
+def test_redroid_run_trigger_limits(config, replay, monkeypatch, capsys, case):
+    config.write_text(TWO)
+    monkeypatch.setattr(workflow, "_wake", forbid)
+    t = replay.t
+
+    def save(args, tmp):
+        if case in ("failures", "timeout"):
+            raise redroid.Stop("no_active_media")
+        return dict(status="saved", kind="pictures", path="bundle", sha256="a" * 64)
+
+    monkeypatch.setattr(redroid, "_save", save)
+    options = []
+    if case == "failures":
+        replay.pages = device.six_cards()
+    if case == "count":
+        options = ["--count", "1"]
+    if case == "until":
+        replay.epoch = 2_000_000_000
+    events = {}
+    replay.on_input = lambda action: events.update({action: t.now})
+    report = device.batch(replay, capsys, *options, code=int(case == "failures"))
+    assert report["stop"] == {"pictures": "bottom", "timeout": "bottom"}.get(case, case)
+    if case == "timeout":
+        assert report["failed"] == 1 and events[device.BACK] - events["tap 295 552"] == 91
+    if case == "failures":
+        assert report["failed"] == 5 and replay.inputs.count(device.BACK) == 4
+    assert not queue(config)
+
+
+BLOCK = """
+import json, pathlib, sys, time, os
+base, video, name = map(pathlib.Path,sys.argv[1:])
+def event(when):
+    with (base/'events').open('a') as f:
+        print(video.name, name, when, file=f)
+event('start')
+(base/'metadata').write_text(json.dumps([os.environ['WX_DLH_TITLE'],os.environ['WX_DLH_AUTHOR']]))
+(base/'ready').touch()
+deadline = time.monotonic()+20
+while not (base/'release').exists():
+    if time.monotonic() > deadline: sys.exit(3)
+    time.sleep(0.01)
+event('end')
+"""
+
+
+def blocking(config, tmp_path):
+    script = tmp_path / "ffmpeg.py"
+    script.write_text(BLOCK)
+    config.write_text(
+        AUTO
+        + "".join(
+            command(sys.executable, str(script), str(tmp_path), "{video}", n, name=n)
+            for n in ["a", "b"]
+        )
+    )
+
+
+def process(*args):
+    return subprocess.Popen(
+        [sys.executable, *map(str, args)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+    )
+
+
+def finish(proc, code=0):
+    out, err = proc.communicate(timeout=10)
+    assert proc.returncode == code, err
+    return out
+
+
+def test_handoff(config, video, tmp_path):
+    blocking(config, tmp_path)
+    # A short-lived save process exits even though the first step is waiting on a file.
+    proc = process(
+        "-c",
+        "import sys; from wx_dlh.workflow import notify_saved; notify_saved(*sys.argv[1:])",
+        video,
+        TITLE,
+        "中文",
+    )
+    try:
+        finish(proc)
+        until(Path("ready").exists)
+        assert read(Path("metadata")) == [TITLE, "中文"]
+        assert Path("events").read_text().splitlines() == [f"{video.name} a start"]
+        [job] = queue(config)
+        assert "ffmpeg.py" not in job.read_text()
+        first, second = pipeline(config)["steps"]
+        assert first["status"] == "running" and first["pid"] > 0 and first["started_at"]
+        assert second["status"] == "pending" and second["started_at"] is None
+        assert first["finished_at"] is second["finished_at"] is None
+        [state] = snapshots(config)
+        assert read(state.parent / first["log"])["status"] == "running"
+    finally:
+        Path("release").touch()
+    until(lambda: not queue(config))
+    assert pipeline(config)["status"] == "success"
+    assert all(step["finished_at"] for step in pipeline(config)["steps"])
+    assert read(next(config.with_suffix("").glob("batches/*.log"))) == dict(
+        success=1, skipped=0, failed=0
+    )
+
+
+@pytest.mark.parametrize("failure", ["config", "publish", "spawn", "step"])
+def test_handoff_failure(config, wakes, monkeypatch, capsys, failure):
+    config.write_text(
+        "broken private"
+        if failure == "config"
+        else AUTO + command(sys.executable, "-c", "raise SystemExit(1)")
+    )
+
+    def fail(*args):
+        raise OSError("private")
+
+    if failure == "publish":
+        monkeypatch.setattr(workflow, "_write", fail)
+    if failure == "spawn":
+        monkeypatch.setattr(workflow, "_wake", fail)
+    assert main(["download", URL, "--key", "123", "--out", "direct.mp4"]) == 0
+    assert Path("direct.mp4").read_bytes() == HEADER
+    dash = server.Dashboard(Settings.from_env(), download=transfer)
+    status, body = post(dash, HERE)
+    dash.close()
+    assert status == 202 and dash._jobs[body["id"]].state == "done"
+    assert len(queue(config)) == (2 if failure in ("spawn", "step") else 0)
+    err = capsys.readouterr().err
+    assert "private" not in err
+    if failure == "step":
+        assert workflow.drain() == 0 and not queue(config)
+        assert len(snapshots(config)) == 2
+        assert all(read(p)["pipelines"]["local"]["status"] == "failed" for p in snapshots(config))
+    else:
+        assert "manually" in err
+
+
+@pytest.mark.parametrize("change", ["disable", "command", "video", "none", "ack", "crash"])
+def test_restart(config, video, tmp_path, wakes, change):
+    config.write_text(AUTO + recording(tmp_path, "a", "b"))
+    workflow.notify_saved(video)
+    [queued] = queue(config)
+    if change == "disable":
+        config.write_text(recording(tmp_path, "a", "b"))
+    elif change == "command":
+        config.write_text(AUTO + recording(tmp_path, "a", "changed"))
+    elif change == "video":
+        video.write_bytes(HEADER + b"replaced")
+    elif change == "ack":
+        finish(
+            process(
+                "-c",
+                """
+from wx_dlh import workflow
+import os
+write=workflow._write
+def interrupt(path,data):
+    if path.parent.name=='batches': os._exit(42)
+    write(path,data)
+workflow._write=interrupt
+workflow.drain()
+""",
+            ),
+            42,
+        )
+        assert queued.is_file() and pipeline(config)["status"] == "success"
+    elif change == "crash":
+        finish(
+            process(
+                "-c",
+                """
+from wx_dlh import workflow
+import os
+invoke=workflow._invoke
+def interrupt(job,step,*args):
+    code=invoke(job,step,*args)
+    if step['name']=='b': os._exit(42)
+    return code
+workflow._invoke=interrupt
+workflow.drain()
+""",
+            ),
+            42,
+        )
+        assert queued.is_file() and pipeline(config)["steps"][1]["status"] == "running"
+    finish(process("-m", "wx_dlh.workflow"))
+    assert not queue(config)
+    if change in ("command", "disable", "video"):
+        assert not Path("calls").exists()
+        assert read(next(config.with_suffix("").glob("batches/*.log")))["failed"] == 1
+    else:
+        assert Path("calls").read_text().splitlines() == ["a", "b"]
+        if change == "crash":
+            assert pipeline(config)["steps"][1]["status"] == "interrupted"
+            assert cli(video) == 0
+            assert Path("calls").read_text().splitlines() == ["a", "b", "b"]
+
+
+def test_process_lock(config, video, tmp_path, wakes):
+    blocking(config, tmp_path)
+    workflow.notify_saved(video)
+    worker = process("-m", "wx_dlh.workflow")
+    try:
+        until(Path("ready").exists)
+        preview = process("-m", "wx_dlh", "workflow", "local", video, "--dry-run")
+        assert "a b" in finish(preview)
+        manual = process(
+            "-c",
+            """
+from wx_dlh import workflow
+from wx_dlh.__main__ import main
+import sys,pathlib
+lock=workflow._lock
+def signal(root):
+    pathlib.Path('contender').touch()
+    return lock(root)
+workflow._lock=signal
+raise SystemExit(main(['workflow','local',sys.argv[1]]))
+""",
+            video,
+        )
+        until(Path("contender").exists)
+        assert manual.poll() is None
+    finally:
+        Path("release").touch()
+    finish(worker)
+    assert "skipped=1" in finish(manual)
+    assert len(Path("events").read_text().splitlines()) == 4
+    assert cli(video) == 0
+
+
+@pytest.mark.skipif(sys.platform not in ("linux", "darwin"), reason="POSIX process groups")
+def test_process_lock_live_child(config, video, tmp_path, capsys):
+    blocking(config, tmp_path)
+    runner = process("-m", "wx_dlh", "workflow", "local", video)
+    try:
+        until(Path("ready").exists)
+        pid = pipeline(config)["steps"][0]["pid"]
+        runner.kill()
+        runner.wait(timeout=5)
+        assert _running(pid) and cli(video, "--force") == 1
+        assert "active" in capsys.readouterr().err
+        assert len(Path("events").read_text().splitlines()) == 1
+    finally:
+        Path("release").touch()
+    until(lambda: not _running(pid))
+    assert cli(video) == 0
+
+
+@pytest.mark.parametrize("platform", ["win32", "darwin", "linux"])
+def test_process_lock_platform(config, monkeypatch, platform):
+    calls = []
+
+    def lock(fd, mode, *rest):
+        calls.append((mode, rest, os.fstat(fd).st_ino))
+        if platform == "win32" and len(calls) == 1:
+            raise PermissionError
+
+    monkeypatch.setattr(sys, "platform", platform)
+    monkeypatch.setitem(sys.modules, "fcntl", SimpleNamespace(flock=lock, LOCK_EX=2))
+    monkeypatch.setitem(sys.modules, "msvcrt", SimpleNamespace(locking=lock, LK_NBLCK=1))
+    root = config.with_suffix("")
+    with workflow._lock(root):
+        inode = (root / "runner.lock").stat().st_ino
+        assert calls == ([(1, (1,), inode)] * 2 if platform == "win32" else [(2, (), inode)])
+
+
+def test_serial_order(config, tmp_path, video, wakes):
+    blocking(config, tmp_path)
+    workflow.notify_saved(video)
+    worker = process("-m", "wx_dlh.workflow")
+    try:
+        until(Path("ready").exists)
+        other = tmp_path / "second.mp4"
+        other.write_bytes(HEADER)
+        workflow.notify_saved(other)
+        assert len(wakes) == len(queue(config)) == 2
+        contender = process("-m", "wx_dlh.workflow")
+    finally:
+        Path("release").touch()
+    finish(worker)
+    finish(contender)
+    lines = Path("events").read_text().splitlines()
+    assert lines == [
+        f"{p.name} {step} {event}"
+        for p in (video, other)
+        for step in ("a", "b")
+        for event in ("start", "end")
+    ]
+    assert not queue(config)
+
+
+def test_handoff_empty_scan(config, tmp_path, video, wakes, monkeypatch):
+    config.write_text(AUTO + recording(tmp_path, "a"))
+    workflow.notify_saved(video)
+    other = tmp_path / "other.mp4"
+    other.write_bytes(HEADER)
+    from concurrent.futures import ThreadPoolExecutor
+
+    original = workflow._next
+    candidates = []
+
+    def scan(root):
+        found = original(root)
+        if found is None and not candidates:
+            with ThreadPoolExecutor(2) as pool:
+                list(pool.map(workflow.notify_saved, [video, other]))
+            for _ in range(2):
+                candidates.append(process("-m", "wx_dlh.workflow"))
+        return found
+
+    monkeypatch.setattr(workflow, "_next", scan)
+    assert workflow.drain() == 0 and len(wakes) == 3
+    for candidate in candidates:
+        finish(candidate)
+    assert not queue(config)
+    assert len(snapshots(config)) == 2 and Path("calls").read_text().splitlines() == ["a", "a"]
+    assert len(list(config.with_suffix("").glob("batches/*.log"))) == 3
+
+
+def test_readme_example(config, video, capsys, monkeypatch):
+    example = (ROOT / "README.md").read_text(encoding="utf-8").split("### 可配置的后处理流水线")[1]
+    source = example.split("```toml\n")[1].split("```")[0]
+    config.write_text(source, encoding="utf-8")
+    monkeypatch.setattr(subprocess, "Popen", forbid)
+    assert cli(video, "--dry-run") == 0
+    assert capsys.readouterr().out == f"{video}: frames ocr\n"
+    workflow.notify_saved(video)
+    assert not config.with_suffix("").exists()
+
+
+def test_restart_after_failure(config, tmp_path, video, wakes):
+    bad = video.rename(tmp_path / "bad.mp4")
+    config.write_text(AUTO + recording(tmp_path, "a", "b"))
+    workflow.notify_saved(bad)
+    finish(
+        process(
+            "-c",
+            """
+from wx_dlh import workflow
+import os
+write=workflow._write
+def interrupt(path,data):
+    write(path,data)
+    if path.name=='state.json' and data['pipelines']['local']['steps'][0]['status']=='failed':
+        os._exit(42)
+workflow._write=interrupt
+workflow.drain()
+""",
+        ),
+        42,
+    )
+    assert workflow.drain() == 0 and not queue(config)
+    assert Path("calls").read_text().splitlines() == ["a"]
+    assert pipeline(config)["status"] == "failed"
+
+
+def test_run_rejected_after_resolution(config, video, monkeypatch):
+    config.write_text(command("tool", "private"))
+    monkeypatch.setattr(subprocess, "Popen", forbid)
+    monkeypatch.setattr("shutil.which", lambda *a, **k: r"C:\bin\tool.CmD")
+    assert cli(video) == 2
+
+
+def test_restart_resolved_program(config, wakes, video, monkeypatch):
+    config.write_text(AUTO + command("tool", "-V"))
+    monkeypatch.setattr("shutil.which", lambda *a, **k: sys.executable)
+    workflow.notify_saved(video)
+    assert len(queue(config)) == 1
+    monkeypatch.setattr("shutil.which", lambda *a, **k: "/different/tool")
+    monkeypatch.setattr(subprocess, "Popen", forbid)
+    workflow.drain()
+    assert not queue(config) and not snapshots(config)
+
+
+def test_resume_after_failure(config, video, tmp_path):
+    script = tmp_path / "retry.py"
+    script.write_text("import sys,pathlib\nsys.exit(int(not pathlib.Path(sys.argv[1]).exists()))")
+    config.write_text(
+        recording(tmp_path, "a")
+        + command(sys.executable, str(script), str(tmp_path / "ok"), name="retry")
+        + recording(tmp_path, "b")
+    )
+    assert cli(video) == 1 and Path("calls").read_text().splitlines() == ["a"]
+    first = pipeline(config)
+    Path("ok").touch()
+    assert cli(video) == 0 and Path("calls").read_text().splitlines() == ["a", "b"]
+    second = pipeline(config)
+    assert first["steps"][0] == second["steps"][0]
+    assert first["steps"][1]["log"] != second["steps"][1]["log"]
+    [path] = snapshots(config)
+    assert read(path.parent / first["steps"][1]["log"])["status"] == "failed"
+
+
+def test_step_timeout_windows(monkeypatch, tmp_path):
+    events = []
+
+    class Child:
+        pid = 234
+
+        def wait(self, timeout):
+            events.append("wait")
+            if len(events) == 2:
+                raise subprocess.TimeoutExpired("tool", timeout)
+            return 1
+
+    def popen(argv, **options):
+        assert options["creationflags"] == 512 and options["shell"] is False
+        assert options["stdin"] == options["stdout"] == options["stderr"] == subprocess.DEVNULL
+        return Child()
+
+    def taskkill(argv, **options):
+        assert options["timeout"] > 0 and options["check"]
+        events.append(argv)
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr("shutil.which", lambda name: "/bin/taskkill")
+    monkeypatch.setattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 512, raising=False)
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    monkeypatch.setattr(subprocess, "run", taskkill)
+    with pytest.raises(subprocess.TimeoutExpired):
+        summary_cli.run_step(["tool"], tmp_path, {}, 1, events.append)
+    assert events == [234, "wait", ["/bin/taskkill", "/PID", "234", "/T", "/F"], "wait"]
+
+
+def test_step_timeout_cleanup_unknown(config, video, monkeypatch, capsys):
+    config.write_text(
+        command(sys.executable, "-V", continue_on_error=True)
+        + command(sys.executable, "-V", name="two")
+    )
+    calls = []
+
+    def fail(argv, cwd, env, timeout, started):
+        calls.append(argv)
+        started(os.getpid())
+        raise summary_cli.CleanupError()
+
+    monkeypatch.setattr(summary_cli, "run_step", fail)
+    assert cli(video) == 1 and "cleanup" in capsys.readouterr().err
+    assert len(calls) == 1
+    first, second = pipeline(config)["steps"]
+    assert first["reason"] == "cleanup unconfirmed" and second["status"] == "pending"
+    assert cli(video, "--force") == 1 and len(calls) == 1
+
+
+@pytest.mark.parametrize("platform", ["win32", "darwin", "linux"])
+def test_handoff_isolation(config, video, monkeypatch, platform):
+    config.write_text(builtin("shots", auto=True))
+
+    def spawn(argv, **options):
+        assert queue(config) and options["shell"] is False
+        assert argv == [sys.executable, "-m", "wx_dlh.workflow"]
+        assert options["cwd"] == ROOT
+        assert options["stdin"] == options["stdout"] == options["stderr"] == subprocess.DEVNULL
+        if platform == "win32":
+            assert options["creationflags"] == 8
+        else:
+            assert options["start_new_session"] is True
+        launched.append(argv)
+
+    launched = []
+    monkeypatch.setattr(sys, "platform", platform)
+    monkeypatch.setattr(subprocess, "DETACHED_PROCESS", 8, raising=False)
+    monkeypatch.setattr(subprocess, "Popen", spawn)
+    workflow.notify_saved(video)
+    assert len(launched) == 1
+
+
+@pytest.mark.parametrize("source", ["media", "linked-directory", "hardlink"])
+def test_config_source_media(config, video, tmp_path, monkeypatch, source):
+    config.write_text(LOCAL)
+    if source == "media":
+        monkeypatch.setenv("WX_DLH_DOWNLOAD_DIR", str(config.parent))
+    elif source == "linked-directory":
+        alias = tmp_path / "alias"
+        alias.mkdir()
+        (alias / "wx-dlh").symlink_to(config.parent, target_is_directory=True)
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(alias))
+    else:
+        (video.parent / "workflows.toml").hardlink_to(config)
+    assert cli(video, "--dry-run") == 2
+
+
+def test_state_snapshot_inconsistent(config, video):
+    config.write_text(command(sys.executable, "-V"))
+    assert cli(video) == 0
+    [path] = snapshots(config)
+    bad = read(path)
+    bad["pipelines"]["local"]["steps"][0]["exit_code"] = 1
+    path.write_text(json.dumps(bad))
+    assert cli(video) == 1 and read(path) == bad
+
+
+def test_saved_video_local_only(config, video, wakes):
+    config.write_text(builtin("shots", auto=True))
+    workflow.notify_saved(video, "private-title", "private-author")
+    [job] = queue(config)
+    assert "private-" not in job.read_text()
+
+
+def test_saved_video_order(config, video, wakes, tmp_path):
+    config.write_text(
+        (AUTO + recording(tmp_path, "z")).replace("pipelines.local", "pipelines.zebra")
+        + LOCAL.replace("local", "manual")
+        + (AUTO + recording(tmp_path, "a")).replace("pipelines.local", "pipelines.alpha")
+    )
+    workflow.notify_saved(video)
+    assert workflow.drain() == 0 and Path("calls").read_text().splitlines() == ["z", "a"]
+    [path] = snapshots(config)
+    records = read(path)["pipelines"]
+    assert list(records) == ["zebra", "alpha"]
+    assert len({p["output_dir"] for p in records.values()}) == 2
+
+
+def test_targets_unsafe_stem(config, tmp_path):
+    config.write_text(LOCAL)
+    for stem in (".", ".."):
+        path = tmp_path / f"{stem}.mp4"
+        path.write_bytes(HEADER)
+        assert cli(path, "--dry-run") == 2

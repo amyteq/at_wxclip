@@ -24,7 +24,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from wx_dlh import downloader
+from wx_dlh import downloader, workflow
 from wx_dlh.capture import Event, Media
 from wx_dlh.downloader import DownloadResult, Progress, human_size
 
@@ -231,6 +231,10 @@ class CaptureRunner:
             return
         self.results.append(result)
         self.echo(f"<- {result.summary()}")
+        if result.looks_like_mp4:
+            workflow.notify_saved(
+                result.path, media.description, media.nickname, download_dir=self.dest_dir
+            )
         if self.stop_after and len(self.results) == self.stop_after:
             self.finished.set()
             if self.on_finished is not None:

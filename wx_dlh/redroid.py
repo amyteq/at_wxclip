@@ -420,6 +420,10 @@ def save_result(args):
         result["reason"] = "tool_error"
     finally:
         os.umask(mask)
+    if code == 0 and result["status"] == "saved" and result["kind"] == "video":
+        from wx_dlh import workflow
+
+        workflow.notify_saved(result["path"], args.title, args.author, settings=args.settings)
     return code, result
 
 

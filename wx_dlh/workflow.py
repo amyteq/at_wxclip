@@ -1,0 +1,667 @@
+"""Serial post-processing of local videos. The owner file alone defines executable steps."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+from contextlib import contextmanager, nullcontext
+from datetime import UTC, datetime
+from pathlib import Path, PureWindowsPath
+from uuid import uuid4
+
+from wx_dlh import frames, postprocess, summary_cli
+from wx_dlh.config import Settings, _config_home
+from wx_dlh.decrypt import looks_like_mp4
+
+PROGRAM_DIR = Path(__file__).resolve().parents[1]
+NAME = re.compile(r"[A-Za-z0-9_-]+")
+PLACEHOLDER = re.compile(r"\{(video|out)\}")
+SHELLS = {
+    "sh",
+    "bash",
+    "dash",
+    "ash",
+    "zsh",
+    "fish",
+    "csh",
+    "tcsh",
+    "ksh",
+    "cmd",
+    "powershell",
+    "powershell_ise",
+    "pwsh",
+    "env",
+    "busybox",
+    "command.com",
+}
+BUILTINS = ("shots", "extract", "summarize")
+
+
+class ConfigError(ValueError):
+    """Only public diagnostics, never raw TOML, argv or subprocess output."""
+
+
+class StateError(RuntimeError):
+    """A saved attempt cannot safely be replaced or repeated."""
+
+
+def _home() -> Path:
+    base = _config_home(os.environ)
+    if not base.is_absolute():
+        raise ConfigError("XDG_CONFIG_HOME must be absolute")
+    home = base / "wx-dlh"
+    if base.is_symlink() or home.is_symlink():
+        raise ConfigError("linked configuration directory")
+    return home
+
+
+def _program(value: str) -> str:
+    # Resolve relative paths against the application, never the caller's directory.
+    path = Path(value)
+    if not path.is_absolute() and path.name != value:
+        path = PROGRAM_DIR / path
+    search = os.pathsep.join(p for p in os.get_exec_path() if os.path.isabs(p))
+    found = shutil.which(str(path), path=search)
+    for candidate in (value, found, str(Path(found).resolve()) if found else None):
+        if candidate:
+            name = PureWindowsPath(candidate).name.rstrip(" .").lower()
+            if name.endswith((".bat", ".cmd")) or name.removesuffix(".exe") in SHELLS:
+                raise ConfigError("unsupported executable")
+    # Do not fall back to an implicit PATH search for a missing executable.
+    return found if found and os.path.isabs(found) else ""
+
+
+def _validate_run(argv, where) -> str:
+    error = ConfigError(f"{where}.run")
+    if not isinstance(argv, list) or not argv:
+        raise error
+    for i, item in enumerate(argv):
+        if not isinstance(item, str) or "\0" in item:
+            raise error
+        literal = PLACEHOLDER.sub("", item) if i else item
+        if "{" in literal or "}" in literal:
+            raise error
+    if not argv[0].strip():
+        raise error
+    try:
+        return _program(argv[0])
+    except ConfigError:
+        raise error from None
+
+
+def _validate(data: dict) -> dict:
+    pipes = data.get("pipelines")
+    if set(data) != {"pipelines"} or not isinstance(pipes, dict) or not pipes:
+        raise ConfigError("expected nonempty pipelines table")
+    for i, (name, pipe) in enumerate(pipes.items(), 1):
+        field = f"pipelines[{i}]"
+        if not NAME.fullmatch(name) or not isinstance(pipe, dict) or pipe.keys() - {"on", "steps"}:
+            raise ConfigError(field)
+        if pipe.setdefault("on", []) not in ([], ["download"]):
+            raise ConfigError(f"{field}.on")
+        steps = pipe.get("steps")
+        if not isinstance(steps, list) or not steps:
+            raise ConfigError(f"{field}.steps")
+        names = set()
+        for j, step in enumerate(steps, 1):
+            where = f"{field}.steps[{j}]"
+            allowed = {"name", "uses", "run", "timeout", "continue_on_error"}
+            if not isinstance(step, dict) or step.keys() - allowed:
+                raise ConfigError(where)
+            label = step.get("name")
+            if not isinstance(label, str) or not NAME.fullmatch(label) or label in names:
+                raise ConfigError(f"{where}.name")
+            names.add(label)
+            if ("uses" in step) == ("run" in step):
+                raise ConfigError(f"{where}: choose uses or run")
+            if "uses" in step and step["uses"] not in BUILTINS:
+                raise ConfigError(f"{where}.uses")
+            if "run" in step:
+                # Bind PATH resolution to the definition we fingerprint and execute.
+                step["executable"] = _validate_run(step["run"], where)
+            seconds = step.setdefault("timeout", 600)
+            if type(seconds) is not int or seconds <= 0:
+                raise ConfigError(f"{where}.timeout")
+            if type(step.setdefault("continue_on_error", False)) is not bool:
+                raise ConfigError(f"{where}.continue_on_error")
+    return pipes
+
+
+def _load(home: Path, media: list[Path], *, optional=False) -> dict:
+    path = home / "workflows.toml"
+    try:
+        if path.is_symlink():
+            raise ConfigError("linked file")
+        info = path.stat()
+        if not path.is_file() or info.st_nlink != 1:
+            raise ConfigError("expected an unlinked regular file")
+        if any(home.resolve().is_relative_to(folder.resolve()) for folder in media):
+            raise ConfigError("configuration in a media directory")
+        with path.open("rb") as stream:
+            return _validate(tomllib.load(stream))
+    except FileNotFoundError:
+        if optional:
+            return {}
+        raise ConfigError("missing file") from None
+    except tomllib.TOMLDecodeError as exc:
+        location = re.search(r"line \d+, column \d+", str(exc))
+        raise ConfigError(location[0] if location else "pipelines: invalid TOML") from None
+    except (OSError, UnicodeError, RecursionError):
+        raise ConfigError("cannot read pipelines") from None
+
+
+def _video(path: Path) -> bool:
+    return (
+        path.suffix.lower() == ".mp4"
+        and path.stem not in (".", "..")
+        and not path.is_symlink()
+        and path.is_file()
+    )
+
+
+def _targets(paths: list[Path]) -> list[Path]:
+    result = {}
+    for path in paths:
+        if path.is_symlink():
+            raise ConfigError("linked target")
+        candidates = sorted(path.iterdir()) if path.is_dir() else [path]
+        videos = [p.resolve() for p in candidates if _video(p)]
+        if not videos:
+            raise ConfigError("expected an MP4 file or directory containing MP4 files")
+        result.update(dict.fromkeys(videos))
+    return list(result)
+
+
+def command(args) -> int:
+    try:
+        home = _home()
+        videos = _targets(args.targets)
+        settings = args.settings
+        if any(p.parent == home.resolve() for p in videos):
+            raise ConfigError("configuration next to input")
+        pipes = _load(home, [settings.download_dir, settings.process_dir])
+        if args.name not in pipes:
+            raise ConfigError("unknown pipeline")
+        root = home / "workflows"
+        counts = _counts()
+        with nullcontext() if args.dry_run else _lock(root):
+            for video in videos:
+                job = _input(video, settings.process_dir)
+                status = _run(
+                    root,
+                    job,
+                    args.name,
+                    pipes[args.name]["steps"],
+                    preview=args.dry_run,
+                    force=args.force,
+                )
+                if not args.dry_run:
+                    counts[status] += 1
+        if not args.dry_run:
+            print(_summary(counts))
+        return int(bool(counts["failed"]))
+    except (ConfigError, OSError, RuntimeError) as exc:
+        if isinstance(exc, StateError):
+            print(f"workflow: {exc}", file=sys.stderr)
+            return 1
+        reason = str(exc) if isinstance(exc, ConfigError) else "cannot access input or storage"
+        print(f"workflow: workflows.toml or target: {reason}", file=sys.stderr)
+        return 2
+
+
+def _counts():
+    return dict(success=0, failed=0, skipped=0)
+
+
+def _summary(counts):
+    return " ".join(f"{name}={n}" for name, n in counts.items())
+
+
+def _input(video: Path, output: Path, title="", author="") -> dict:
+    stat = video.stat()
+    return dict(
+        video=str(video),
+        size=stat.st_size,
+        mtime_ns=stat.st_mtime_ns,
+        output=str(output.resolve()),
+        title=title,
+        author=author,
+    )
+
+
+def _digest(value) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+def _write(path: Path, data: dict) -> None:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        tmp = Path(f.name)
+        try:
+            f.write(json.dumps(data, ensure_ascii=False).encode("utf-8"))
+            f.close()
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def _read(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError
+        return data
+    except (ValueError, RecursionError):
+        raise StateError("invalid workflow state; check the original file") from None
+
+
+@contextmanager
+def _lock(root: Path):
+    if root.is_symlink():
+        raise StateError("linked workflow storage")
+    root.mkdir(mode=0o700, exist_ok=True)
+    with (root / "runner.lock").open("a+b") as stream:
+        if sys.platform == "win32":
+            import msvcrt
+
+            if stream.tell() == 0:
+                stream.write(b"\0")
+                stream.flush()
+            stream.seek(0)
+            while True:
+                try:
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except PermissionError:
+                    time.sleep(0.1)
+        else:
+            import fcntl
+
+            fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
+        # A different video may have been executing when the previous runner died.
+        active = root / "active.json"
+        if active.exists():
+            key = _read(active).get("id")
+            if not isinstance(key, str) or not re.fullmatch("[0-9a-f]{64}", key):
+                raise StateError("invalid active state")
+            path = root / "videos" / key / "state.json"
+            _recover(path, _state(path))
+            active.unlink()
+        yield
+
+
+def _state(path):
+    data = _read(path)
+    try:
+        if (
+            type(data["version"]) is not int
+            or data["version"] != 1
+            or not Path(data["video"]).is_absolute()
+            or _digest(data["video"]) != path.parent.name
+            or type(data["size"]) is not int
+            or type(data["mtime_ns"]) is not int
+            or not isinstance(data["pipelines"], dict)
+        ):
+            raise ValueError
+        for name, record in data["pipelines"].items():
+            if (
+                not NAME.fullmatch(name)
+                or not Path(record["output_dir"]).is_absolute()
+                or record["status"] not in ("running", "success", "failed", "interrupted")
+                or not isinstance(record["steps"], list)
+                or not record["steps"]
+            ):
+                raise ValueError
+            seen = set()
+            for step in record["steps"]:
+                if (
+                    not NAME.fullmatch(step["name"])
+                    or step["name"] in seen
+                    or step["status"]
+                    not in ("pending", "running", "failed", "success", "skipped", "interrupted")
+                    or not re.fullmatch("[0-9a-f]{64}", step["fingerprint"])
+                    or not re.fullmatch(r"logs/[0-9a-f]{32}/\d+\.log", step["log"])
+                    or not {"started_at", "finished_at", "reason", "exit_code"} <= step.keys()
+                    or (step["status"] == "success" and step["exit_code"] != 0)
+                    or (record["status"] == "success" and step["status"] != "success")
+                ):
+                    raise ValueError
+                seen.add(step["name"])
+    except (ValueError, TypeError, KeyError, AttributeError):
+        raise StateError("invalid workflow state.json; original preserved") from None
+    return data
+
+
+def _alive(pid: int) -> bool:
+    if type(pid) is not int or pid <= 0:
+        return True
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        api = ctypes.WinDLL("kernel32", use_last_error=True)
+        api.OpenProcess.restype = wintypes.HANDLE
+        handle = api.OpenProcess(0x100000, False, pid)  # SYNCHRONIZE
+        if not handle:
+            return ctypes.get_last_error() != 87  # ERROR_INVALID_PARAMETER
+        try:
+            return api.WaitForSingleObject(wintypes.HANDLE(handle), 0) != 0
+        finally:
+            api.CloseHandle(wintypes.HANDLE(handle))
+    try:
+        try:
+            os.killpg(pid, 0)
+        except ProcessLookupError:
+            os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except (OSError, OverflowError):
+        return True
+
+
+def _log(folder, step):
+    _write(
+        folder / step["log"],
+        {k: step[k] for k in ("started_at", "finished_at", "status", "reason", "exit_code")},
+    )
+
+
+def _recover(path, state):
+    for record in state["pipelines"].values():
+        for step in record["steps"]:
+            if step["status"] != "running":
+                continue
+            if _alive(step.get("pid")):
+                raise StateError("step may still be active; verify the recorded process first")
+            step.update(status="interrupted", finished_at=_now(), reason="runner exited")
+            record["status"] = "interrupted"
+            _log(path.parent, step)
+            _write(path, state)
+
+
+def _complete(directory: Path, uses: str | None) -> bool:
+    if not uses:
+        return True
+    try:
+        shots = frames.read_manifest(directory / "shots.json").shots
+        if not shots or not all(shot.path.is_file() for shot in shots):
+            return False
+        if uses != "shots" and not all(
+            (directory / f).is_file() for f in ("text.json", "text.txt")
+        ):
+            return False
+        return uses != "summarize" or (directory / "summary.md").is_file()
+    except (OSError, ValueError, AttributeError, TypeError, frames.MediaError):
+        return False
+
+
+def _plan(job, name, steps, previous, directory, run_id):
+    """Hash the ordered prefix, excluding the random output round and log paths."""
+    prefix = _digest([name, job["video"], job["size"], job["mtime_ns"], job["output"]])
+    records = []
+    reusable = True
+    for i, step in enumerate(steps):
+        inputs = [job["title"], job["author"]] if "run" in step else []
+        prefix = _digest([prefix, step, inputs])
+        old = previous[i] if i < len(previous) else {}
+        if old.get("fingerprint") != prefix:
+            reusable = False
+        if reusable and old["status"] == "success":
+            if _complete(directory, step.get("uses")):
+                records.append(old)
+                continue
+            reusable = False
+        records.append(
+            dict(
+                name=step["name"],
+                status="pending",
+                started_at=None,
+                finished_at=None,
+                fingerprint=prefix,
+                log=f"logs/{run_id}/{i}.log",
+                reason=None,
+                exit_code=None,
+            )
+        )
+    return records
+
+
+def _invoke(job, step, directory, started):
+    video = job["video"]
+    env = os.environ.copy()
+    if "uses" in step:
+        argv = [sys.executable, "-m", "wx_dlh", step["uses"], video, "--out", str(directory.parent)]
+        # ensure_text reuses text.json even if its text.txt companion has been lost.
+        detail = directory / "text.json"
+        if step["uses"] != "shots" and detail.is_file() and not (directory / "text.txt").is_file():
+            detail.rename(directory / f"text-{uuid4().hex}.json")
+    else:
+        args = step["run"][1:]
+        executable = step["executable"]
+        if not executable:
+            raise FileNotFoundError
+        values = {"video": video, "out": str(directory)}
+        argv = [executable, *(PLACEHOLDER.sub(lambda m: values[m[1]], arg) for arg in args)]
+        env.update(WX_DLH_TITLE=job["title"], WX_DLH_AUTHOR=job["author"])
+    return summary_cli.run_step(argv, PROGRAM_DIR, env, step["timeout"], started)
+
+
+def _attempt(root, path, state, job, step, record):
+    active = root / "active.json"
+    _write(active, {"id": path.parent.name})
+    record.update(status="running", started_at=_now())
+    _log(path.parent, record)
+    _write(path, state)
+
+    def started(pid):
+        record["pid"] = pid
+        _write(path, state)
+
+    code = None
+    try:
+        directory = Path(job["directory"])
+        directory.mkdir(parents=True, exist_ok=True)
+        code = _invoke(job, step, directory, started)
+        reason = "nonzero exit" if code else None
+        if not reason and not _complete(directory, step.get("uses")):
+            reason = "missing artifacts"
+    except subprocess.TimeoutExpired:
+        reason = "timeout"
+    except summary_cli.CleanupError:
+        record.update(reason="cleanup unconfirmed")
+        _log(path.parent, record)
+        _write(path, state)
+        raise StateError("step cleanup unconfirmed; check the recorded process") from None
+    except (OSError, ValueError, summary_cli.SummarizeError, subprocess.SubprocessError):
+        reason = "cannot start or isolate step"
+    record.update(
+        status="failed" if reason else "success", reason=reason, exit_code=code, finished_at=_now()
+    )
+    _log(path.parent, record)
+    _write(path, state)
+    active.unlink()
+
+
+def _run(root, job, name, steps, *, preview=False, force=False, task=None):
+    key = _digest(job["video"])
+    path = root / "videos" / key / "state.json"
+    version = {k: job[k] for k in ("video", "size", "mtime_ns")}
+    state = _state(path) if path.exists() else {}
+    if state and not preview:
+        _recover(path, state)
+    if not all(state.get(k) == v for k, v in version.items()):
+        state = dict(version=1, **version, pipelines={})
+    previous = state["pipelines"].get(name, {})
+    if task and previous:
+        if previous["status"] == "interrupted":
+            return "failed"
+        if previous.get("task") == task and previous["status"] in ("failed", "success"):
+            return previous["status"]
+    run_id = uuid4().hex
+    base = Path(job["output"]) / key / name
+    video = Path(job["video"])
+    directory = postprocess.bundle_dir(base / run_id, video)
+    if previous and not force:
+        old = Path(previous["output_dir"])
+        if old.parent.parent == base and old.name == video.stem:
+            directory = old
+        else:
+            previous = {}
+    if task and previous.get("task") == task:
+        # A crash between steps must not retry a recorded failure on this same ticket.
+        records = previous["steps"]
+    else:
+        records = _plan(
+            job, name, steps, [] if force else previous.get("steps", []), directory, run_id
+        )
+    pending = [r["name"] for r in records if r["status"] == "pending"]
+    if preview:
+        print(f"{video}: {' '.join(pending) or 'skipped'}")
+        return
+    if not pending and previous.get("steps") == records and previous["status"] == "success":
+        return "skipped"
+    pipe = dict(output_dir=str(directory), status="running", steps=records, task=task)
+    state["pipelines"][name] = pipe
+    _write(path, state)
+    stop = False
+    for step, record in zip(steps, records, strict=True):
+        if record["status"] == "failed":
+            stop = not step["continue_on_error"]
+            continue
+        if record["status"] != "pending":
+            continue
+        if stop:
+            record.update(status="skipped", reason="previous step failed")
+            _log(path.parent, record)
+            continue
+        _attempt(root, path, state, dict(job, directory=str(directory)), step, record)
+        stop = record["status"] == "failed" and not step["continue_on_error"]
+    pipe["status"] = "failed" if any(r["status"] == "failed" for r in records) else "success"
+    _write(path, state)
+    return pipe["status"] if pending or pipe["status"] == "failed" else "skipped"
+
+
+def notify_saved(path, title="", author="", *, settings=None, download_dir=None):
+    """Best effort only. No subprocess failure may turn a save into a download retry."""
+    try:
+        home = _home()
+        settings = settings or Settings.from_env(dotenv=Path(".env"))
+        video = Path(path)
+        if video.parent.resolve() == home.resolve():
+            raise ConfigError("configuration next to video")
+        pipes = _load(
+            home, [download_dir or settings.download_dir, settings.process_dir], optional=True
+        )
+        selected = [name for name, pipe in pipes.items() if pipe["on"]]
+        if not selected or not _video(video):
+            return
+        if not any("run" in step for name in selected for step in pipes[name]["steps"]):
+            title = author = ""
+        if any(not isinstance(s, str) or "\0" in s for s in (title, author)):
+            raise ConfigError("invalid metadata")
+        with video.open("rb") as stream:
+            if not looks_like_mp4(stream.read(8)):
+                return
+        job = _input(video.resolve(), settings.process_dir, title, author)
+        job.update(pipelines=selected, fingerprint=_digest(list(pipes.items())))
+        _enqueue(home / "workflows", job)
+    except Exception:
+        print("workflow: handoff failed; check workflows.toml and run manually", file=sys.stderr)
+
+
+def _enqueue(root, job):
+    if root.is_symlink() or (root / "queue").is_symlink():
+        raise StateError("linked queue")
+    root.mkdir(mode=0o700, exist_ok=True)
+    _write(root / "queue" / f"{time.time_ns():020d}-{uuid4().hex}.json", job)
+    _wake()
+
+
+def _wake():
+    group = (
+        {"creationflags": subprocess.DETACHED_PROCESS}
+        if sys.platform == "win32"
+        else {"start_new_session": True}
+    )
+    subprocess.Popen(
+        [sys.executable, "-m", "wx_dlh.workflow"],
+        cwd=PROGRAM_DIR,
+        shell=False,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        **group,
+    )
+
+
+def _next(root):
+    return min((root / "queue").glob("*.json"), default=None)
+
+
+def _dispatch(home, path):
+    """A queue file carries input data, never executable definitions."""
+    job = _read(path)
+    video = Path(job["video"])
+    output = Path(job["output"])
+    if not (
+        video.is_absolute()
+        and output.is_absolute()
+        and _video(video)
+        and video.resolve() == video
+        and video.parent != home.resolve()
+    ):
+        return "failed"
+    current = _input(video, output, job["title"], job["author"])
+    if any(job.get(k) != v for k, v in current.items()):
+        return "failed"
+    try:
+        pipes = _load(home, [output])
+    except ConfigError:
+        return "failed"
+    names = [name for name, pipe in pipes.items() if pipe["on"]]
+    if not names or names != job["pipelines"] or _digest(list(pipes.items())) != job["fingerprint"]:
+        return "failed"
+    statuses = [
+        _run(home / "workflows", current, name, pipes[name]["steps"], task=path.stem)
+        for name in names
+    ]
+    if "failed" in statuses:
+        return "failed"
+    return "success" if "success" in statuses else "skipped"
+
+
+def drain() -> int:
+    home = _home()
+    root = home / "workflows"
+    if not root.is_dir():
+        return 0
+    with _lock(root):
+        while (path := _next(root)) is not None:
+            receipt = root / "batches" / (path.stem + ".log")
+            if not receipt.exists():
+                counts = _counts()
+                counts[_dispatch(home, path)] += 1
+                _write(receipt, counts)
+            path.unlink()
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(drain())
+    except (OSError, ValueError, TypeError, RuntimeError, KeyError):
+        print("workflow: check local queue and state before resuming", file=sys.stderr)
+        raise SystemExit(1) from None

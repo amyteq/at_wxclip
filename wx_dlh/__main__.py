@@ -23,6 +23,7 @@ from wx_dlh import (
     postprocess,
     redroid,
     redroid_run,
+    workflow,
 )
 from wx_dlh import decrypt as decrypt_module
 from wx_dlh import extract as extract_module
@@ -535,6 +536,13 @@ def build_parser(defaults: Settings | None = None) -> argparse.ArgumentParser:
     _add_ocr_options(summarize)
     _add_shot_options(summarize)
 
+    flow = sub.add_parser("workflow", help="run a configured pipeline on local MP4 files")
+    flow.add_argument("name", metavar="NAME")
+    flow.add_argument("targets", metavar="TARGET", type=Path, nargs="+")
+    flow.add_argument("--dry-run", action="store_true", help="only show pending steps")
+    flow.add_argument("--force", action="store_true", help="run all steps in a fresh directory")
+    flow.set_defaults(settings=defaults)
+
     process = sub.add_parser(
         "process",
         help="screenshots, text and summary in one go",
@@ -828,6 +836,13 @@ def cmd_download(args: argparse.Namespace) -> int:
     finally:
         printer.close()
     print(result.summary())
+    if not args.no_decrypt and result.looks_like_mp4:
+        workflow.notify_saved(
+            result.path,
+            media.description if media else "",
+            media.nickname if media else "",
+            download_dir=args.dir,
+        )
     return 0
 
 
@@ -1146,6 +1161,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "extract": cmd_extract,
         "summarize": cmd_summarize,
         "process": cmd_process,
+        "workflow": workflow.command,
     }
     return commands[args.command](args)
 
