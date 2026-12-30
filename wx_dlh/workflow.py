@@ -231,12 +231,12 @@ def command(args) -> int:
     except StateError as exc:
         print(f"workflow: {exc}", file=sys.stderr)
         return 1
-    except (ConfigError, OSError, RuntimeError) as exc:
+    except OSError as exc:
+        print(f"workflow: {_storage_error(None if args.dry_run else root, exc)}", file=sys.stderr)
+    except (ConfigError, RuntimeError) as exc:
         reason = str(exc) if isinstance(exc, ConfigError) else "cannot access input or storage"
-        if isinstance(exc, OSError):
-            reason = _storage_error(None if args.dry_run else root, exc)
         print(f"workflow: workflows.toml or target: {reason}", file=sys.stderr)
-        return 2
+    return 2
 
 
 def _counts():
@@ -281,8 +281,8 @@ def _write(path: Path, data: dict) -> None:
 
 def _storage_error(root, exc):
     kind = os.strerror(exc.errno) if exc.errno else type(exc).__name__
-    message = f"{exc.filename2 or exc.filename or root!r}: {kind}"
-    if root:
+    message = f"{str(path)!r}: {kind}" if (path := exc.filename2 or exc.filename) else kind
+    if root and not isinstance(exc, BrokenPipeError):
         with suppress(OSError):
             _write(root / "batches/blocked.log", dict(reason=message))
     return message

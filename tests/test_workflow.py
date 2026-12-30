@@ -5,6 +5,7 @@ import io
 import json
 import os
 import random
+import shutil
 import signal
 import subprocess
 import sys
@@ -164,6 +165,45 @@ def test_preview(config, video, monkeypatch, capsys):
     capsys.readouterr()
     preview("skipped")
     preview("one two", "--force")
+
+
+@pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0, reason="needs unprivileged POSIX")
+def test_preview_unreadable_state(config, video, tmp_path, capsys):
+    config.write_text(command(sys.executable, "-V"))
+    assert cli(video) == 0
+    [state] = snapshots(config)
+
+    def files():
+        return {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+
+    before = files()
+    state.chmod(0)
+    try:
+        assert cli(video, "--dry-run") == 2
+        assert str(state) in capsys.readouterr().err
+    finally:
+        state.chmod(0o600)
+    after = files()
+    assert config.with_suffix("") / "batches/blocked.log" not in after
+    assert after == before
+
+
+@pytest.mark.parametrize("flags", [("--dry-run",), ()], ids=["preview", "manual"])
+def test_closed_output(config, video, flags):
+    config.write_text(command(sys.executable, "-V"))
+    reader, writer = os.pipe()
+    os.close(reader)
+    with os.fdopen(writer, "wb") as output:
+        result = subprocess.run(
+            [sys.executable, "-u", "-m", "wx_dlh", "workflow", "local", video, *flags],
+            stdout=output,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=10,
+        )
+    assert result.returncode == 2
+    assert not (config.with_suffix("") / "batches/blocked.log").exists()
+    assert result.stderr.strip() == f"workflow: {os.strerror(errno.EPIPE)}"
 
 
 def read(path):
@@ -1677,6 +1717,32 @@ def test_storage_full(config, video, wakes, monkeypatch):
     reason = read(config.with_suffix("") / "batches/blocked.log")["reason"]
     assert "state.json" in reason and os.strerror(errno.ENOSPC) in reason
     assert ticket.exists() and "private" not in reason
+
+
+@pytest.mark.parametrize("missing", ["shots.json", "output"])
+@pytest.mark.parametrize("automatic", [True, False])
+def test_rebuild_missing_shots(config, video, wakes, fake_tools, monkeypatch, missing, automatic):
+    config.write_text(builtin("shots", auto=True))
+    monkeypatch.setattr(summary_cli, "run_step", lambda argv, *a, **kw: main(argv[3:]))
+    workflow.notify_saved(video)
+    assert workflow.drain() == 0 and not queue(config)
+    assert pipeline(config)["status"] == "success"
+    folder = Path(pipeline(config)["output_dir"])
+    manifest = folder / "shots.json"
+    grabs = len(fake_tools.calls_matching("-frames:v"))
+    if missing == "shots.json":
+        manifest.unlink()
+    else:
+        shutil.rmtree(folder)
+    if automatic:
+        workflow.notify_saved(video)
+        [ticket] = queue(config)
+        assert workflow.drain() == 0 and not queue(config)
+        assert receipt(ticket)["success"] == 1
+    else:
+        assert cli(video) == 0
+    assert len(fake_tools.calls_matching("-frames:v")) > grabs
+    assert read(manifest)["shots"] and pipeline(config)["status"] == "success"
 
 
 @pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0, reason="needs unprivileged POSIX")
