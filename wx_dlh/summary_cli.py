@@ -10,6 +10,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Callable
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress
 from pathlib import Path
@@ -111,14 +112,15 @@ def build_input(provider: str, system: str, content: list[dict]) -> str:
 
 
 @contextmanager
-def _exit_signals():
+def _exit_signals(*, step=False):
     """Unwind the CLI and temporary directory on termination in the main thread."""
-    if (
-        os.name != "posix"
-        or sys.platform not in ("linux", "darwin")
-        or threading.current_thread() is not threading.main_thread()
-    ):
-        yield _run
+    runner = run_step if step else _run
+    posix = os.name == "posix" and sys.platform in ("linux", "darwin")
+    signals = (signal.SIGHUP, signal.SIGTERM) if posix else ()
+    if step:
+        signals += (signal.SIGINT,)
+    if not signals or threading.current_thread() is not threading.main_thread():
+        yield runner
         return
 
     waiting = False
@@ -148,18 +150,96 @@ def _exit_signals():
 
     def run(*args):
         check_exit()
-        return _run(*args, interruptible=interruptible)
+        return runner(*args, interruptible=interruptible)
 
     with ExitStack() as restore:
         # Run last so a signal during cleanup still cancels the summary.
         restore.callback(check_exit)
-        for sig in (signal.SIGHUP, signal.SIGTERM):
+        for sig in signals:
             previous = signal.getsignal(sig)
-            if previous is None or (sig == signal.SIGHUP and previous == signal.SIG_IGN):
+            if previous is None or (sig != signal.SIGTERM and previous == signal.SIG_IGN):
                 continue
             restore.callback(signal.signal, sig, previous)
             signal.signal(sig, terminate)
         yield run
+
+
+def _isolation(argv):
+    if sys.platform == "win32":
+        # Windows can run batch files through cmd.exe even with shell=False.
+        if argv[0].lower().endswith((".bat", ".cmd")):
+            raise SummarizeError(
+                "Windows batch wrappers are unsupported. Install the CLI executable."
+            )
+        taskkill = shutil.which("taskkill")
+        if not taskkill or not hasattr(subprocess, "CREATE_NEW_PROCESS_GROUP"):
+            raise SummarizeError("subscription CLI process isolation is unsupported")
+        return taskkill, {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+    if hasattr(os, "killpg") and hasattr(signal, "SIGKILL"):
+        return None, {"start_new_session": True}
+    raise SummarizeError("subscription CLI process isolation is unsupported")
+
+
+def _kill_tree(child, taskkill, cwd, env):
+    try:
+        if taskkill:
+            subprocess.run(
+                [taskkill, "/PID", str(child.pid), "/T", "/F"],
+                env=env,
+                cwd=cwd,
+                shell=False,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                check=True,
+                timeout=5,
+            )
+        else:
+            os.killpg(child.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        return not taskkill and child.poll() is not None
+    except (OSError, subprocess.SubprocessError):
+        with suppress(OSError):
+            child.kill()
+        return False
+    return True
+
+
+class CleanupError(RuntimeError):
+    """The scheduler must stop until the step's process tree can be checked."""
+
+
+def run_step(argv, cwd, env, timeout, started, *, interruptible=nullcontext):
+    """Bound a whole foreground step, without ever capturing its private output."""
+    taskkill, group = _isolation(argv)
+    deadline = time.monotonic() + timeout
+    child = subprocess.Popen(
+        argv,
+        cwd=cwd,
+        env=env,
+        shell=False,
+        **group,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        started(child.pid)
+        with interruptible():
+            return child.wait(timeout=max(0, deadline - time.monotonic()))
+    except BaseException:
+        if not taskkill:
+            # Give a nested subscription's _exit_signals time to reap its own group.
+            with suppress(OSError, subprocess.TimeoutExpired):
+                os.killpg(child.pid, signal.SIGTERM)
+                child.wait(timeout=3)
+        killed = _kill_tree(child, taskkill, cwd, env)
+        try:
+            child.wait(timeout=1)
+        except (OSError, subprocess.TimeoutExpired):
+            raise CleanupError from None
+        if not killed:
+            raise CleanupError from None
+        raise
 
 
 def _run(
@@ -172,21 +252,7 @@ def _run(
     interruptible: Callable[[], AbstractContextManager] = nullcontext,
 ) -> tuple[int, bytes, bytes]:
     """Use a fresh process group even for the status check, which can also hang."""
-    windows = sys.platform == "win32"
-    if windows:
-        # Windows can run batch files through cmd.exe even with shell=False.
-        if argv[0].lower().endswith((".bat", ".cmd")):
-            raise SummarizeError(
-                "Windows batch wrappers are unsupported. Install the CLI executable."
-            )
-        taskkill = shutil.which("taskkill")
-        if not taskkill or not hasattr(subprocess, "CREATE_NEW_PROCESS_GROUP"):
-            raise SummarizeError("subscription CLI process isolation is unsupported")
-        group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
-    elif hasattr(os, "killpg") and hasattr(signal, "SIGKILL"):
-        group = {"start_new_session": True}
-    else:
-        raise SummarizeError("subscription CLI process isolation is unsupported")
+    taskkill, group = _isolation(argv)
 
     data = stdin.encode("utf-8") if stdin is not None else None
     child = subprocess.Popen(
@@ -203,21 +269,7 @@ def _run(
         with interruptible():
             stdout, stderr = child.communicate(input=data, timeout=timeout)
     except BaseException as exc:
-        try:
-            if windows:
-                subprocess.run(
-                    [taskkill, "/PID", str(child.pid), "/T", "/F"],
-                    env=env,
-                    cwd=cwd,
-                    shell=False,
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    check=True,
-                )
-            else:
-                os.killpg(child.pid, signal.SIGKILL)
-        except (OSError, subprocess.CalledProcessError):
-            child.kill()
+        _kill_tree(child, taskkill, cwd, env)
         try:
             if not isinstance(exc, subprocess.TimeoutExpired):
                 raise

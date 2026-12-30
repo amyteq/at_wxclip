@@ -300,6 +300,61 @@ wx-dlh process downloads/xxx.mp4 --provider openai --model your-openai-model --m
 
 提示词在 `wx_dlh/summarize.py` 的 `SYSTEM_PROMPT`，公开样本和评判标准见 [总结评测](evals/summarize/README.md)。两个 API 都用标准库 `urllib`，无需额外的 Python 依赖。
 
+### 可配置的后处理流水线
+
+要按自己的顺序处理可播放的本地 MP4，可在 `~/.config/wx-dlh/workflows.toml` 保存下面的配置。Linux、macOS 和 Windows 都使用这个位置。若进程设置了 `XDG_CONFIG_HOME`，请用绝对路径，文件改放在其下的 `wx-dlh/workflows.toml`。只让机主写入配置和同级的 `workflows/`。不要使用链接，也不要把配置放进下载目录、产物目录或视频旁。程序不从当前目录搜索配置，写在 `.env` 里的 `XDG_CONFIG_HOME` 和 CA 路径都不能指定它。
+
+这份示例只在本机截屏和提取文字。先装好前文所述的 FFmpeg、Tesseract 和语言包。原来的 `process` 仍按固定步骤运行，不读取流水线配置。
+
+```toml
+[pipelines.local]
+on = []
+
+[[pipelines.local.steps]]
+name = "frames"
+uses = "shots"
+
+[[pipelines.local.steps]]
+name = "ocr"
+uses = "extract"
+```
+
+```bash
+wx-dlh workflow local downloads/clip.mp4 --dry-run
+wx-dlh workflow local downloads/clip.mp4
+wx-dlh workflow local downloads/a.mp4 downloads/b.mp4
+wx-dlh workflow local downloads/
+wx-dlh workflow local downloads/clip.mp4 --force
+```
+
+首次预览会按顺序列出 `frames ocr`。预览只读快照，不锁定、不写文件、不启动程序。视频和产物目录的路径都要能用 UTF-8 表示。正式运行会等锁并重新读取进度。目标按给定顺序处理，同一路径只取第一次。目录按文件名排序，只取第一层的普通 MP4 文件，扩展名不分大小写，跳过链接和残片。
+
+流水线和步骤名只用英文字母、数字、下划线和连字符，同一条流水线内步骤名不能重复。每步在 `uses` 和 `run` 中选一项。内置步骤有 `shots`、`extract`、`summarize`，共用本轮产物，单独写 `summarize` 也会补齐截图和 OCR。**摘要可能把提示词、视频基本信息、OCR 文字和所选截图及时标发给服务商，消耗订阅额度或产生费用。** 先核对前文的服务设置和费用。子进程从程序目录启动，模型设置请通过进程环境提供。
+
+自定义步骤可写成 `run = ["/opt/my-tools/report", "--file={video}", "{out}"]`。第一项是机主信任的固定前台程序，其余每项是一个参数。`{video}` 和 `{out}` 分别替换为视频和本轮产物目录的绝对路径，只替换一次。标题、作者放在子进程环境变量 `WX_DLH_TITLE` 和 `WX_DLH_AUTHOR` 里，手动续跑和 `--force` 沿用该流水线为同一视频版本记录的标题和作者。没有记录时为空。程序直接启动，拒绝 shell、`env`、`busybox` 和批处理文件。不支持后台脱离或自行并发的命令。自定义程序能读取本机文件和环境，请先检查它是否外发数据或收费。
+
+**自动运行默认关闭。** 只把要自动运行的流水线改为 `on = ["download"]`。改回 `on = []` 或省略这一行即可关闭。没有配置文件时，保存视频不会创建队列。`capture`、`download`、面板本页下载、`redroid-save` 和 `redroid-run` 新保存的视频会按配置顺序排队，保存方无需等待步骤完成。原始密文、已存卡片和图文不触发。面板只在首次请求的唯一 `Origin` 和 `Host` 与本机监听地址、协议和实际端口相符时允许排队。来源无法核实仍照常下载，重复请求不改变首次决定。
+
+**进度和恢复**　产物默认放在 `processed/<视频 ID>/<流水线名>/<轮次>/<文件主名>/`，根目录可用 `WX_DLH_PROCESS_DIR` 设置。视频 ID 来自规范绝对路径。配置文件旁的 `workflows/videos/<视频 ID>/state.json` 记录输入版本、产物目录、每步状态、UTC 时间、退出码和日志位置。每次尝试的日志在该视频目录下的 `logs/<运行 ID>/<序号>.log`。自动待办在 `workflows/queue/`，汇总在 `workflows/batches/`。这些文件可能含私人路径或文字，请留在本机。
+
+每步默认限时 600 秒。`timeout` 可设为 1 到 86400 之间的整数秒。失败后默认跳过本视频的剩余步骤，下一视频照常处理。设置 `continue_on_error = true` 可继续执行，仍计为失败。手动处理一批视频时，轮到某个文件才发现它已移走，会列出文件名，计为失败后继续。全部成功或复用时退出码为 0，有失败为 1，输入或配置错误为 2。
+
+排队失败时手动补跑。已排队但启动失败的任务留到下次有效唤醒。视频已替换、配置丢失或损坏时，旧待办不执行。关闭自动运行或修改步骤只影响对应的流水线。新增流水线不处理旧待办。手动运行后，更早排队的待办会跳过同一视频版本的这条流水线，即使手动运行失败或中断。如果系统时间调早了，在时钟追上队列里最晚的待办时间前，再次保存同一版本也可能跳过这条流水线。程序名按持锁进程的 `PATH` 查找，需要固定位置时请写绝对路径。
+
+手动汇总按视频统计成功、失败和整条复用。汇总时，终端和自动运行的批次日志会按顺序列出每个视频失败或中断的步骤及原因。批次日志还会写明跳过的原因。日志不含程序输出。要看输出，请先核对外部操作和费用，再单独运行失败步骤的命令，例如 `wx-dlh extract VIDEO`。
+
+待办或对应的批次日志损坏时，待办改名为 `.invalid`，日志留在原处。其他视频继续处理。读写流水线记录时，如果磁盘已满或权限不足，后台会保留待办并停止，退出码为 1。手动运行会显示错误并停止，退出码为 2。两者都会把原因和已知的文件路径写入 `workflows/batches/blocked.log`。日志也写不进去时不会有新记录。预览不写日志。
+
+步骤运行中按 Ctrl-C（`SIGINT`）会清理当前步骤，退出码为 130。在 Linux 和 macOS 上，收到 `SIGTERM` 或 `SIGHUP` 也会清理进程组，退出码分别为 143 和 129。启动时已忽略的 `SIGINT` 或 `SIGHUP` 仍会被忽略。
+
+无法确认步骤已结束，或 `workflows/active.json` 损坏、指向的状态文件缺失或损坏时，全部运行暂停。后台把原因写进 `workflows/batches/blocked.log`。按提示核对视频、状态文件和进程号。即使没有记下进程号，也要先确认该步骤及子进程都已结束。确认后删除 `workflows/active.json`，不要删除锁文件。状态文件完好时可直接重发手动命令。
+
+损坏的 `state.json` 会留在原处。没有 `active.json` 指向它时，其他视频照常处理。要再处理这个视频，请先把损坏的 `state.json` 移走，再运行手动命令。**这条流水线的所有步骤都会重做，可能再次收费。标题和作者为空。**
+
+失败或已中断的步骤不会自动重放。手动续跑前请核对外部操作，以免重复收费。成功且定义和所用参数相同的步骤会复用，缺少内置产物时从相应步骤补跑。大小或纳秒修改时间变化会开启新一轮，两者都没变却换过内容时请用 `--force` 全部重做，旧轮次保留。
+
+同一机主、同一配置根、本地文件系统上的手动和自动运行共用 `workflows/runner.lock`，每次只处理一个视频、一个步骤。**整机同时运行的 ffmpeg 进程最多 5 个**，还要计算流水线以外的任务。机主须为前台命令留出余量，无法确认时请关闭自动运行，只做预览。
+
 ## 目录
 
 | 路径       | 说明                                                    |

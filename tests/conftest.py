@@ -151,3 +151,9 @@ def ffmpeg(monkeypatch) -> FakeRunner:
             ("-frames:v", write_still),
         ]
     )
+
+
+@pytest.fixture(autouse=True)
+def isolated_workflows(tmp_path, monkeypatch):
+    """A synthetic save must never read or wake the owner's workflows."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))

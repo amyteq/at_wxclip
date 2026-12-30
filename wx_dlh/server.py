@@ -28,6 +28,7 @@ and keeps `wx-dlh` importable with no third-party packages at all.
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import mimetypes
 import re
@@ -42,7 +43,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
 
-from wx_dlh import __version__, downloader, inject, pipeline, redroid
+from wx_dlh import __version__, downloader, inject, pipeline, redroid, workflow
 from wx_dlh.capture import Media
 from wx_dlh.config import Settings
 from wx_dlh.downloader import Progress, human_size
@@ -394,7 +395,7 @@ class Dashboard:
             "jobs": [job.as_json() for job in self.jobs()],
         }
 
-    def start_download(self, url: str, *, overwrite: bool = False) -> Job:
+    def start_download(self, url: str, *, overwrite: bool = False, automatic: bool = False) -> Job:
         """Queue a captured clip. Raises LookupError for a url that was never captured
         and ValueError for one whose key cannot work."""
         media = self.find(url)
@@ -429,10 +430,10 @@ class Dashboard:
             job.state = JOB_SKIPPED
             return job
 
-        self._pool.submit(self._fetch, job, media, dest, overwrite)
+        self._pool.submit(self._fetch, job, media, dest, overwrite, automatic)
         return job
 
-    def _fetch(self, job: Job, media: Media, dest: Path, overwrite: bool) -> None:
+    def _fetch(self, job: Job, media: Media, dest: Path, overwrite: bool, automatic: bool) -> None:
         job.state = JOB_RUNNING
         job.started_at = _now()
         size = f" ({human_size(media.file_size)})" if media.file_size else ""
@@ -466,6 +467,10 @@ class Dashboard:
         job.looks_like_mp4 = result.looks_like_mp4
         job.finished_at = _now()
         job.state = JOB_DONE
+        if automatic and result.looks_like_mp4:
+            workflow.notify_saved(
+                result.path, media.description, media.nickname, settings=self.settings
+            )
         self.echo(f"<- {result.summary()}")
 
     def close(self) -> None:
@@ -502,6 +507,22 @@ class DashboardHandler(BaseHTTPRequestHandler):
         else:
             self._send_json(404, {"error": f"no such path: {path}"})
 
+    def _panel_origin(self) -> bool:
+        """Only the page served on this actual loopback listener may trigger workflows."""
+        host, port = self.server.server_address[:2]
+        try:
+            address = ipaddress.ip_address(host)
+        except ValueError:
+            return False
+        if not address.is_loopback:
+            return False
+        authority = f"[{host}]" if address.version == 6 else host
+        if port != 80:
+            authority += f":{port}"
+        return self.headers.get_all("Host") == [authority] and self.headers.get_all("Origin") == [
+            f"http://{authority}"
+        ]
+
     def do_POST(self) -> None:
         path = urlparse(self.path).path
         if path != "/api/download":
@@ -517,7 +538,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": "which clip? post the url of a captured entry"})
             return
         try:
-            job = self.dashboard.start_download(url, overwrite=bool(payload.get("overwrite")))
+            job = self.dashboard.start_download(
+                url, overwrite=bool(payload.get("overwrite")), automatic=self._panel_origin()
+            )
         except LookupError as exc:
             self._send_json(404, {"error": str(exc)})
         except ValueError as exc:
