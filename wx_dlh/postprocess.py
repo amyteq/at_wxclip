@@ -30,6 +30,7 @@ from pathlib import Path
 from wx_dlh import extract as extract_module
 from wx_dlh import frames as frames_module
 from wx_dlh import summarize as summarize_module
+from wx_dlh import transcribe
 from wx_dlh.extract import Extraction
 from wx_dlh.frames import ShotSet
 from wx_dlh.media import MediaInfo, Runner, probe, run_default
@@ -217,14 +218,16 @@ def process(
     if not with_summary:
         return bundle
 
+    options = summarize_options or {}
     bundle.model_summary = summarize_module.summarize(
         bundle.extraction.text,
         bundle.shots,
+        speech=transcribe.speech(directory, video, options.get("env")),
         info=info,
         description=description,
         nickname=nickname,
         run=run,
-        **(summarize_options or {}),
+        **options,
     )
     summarize_module.write_summary(
         bundle.model_summary, directory, video=video, source=bundle.extraction.summary()

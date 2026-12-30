@@ -25,6 +25,7 @@ from wx_dlh import (
     postprocess,
     redroid,
     redroid_run,
+    transcribe,
     workflow,
 )
 from wx_dlh import decrypt as decrypt_module
@@ -503,11 +504,16 @@ def build_parser(defaults: Settings | None = None) -> argparse.ArgumentParser:
     _add_ocr_options(extract)
     _add_shot_options(extract)
 
+    speech = sub.add_parser("transcribe", help="transcribe speech locally with whisper-cli")
+    speech.add_argument("video", metavar="VIDEO", type=Path)
+    speech.add_argument("--out", metavar="DIR", type=Path, default=defaults.process_dir)
+    speech.add_argument("--redo", action="store_true", help="replace the existing transcript")
+
     summarize = sub.add_parser(
         "summarize",
         help="ask a model what the clip was about",
         description=(
-            "Sends extracted text and selected stills to one API or subscription CLI and "
+            "Sends OCR, any current speech transcript and selected stills to one service and "
             "writes summary.md. A video runs the earlier steps, a directory reuses them. "
             "Use --dry-run to preview without calling the model or checking login."
         ),
@@ -1051,6 +1057,20 @@ def cmd_extract(args: argparse.Namespace) -> int:
     return 0 if extraction.lines else 1
 
 
+def cmd_transcribe(args: argparse.Namespace) -> int:
+    directory = postprocess.bundle_dir(args.out, args.video)
+    try:
+        transcribe.transcribe(args.video, directory, _env(), redo=args.redo)
+    except KeyboardInterrupt:
+        return 130
+    except transcribe.TranscribeError as exc:
+        return _fail(str(exc))
+    except OSError:
+        return _fail("无法读写转写文件，请检查目录和磁盘空间")
+    print(f"-> {directory / transcribe.TEXT}\n-> {directory / transcribe.DETAIL}")
+    return 0
+
+
 def _redact(body: dict) -> dict:
     """The request with the image blobs replaced by their size.
 
@@ -1076,10 +1096,12 @@ def _redact(body: dict) -> dict:
 
 def cmd_summarize(args: argparse.Namespace) -> int:
     text = ""
+    speech = ""
     shots = None
     info = None
 
     try:
+        options = _model_kwargs(args)
         if args.text is not None:
             text = args.text.read_text(encoding="utf-8")
             directory = args.out or args.text.parent
@@ -1098,9 +1120,10 @@ def cmd_summarize(args: argparse.Namespace) -> int:
             text = postprocess.ensure_text(
                 shots, directory, redo=args.redo, **_ocr_kwargs(args)
             ).text
+            speech = transcribe.speech(directory, video, options["env"])
 
         summary = summarize_module.summarize(
-            text, shots or (), info=info, dry_run=args.dry_run, **_model_kwargs(args)
+            text, shots or (), speech=speech, info=info, dry_run=args.dry_run, **options
         )
         if args.dry_run:
             print(json.dumps(_redact(summary), ensure_ascii=False, indent=2))
@@ -1170,6 +1193,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "serve": cmd_serve,
         "shots": cmd_shots,
         "extract": cmd_extract,
+        "transcribe": cmd_transcribe,
         "summarize": cmd_summarize,
         "obsidian": obsidian.command,
         "ds8t": ds8t.command,

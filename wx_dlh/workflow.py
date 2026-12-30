@@ -17,7 +17,7 @@ from datetime import UTC, datetime
 from pathlib import Path, PureWindowsPath
 from uuid import uuid4
 
-from wx_dlh import ds8t, frames, obsidian, postprocess, summary_cli
+from wx_dlh import ds8t, frames, obsidian, postprocess, summary_cli, transcribe
 from wx_dlh.config import Settings, _config_home
 from wx_dlh.decrypt import looks_like_mp4
 
@@ -44,7 +44,7 @@ SHELLS = {
     "command.com",
 }
 ARCHIVES = {"obsidian": obsidian, "ds8t": ds8t}
-BUILTINS = ("shots", "extract", "summarize", *ARCHIVES)
+BUILTINS = ("shots", "extract", "summarize", *ARCHIVES, "transcribe")
 START_ERRORS = (OSError, ValueError, summary_cli.SummarizeError, subprocess.SubprocessError)
 FAILURES = ("nonzero exit", "missing artifacts", "timeout", "cannot start or isolate step")
 STEP_REASONS = (
@@ -471,6 +471,8 @@ def _recover(path, state, *, check=False):
 
 
 def _complete(directory: Path, uses: str | None, job) -> bool:
+    if uses == "transcribe":
+        return transcribe.current(directory, Path(job["video"]), job["speech_env"]) is not None
     if uses == "obsidian":
         return obsidian.current(job, directory)
     if not uses or uses == "ds8t":
@@ -489,26 +491,39 @@ def _complete(directory: Path, uses: str | None, job) -> bool:
         return False
 
 
-def _plan(job, name, steps, previous, directory, run_id, resume):
+def _step_digest(prefix, step, job, directory):
+    inputs = [job["title"], job["author"]] if "run" in step else []
+    uses = step.get("uses")
+    if uses in ARCHIVES:
+        inputs.append(job["archives"][uses])
+    if uses == "obsidian":
+        inputs.append(obsidian.metadata(job))
+    if uses == "transcribe":
+        inputs.append(transcribe.fingerprint(Path(job["video"]), job["speech_env"]))
+    if uses == "summarize":
+        data = transcribe.current(directory, Path(job["video"]), job["speech_env"])
+        if data:
+            inputs.append(_digest(data))
+    return _digest([prefix, step, inputs])
+
+
+def _plan(job, name, steps, previous, directory, run_id, resume, *, completed=0, preview=False):
     """Hash the ordered prefix, excluding the random output round and log paths."""
     prefix = _digest([name, job["video"], job["size"], job["mtime_ns"], job["output"]])
     records = []
     reusable = True
+    pending_speech = False
     for i, step in enumerate(steps):
         old = previous[i] if i < len(previous) else {}
         # On the same ticket keep completed attempts, including failures, across PATH changes.
-        if resume and old["status"] != "pending":
+        if i < completed or (resume and old["status"] != "pending"):
             records.append(old)
             prefix = old["fingerprint"]
             continue
-        inputs = [job["title"], job["author"]] if "run" in step else []
         uses = step.get("uses")
-        if uses in ARCHIVES:
-            inputs.append(job["archives"][uses])
-        if uses == "obsidian":
-            inputs.append(obsidian.metadata(job))
-        prefix = _digest([prefix, step, inputs])
-        if old.get("fingerprint") != prefix:
+        prefix = _step_digest(prefix, step, job, directory)
+        # Preview must show a possible paid call even if the last transcription failed.
+        if old.get("fingerprint") != prefix or (pending_speech and uses == "summarize"):
             reusable = False
         if reusable and old["status"] == "success":
             refresh_note = uses == "obsidian" and any(r["status"] == "pending" for r in records)
@@ -516,6 +531,8 @@ def _plan(job, name, steps, previous, directory, run_id, resume):
                 records.append(old)
                 continue
             reusable = uses == "obsidian"
+        if preview and uses == "transcribe":
+            pending_speech = True
         records.append(
             dict(
                 name=step["name"],
@@ -536,6 +553,8 @@ def _invoke(job, step, directory, started, run_step):
     env = os.environ.copy()
     if "uses" in step:
         argv = [sys.executable, "-m", "wx_dlh", step["uses"], video, "--out", str(directory.parent)]
+        if step["uses"] in ("transcribe", "summarize"):
+            env.update(job["speech_env"])
         if step["uses"] == "obsidian":
             env.update({"WX_DLH_" + k.upper(): v for k, v in obsidian.metadata(job).items()})
     else:
@@ -606,6 +625,7 @@ def _failure(records):
 
 
 def _run(root, job, name, steps, *, preview=False, force=False, task=None, config_error=None):
+    job["speech_env"] = transcribe.workflow_env()
     if "archives" not in job:
         try:
             job["archives"] = _archive_settings(steps)
@@ -653,23 +673,25 @@ def _run(root, job, name, steps, *, preview=False, force=False, task=None, confi
     resume = task and previous.get("task") == task
     if resume and [r["name"] for r in old_steps] != [s["name"] for s in steps]:
         raise Damaged(f"invalid steps in {path}")
-    records = _plan(job, name, steps, old_steps, directory, run_id, resume)
+    records = _plan(job, name, steps, old_steps, directory, run_id, resume, preview=preview)
     pending = [r["name"] for r in records if r["status"] == "pending"]
     if preview:
         print(f"{video}: {' '.join(pending) or 'skipped'}")
         return "skipped", ""
-    reused = any(
-        step.get("uses") == "ds8t" and record["status"] == "success"
-        for step, record in zip(steps, records, strict=True)
-    )
-    reuse_reason = "ds8t reused" if reused else ""
-    if reused and not task:
-        print(f"{video}: {reuse_reason}")
+
+    def reuse_reason():
+        for step, record in zip(steps, records, strict=True):
+            if step.get("uses") == "ds8t" and record in old_steps and record["status"] == "success":
+                if not task:
+                    print(f"{video}: ds8t reused")
+                return "ds8t reused"
+        return ""
+
     if not pending and old_steps == records and previous["status"] == "success":
         if not task:
             previous["manual_ns"] = manual_ns
             _write(path, state)
-        return "skipped", reuse_reason or "already completed"
+        return "skipped", reuse_reason() or "already completed"
     status = "failed" if config_error else "running"
     pipe = dict(output_dir=str(directory), status=status, steps=records, task=task)
     pipe.update(title=job["title"], author=job["author"], manual_ns=manual_ns)
@@ -680,7 +702,12 @@ def _run(root, job, name, steps, *, preview=False, force=False, task=None, confi
     if config_error:
         return "failed", config_error
     stop = False
-    for step, record in zip(steps, records, strict=True):
+    for i, step in enumerate(steps):
+        # A retry may have produced the first transcript or failed again without
+        # changing anything. Finalize the summary and its suffix from the actual pair.
+        if i and step.get("uses") == "summarize" and not stop:
+            records[:] = _plan(job, name, steps, records, directory, run_id, resume, completed=i)
+        record = records[i]
         if record["status"] == "failed":
             stop = not step["continue_on_error"]
             continue
@@ -696,7 +723,8 @@ def _run(root, job, name, steps, *, preview=False, force=False, task=None, confi
     reason = _failure(records)
     pipe["status"] = "failed" if reason else "success"
     _write(path, state)
-    return pipe["status"], reason or reuse_reason
+    reused = reuse_reason()
+    return pipe["status"], reason or reused
 
 
 def _definition(pipe):
