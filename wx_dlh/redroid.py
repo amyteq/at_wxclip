@@ -1091,6 +1091,8 @@ def observe(args, temp):
         latest = scan(args)
         if not latest or latest["root"] != listing["root"]:
             raise Stop("source_changed")
+        if hasattr(args, "before_publish"):
+            args.unfinished_video = any(v["have"] < v["need"] for v in latest["videos"])
         if not {i["token"] for i in listing["pictures"]} <= {
             i["token"] for i in latest["pictures"]
         }:
@@ -1139,8 +1141,10 @@ def decode_image(source, png, *, run=text_run):
 
 
 def picture_candidates(args, items, directory, *, strict):
+    batch = hasattr(args, "before_publish")
+
     def run(argv, **kwargs):
-        if (result := text_run(argv, **kwargs)).returncode and hasattr(args, "before_publish"):
+        if (result := text_run(argv, **kwargs)).returncode and batch:
             raise Stop("unsupported", "pictures")
         return result
 
@@ -1152,8 +1156,13 @@ def picture_candidates(args, items, directory, *, strict):
         png = raw.with_suffix(".png")
         try:
             decode_image(raw, png, run=run)
-            pictures.append(Candidate(media.probe(png, run=run), digest))
+            info = media.probe(png, run=run)
+            if batch:
+                _detail_filters(info)
+            pictures.append(Candidate(info, digest))
         except (Stop, media.MediaError) as exc:
+            if batch and isinstance(exc, Stop) and exc.reason == "unsupported":
+                exc.kind = "pictures"
             if strict:
                 raise
             error = exc

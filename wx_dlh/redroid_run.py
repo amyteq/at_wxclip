@@ -523,18 +523,19 @@ class Gallery:
         require(len(valid) == 1, "lost_overlap")
         dy, pairs, anchored = valid[0]
         require((anchored or not swiped) and dy <= END - TOP - 894, "lost_overlap")
-        if not swiped:
-            for a, b in pairs:
-                if b.plain:
-                    b.prior_cover = a.prior_cover if a.plain else a.cover
-                if not a.complete or a.cover == b.cover:
-                    continue
-                # A closer match across positions can reveal a swap despite identical text.
-                change = distance(a.cover, b.cover)
-                for c, d in pairs:
-                    if a.text == c.text and a.plain == d.plain:
-                        moved = distance(a.cover, d.cover)
-                        require(moved >= min(change, distance(c.cover, d.cover)), "lost_overlap")
+        for a, b in pairs:
+            if not a.complete:
+                continue
+            if b.plain:
+                b.prior_cover = a.prior_cover if a.plain else a.cover
+            if swiped or a.cover == b.cover:
+                continue
+            # A closer match across positions can reveal a swap despite identical text.
+            change = distance(a.cover, b.cover)
+            for c, d in pairs:
+                if a.text == c.text and a.plain == d.plain:
+                    moved = distance(a.cover, d.cover)
+                    require(moved >= min(change, distance(c.cover, d.cover)), "lost_overlap")
         return dy, pairs
 
     def shared(self, a, new, b, dy):
@@ -1139,11 +1140,13 @@ def playback(tablet, progress, reopened):
             return outcome("skipped", before)
         if reason not in RETRY or reason == "unsupported" and result["kind"] != "pictures":
             raise Stop(reason if reason else "unknown_result")
-        if reason in ("missing_pages", "unsupported"):
+        if reason == "unsupported" and args.unfinished_video:
+            reason, info = "timeout", {}
+        elif reason in ("missing_pages", "unsupported"):
             limited[reason] += 1
             if limited[reason] >= 2:
                 break
-        if result["kind"] == "pictures":
+        if reason == "missing_pages":
             progress.pictures = True
             if (result["have"] or 0) > progress.pages:
                 progress.pages = result["have"]
