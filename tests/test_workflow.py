@@ -1956,7 +1956,57 @@ def test_damaged_active_stops_queue(config, video, wakes, damage):
         assert ticket.exists() and active.exists()
 
 
-@pytest.mark.parametrize("name", ["ticket", "state.json", "queue", "runner.lock", "waiter.lock"])
+@pytest.mark.skipif(os.name != "posix", reason="raw byte filenames")
+@pytest.mark.parametrize("damage", ["config", "active", "id", "missing", "state", "cleanup"])
+def test_blocked_log_byte_path(config, video, monkeypatch, capsys, damage):
+    home = config.parents[1].with_name(os.fsdecode(b"config-\xff"))
+    try:
+        config.parents[1].rename(home)
+    except OSError as exc:
+        if exc.errno in (errno.EILSEQ, errno.EINVAL):
+            pytest.skip("file system rejects non-UTF-8 names")
+        raise
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home))
+    monkeypatch.setattr(workflow, "_wake", lambda: None)
+    config = home / "wx-dlh/workflows.toml"
+    config.write_text(AUTO + command(sys.executable, "-V"))
+    workflow.notify_saved(video)
+    [ticket] = queue(config)
+    saved = ticket.read_bytes()
+    root = config.with_suffix("")
+    active = root / "active.json"
+    key = workflow._digest(str(video))
+    state = root / "videos" / key / "state.json"
+
+    def unconfirmed(*args, **kwargs):
+        raise summary_cli.CleanupError
+
+    if damage == "config":
+        config.write_text("private = !")
+    elif damage == "cleanup":
+        monkeypatch.setattr(summary_cli, "run_step", unconfirmed)
+    elif damage in ("active", "id"):
+        active.write_text("{" if damage == "active" else "{}")
+    else:
+        active.write_text(json.dumps(dict(id=key)))
+        if damage == "state":
+            state.parent.mkdir(parents=True)
+            state.write_text("{}")
+    with pytest.raises(SystemExit) as result:
+        runpy.run_path(str(ROOT / "wx_dlh/workflow.py"), run_name="__main__")
+    assert result.value.code == 1 and ticket.read_bytes() == saved
+    reason = read(root / "batches/blocked.log")["reason"]
+    if damage == "config":
+        assert f"{str(config)!r}: configuration damaged:" in reason and "private" not in reason
+        assert "line 1" in reason
+    else:
+        assert repr(str(active if damage in ("active", "id") else state)) in reason
+        assert cli(video) == 1 and reason in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "name", ["workflows.toml", "ticket", "state.json", "queue", "runner.lock", "waiter.lock"]
+)
 def test_storage_error_location(config, video, wakes, monkeypatch, capsys, name):
     config.write_text(AUTO + command(sys.executable, "-V"))
     assert cli(video) == 0
@@ -1980,10 +2030,14 @@ def test_storage_error_location(config, video, wakes, monkeypatch, capsys, name)
         code = errno.ENOLCK
     else:
         module, method = Path, "iterdir" if name == "queue" else "read_text"
+        if name == "workflows.toml":
+            target, module, method = config, workflow.tomllib, "load"
         code = errno.EIO
     original = getattr(module, method)
 
     def fail(item, *args, **kw):
+        if name == "workflows.toml":
+            item = Path(item.name)
         if (
             isinstance(item, int) and target.exists() and os.path.samefile(item, target)
         ) or item == target:
@@ -1991,7 +2045,7 @@ def test_storage_error_location(config, video, wakes, monkeypatch, capsys, name)
         return original(item, *args, **kw)
 
     def check(message):
-        assert str(target) in message and os.strerror(code) in message
+        assert repr(str(target)) in message and os.strerror(code) in message
         assert "private" not in message
 
     monkeypatch.setattr(module, method, fail)
@@ -2006,7 +2060,10 @@ def test_storage_error_location(config, video, wakes, monkeypatch, capsys, name)
     check(capsys.readouterr().err)
     check(read(log)["reason"])
     log.unlink()
-    if name in ("state.json", "queue", "runner.lock"):
+    if name == "workflows.toml":
+        assert cli(video) == 2
+        check(capsys.readouterr().err)
+    elif name in ("state.json", "queue", "runner.lock"):
         assert cli(video, "--dry-run") == (2 if name == "state.json" else 0)
         assert not log.exists()
         capsys.readouterr()
@@ -2014,6 +2071,70 @@ def test_storage_error_location(config, video, wakes, monkeypatch, capsys, name)
         check(capsys.readouterr().err)
         check(read(log)["reason"])
     assert ticket.read_bytes() == saved
+
+
+def test_storage_waiter_close(config, video, wakes, monkeypatch):
+    config.write_text(AUTO + command(sys.executable, "-V"))
+    workflow.notify_saved(video)
+    [ticket] = queue(config)
+    root = config.with_suffix("")
+    waiter = root / "waiter.lock"
+    original = Path.open
+
+    def open_lock(path, *args, **kwargs):
+        stream = original(path, *args, **kwargs)
+        if path == waiter:
+            close = stream.close
+
+            def fail():
+                close()
+                raise OSError(errno.EIO, "private detail")
+
+            stream.close = fail
+        return stream
+
+    monkeypatch.setattr(Path, "open", open_lock)
+    with pytest.raises(OSError):
+        workflow.drain()
+    assert ticket.exists()
+    reason = read(root / "batches/blocked.log")["reason"]
+    assert reason == f"{str(waiter)!r}: {os.strerror(errno.EIO)}"
+
+
+@pytest.mark.parametrize("mode", ["background", "manual", "preview"])
+def test_storage_shots_manifest(config, video, wakes, fake_tools, monkeypatch, capsys, mode):
+    config.write_text(builtin("shots", auto=True))
+
+    def step(argv, cwd, env, timeout, started, **kwargs):
+        started(os.getpid())
+        return main(argv[3:])
+
+    monkeypatch.setattr(summary_cli, "run_step", step)
+    if mode == "preview":
+        assert cli(video) == 0
+        monkeypatch.setattr(summary_cli, "run_step", forbid)
+    original = Path.read_text
+
+    def fail(path, *args, **kwargs):
+        if path.name == "shots.json":
+            raise OSError(errno.EIO, "private detail")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", fail)
+    if mode == "background":
+        workflow.notify_saved(video)
+        [ticket] = queue(config)
+        saved = ticket.read_bytes()
+        with pytest.raises(SystemExit) as result:
+            runpy.run_path(str(ROOT / "wx_dlh/workflow.py"), run_name="__main__")
+        assert result.value.code == 1 and ticket.read_bytes() == saved
+    else:
+        assert (cli(video, "--dry-run") if mode == "preview" else cli(video)) == 2
+    manifest = Path(pipeline(config)["output_dir"]) / "shots.json"
+    reason = f"{str(manifest)!r}: {os.strerror(errno.EIO)}"
+    assert capsys.readouterr().err.strip() == f"workflow: {reason}"
+    log = config.with_suffix("") / "batches/blocked.log"
+    assert not log.exists() if mode == "preview" else read(log)["reason"] == reason
 
 
 @pytest.mark.parametrize(
@@ -2234,7 +2355,7 @@ with open(sys.argv[1], "a") as log:
         assert {p: p.read_bytes() for p in queue(config)} == tickets
         assert list(batches.iterdir()) == [blocked] and not events.exists()
         reason = read(blocked)["reason"]
-        assert str(config) in reason and location in reason and "private" not in reason
+        assert repr(str(config)) in reason and location in reason and "private" not in reason
     if damage == "link":
         config.unlink()
     elif damage == "directory":
@@ -2290,7 +2411,7 @@ def test_pause_each_ticket(config, tmp_path, wakes, monkeypatch, head):
         assert not calls.exists()
     assert {p: p.read_bytes() for p in queue(config)} == saved
     blocked = batches / "blocked.log"
-    assert str(config) in read(blocked)["reason"]
+    assert repr(str(config)) in read(blocked)["reason"]
     assert {p: p.read_bytes() for p in batches.iterdir() if p != blocked} == reports
     if head == "output":
         assert "media directory" in read(blocked)["reason"]
@@ -2390,7 +2511,7 @@ def test_confirm_interrupted_step(config, video, tmp_path, wakes, capsys, pid):
     other.write_bytes(HEADER)
     assert cli(other) == 1
     message = capsys.readouterr().err
-    assert str(path) in message and str(video) in message
+    assert repr(str(path)) in message and repr(str(video)) in message
     assert str(step.get("pid", "not recorded")) in message
     assert "delete" in message and "active.json" in message and "retry" in message
     finish(process("-m", "wx_dlh.workflow"), 1)
