@@ -14,9 +14,11 @@ from threading import Event
 import pytest
 
 from tests import test_redroid as device
+from tests import test_server as panel
 from tests import test_workflow as flow
 from tests.test_redroid import replay as replay
 from tests.test_redroid import tablet as tablet
+from tests.test_server import dashboard as dashboard
 from tests.test_workflow import config as config
 from tests.test_workflow import fake_tools as fake_tools
 from tests.test_workflow import wakes as wakes
@@ -740,6 +742,91 @@ def trace(name):
     return [json.loads(line) for line in Path(name).read_text().splitlines()]
 
 
+def archive_pipeline(config, *, fail_once=False):
+    script = """
+import sys
+from pathlib import Path
+summary = Path(sys.argv[1], "summary.md")
+first = not summary.exists()
+summary.write_text("first summary" if first else "updated summary")
+"""
+    if fail_once:
+        script += "sys.exit(first)\n"
+    step = flow.command(sys.executable, "-c", script, "{out}", continue_on_error=fail_once)
+    pipeline = flow.builtin("obsidian", "ds8t", auto=True)
+    config.write_text(pipeline.replace(flow.AUTO, flow.AUTO + step))
+
+
+def test_note_after_retry(config, video, vault, remote):
+    archive_pipeline(config, fail_once=True)
+    assert flow.cli(video) == 1
+    note = vault / f"{digest(video)}.md"
+    assert b"first summary" in note.read_bytes()
+    note.write_bytes(note.read_bytes() + HAND)
+    probes = trace("ssh.log")
+    copy = flow.pipeline(config)["steps"][-1]
+    assert flow.cli(video) == 0
+    updated = note.read_bytes()
+    assert b"updated summary" in updated and updated.endswith(HAND)
+    steps = flow.pipeline(config)["steps"]
+    assert steps[-1] == copy and trace("ssh.log") == probes
+    assert flow.cli(video) == 0 and flow.pipeline(config)["steps"] == steps
+
+
+@pytest.fixture
+def settings(config):
+    return Settings(download_dir=Path.cwd() / "downloads", process_dir=Path.cwd() / "results")
+
+
+def test_panel_archive(config, dashboard, vault, remote):
+    archive_pipeline(config)
+    [video] = panel.clips(dashboard, "clip.mp4")
+    [key] = panel.ids(dashboard)
+    assert panel.submit(dashboard, [key])[0] == 202
+    assert panel.finished(dashboard, key)["status"] == "success"
+    note = vault / f"{digest(video)}.md"
+    assert properties(note)["source"] == "local" and b"first summary" in note.read_bytes()
+    assert (remote / f"{digest(video)}.mp4").read_bytes() == video.read_bytes()
+    steps = flow.pipeline(config)["steps"]
+    assert flow.cli(video) == 0 and flow.pipeline(config)["steps"] == steps
+
+
+def test_panel_archive_blocked(config, dashboard, vault, remote, monkeypatch):
+    archive_pipeline(config)
+    _, prior = panel.clips(dashboard, "a.mp4", "b.mp4")
+    state, _ = panel.snapshot(dashboard, prior, "success")
+    before = state.read_bytes()
+    key, other = panel.ids(dashboard)
+    monkeypatch.delenv(SUBDIR)
+    assert panel.submit(dashboard, [key, other])[0] == 202
+    assert panel.finished(dashboard, key) == dict(status="new", steps=[], manual="blocked")
+    assert panel.finished(dashboard, other)["manual"] == "blocked"
+    reason = flow.read(config.with_suffix("") / "batches/blocked.log")["reason"]
+    assert reason.count(f"configuration error: {SUBDIR}: invalid or unsafe directory") == 2
+    assert os.environ[VAULT] not in reason
+    assert flow.snapshots(config) == [state] and state.read_bytes() == before
+    assert not dashboard.settings.process_dir.exists() and not Path("ssh.log").exists()
+
+
+def test_panel_archive_force(config, dashboard, vault, remote, wakes):
+    archive_pipeline(config)
+    [video] = panel.clips(dashboard, "clip.mp4")
+    workflow.notify_saved(video, "title", "author", source="Redroid", card_date="2024-02-29")
+    assert workflow.drain() == 0
+    note = vault / f"{digest(video)}.md"
+    expected = properties(note)
+    note.write_bytes(HAND)
+    assert flow.cli(video) == 1
+    previous = flow.pipeline(config)["output_dir"]
+    [key] = panel.ids(dashboard)
+    assert panel.progress(dashboard, key)["steps"][1]["reason"] == "note markers invalid"
+    assert panel.api(dashboard, panel.DETAIL + key)["logs"][1]["exit_code"] == 30
+    note.unlink()
+    assert panel.submit(dashboard, [key], "force")[0] == 202
+    assert panel.finished(dashboard, key)["status"] == "success"
+    assert flow.pipeline(config)["output_dir"] != previous and properties(note) == expected
+
+
 @pytest.mark.parametrize("implementation", ["openrsync", "3.x"])
 def test_copy_args(config, video, remote, monkeypatch, capsys, implementation):
     monkeypatch.setenv("IMPLEMENTATION", implementation)
@@ -1238,6 +1325,14 @@ raise SystemExit(main(["workflow", "local", sys.argv[1]]))
     assert "skipped=1" in flow.finish(manual)
     [note] = vault.iterdir()
     assert properties(note)["title"] == "queued" and b"complete" in note.read_bytes()
+
+
+def test_archive_destinations_readme():
+    text = (flow.ROOT / "README.md").read_text(encoding="utf-8")
+    archive = text.split("#### 将摘要写入 Obsidian")[1].split("## 目录")[0]
+    vault_row = next(line for line in archive.splitlines() if VAULT in line).replace("`", "")
+    assert "末尾不要加 /" in vault_row
+    assert "受阻" in archive and "workflows/batches/blocked.log" in archive
 
 
 def test_archive_readme(config, video, vault, remote, monkeypatch, request, capsys):

@@ -511,7 +511,8 @@ def _plan(job, name, steps, previous, directory, run_id, resume):
         if old.get("fingerprint") != prefix:
             reusable = False
         if reusable and old["status"] == "success":
-            if _complete(directory, uses, job):
+            refresh_note = uses == "obsidian" and any(r["status"] == "pending" for r in records)
+            if not refresh_note and _complete(directory, uses, job):
                 records.append(old)
                 continue
             reusable = uses == "obsidian"
@@ -605,6 +606,11 @@ def _failure(records):
 
 
 def _run(root, job, name, steps, *, preview=False, force=False, task=None, config_error=None):
+    if "archives" not in job:
+        try:
+            job["archives"] = _archive_settings(steps)
+        except ConfigError as exc:
+            raise Damaged(f"configuration error: {exc}") from None
     key = _digest(job["video"])
     path = root / "videos" / key / "state.json"
     version = {k: job[k] for k in ("video", "size", "mtime_ns")}
