@@ -66,10 +66,6 @@ class Stop(Exception):
     """Only fixed, local reason codes may reach the report."""
 
 
-class Dimmed(Stop):
-    """An unknown layer must not be retried as a page transition."""
-
-
 class Takeover(Exception):
     pass
 
@@ -401,14 +397,17 @@ INK = bytes(int(v >= 190) for v in range(256))
 SHEET = bytes(int(abs(v - 247) <= 2) for v in range(256))
 
 
-def arrow(gray):
-    """Mean brightness on and beside the 14x28 back arrow."""
+def undimmed_arrow(gray):
+    """Reject a dimmed player and return the contrast of the 14x28 back arrow."""
     ink = off = 0
     for i in range(26):
         x = 38 - i if i < 13 else 12 + i
         ink += gray[(67 + i) * WIDTH + x]
         off += gray[(67 + i) * WIDTH + x - 12] + gray[(67 + i) * WIDTH + x + 12]
-    return ink / 26, off / 52
+    ink, beside = ink / 26, off / 52
+    # The undimmed arrow is white at 45% opacity.
+    require(ink - 0.55 * beside >= 100)
+    return ink - beside
 
 
 def fraction(gray, mask, *box):
@@ -772,11 +771,7 @@ class Screen:
 
     def player(self):
         g = self.gray
-        ink, beside = arrow(g)
-        # The undimmed arrow is white at 45% opacity.
-        if ink - 0.55 * beside < 100:
-            raise Dimmed("unexpected_page")
-        require(ink - beside >= 20)
+        require(undimmed_arrow(g) >= 20)
         if (
             sum(g[100 * WIDTH : 1700 * WIDTH]) <= 3 * 1600 * WIDTH
             and fraction(g, DARK, 539, 276, 90, 91) > 0.65
@@ -992,17 +987,15 @@ class Tablet:
         self.expect(page)
         return Screen(self.args)
 
-    def arrive(self, page, look, limit=10):
+    def arrive(self, page, look, *, retry=SETTLING):
         """Read only. Give a page time to open before calling it unknown."""
         start = time.monotonic()
         while True:
             try:
                 screen = self.screen(page)
                 return screen, look(screen)
-            except Dimmed:
-                raise
             except Stop as exc:
-                if str(exc) not in SETTLING or time.monotonic() - start > limit:
+                if str(exc) not in retry or time.monotonic() - start > 10:
                     raise
             self.wait(1)
 
@@ -1170,8 +1163,7 @@ class Tablet:
         result = redroid.share(reason="menu")
         for opening in (True, False):
             while True:
-                left = deadline - time.monotonic()
-                screen, sheet = self.arrive(PLAYER, Screen.share_sheet, left)
+                screen, sheet = self.arrive(PLAYER, Screen.share_sheet)
                 if sheet == opening or time.monotonic() >= deadline:
                     break
                 self.wait(1)
@@ -1186,8 +1178,10 @@ class Tablet:
                 except Stop as exc:
                     if attempt or str(exc) != "stale_screen":
                         raise
-                    screen = self.screen(PLAYER)
-                    if not screen.share_sheet():
+                    screen, sheet = self.arrive(
+                        PLAYER, Screen.share_sheet, retry=SETTLING - {"stale_screen"}
+                    )
+                    if not sheet:
                         return result
             if not target:
                 break
@@ -1203,7 +1197,7 @@ class Tablet:
         self.time_left()
 
     def back(self):
-        screen, _, _ = self.player()
+        screen, _ = self.arrive(PLAYER, lambda s: undimmed_arrow(s.gray))
         self.send(PLAYER, screen, "keyevent", "BACK")
 
 

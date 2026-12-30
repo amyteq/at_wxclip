@@ -3073,6 +3073,44 @@ def test_run_share_refusal(replay, capsys, case, reason, actions):
         assert "weixin" not in json.dumps(entry) and "secret" not in json.dumps(entry)
 
 
+@pytest.mark.parametrize("seconds", [1, 3])
+@pytest.mark.parametrize("point", ["card", "share", "copy", "back", "observe", "save", "return"])
+def test_run_share_transition(replay, capsys, point, seconds):
+    replay.icon, replay.dimming = "share", 0.3
+    if point == "back":
+        replay.problem = "absent"
+    replay.t.add()
+    screen = replay.screen
+    frames = []
+
+    def transition():
+        if replay.page != PLAYER:
+            return screen()
+        at_point = {
+            "card": not replay.scans,
+            "share": replay.inputs[-1] == SHARE,
+            "copy": replay.inputs[-1] == COPY,
+            "back": replay.inputs[-1] == BACK,
+            "observe": len(replay.scans) == 2,
+            "save": len(replay.scans) == 3,
+            "return": replay.saves,
+        }[point]
+        if not at_point or (frames and replay.t.now >= frames[0] + seconds):
+            return screen()
+        frames.append(replay.t.now)
+        if point == "card":
+            return bytes(1168 * 1866)
+        with patch.object(replay, "sheet", True), patch.object(replay, "problem", "height"):
+            return screen()
+
+    replay.screen = transition
+    report = batch(replay, capsys)
+    assert len(frames) == seconds and frames[-1] - frames[0] == seconds - 1
+    action, reason = (BACK, "menu") if point == "back" else (COPY, "copied")
+    assert replay.inputs == ROUTE + ["tap 295 552", SHARE, action, BACK] + [SWIPE] * 3
+    assert report["saved"] == 1 and report["links"] == {reason: 1}
+
+
 @pytest.mark.parametrize("dimming", [0.6, 0.3])
 @pytest.mark.parametrize("shade", [20, 210])
 @pytest.mark.parametrize(
@@ -3109,7 +3147,7 @@ def test_run_share_unknown(replay, capsys, case, shade, dimming):
     if case == "after_back":
         actions = [BACK]
     assert replay.inputs == ROUTE + ["tap 295 552", SHARE, *actions]
-    assert len(panels) == 1
+    assert len(panels) == 12 and panels[-1] - panels[0] == 11
     assert len(replay.saves) == len(logs()) == int(case == "back")
 
 
@@ -3121,7 +3159,9 @@ def test_run_share_other_activity(replay, capsys):
     assert not replay.saves and not logs()
 
 
-@pytest.mark.parametrize("case", ["ocr", "copy", "back", "twice", "closed", "after_copy"])
+@pytest.mark.parametrize(
+    "case", ["ocr", "copy", "back", "twice", "closed", "after_copy", "moving", "slow_retry"]
+)
 def test_run_share_stale_menu(replay, capsys, case):
     t = replay.t
     replay.icon = "share"
@@ -3130,23 +3170,30 @@ def test_run_share_stale_menu(replay, capsys, case):
     if case == "after_copy":
         replay.problem = "stuck"
     t.add()
-    reads = delays = 0
+    reads = 0
+    delays = []
+    twice = case in ("twice", "slow_retry")
 
     def slow(command):
-        nonlocal reads, delays
-        if not replay.sheet or delays >= (2 if case == "twice" else 1):
+        nonlocal reads
+        if case == "moving" and delays and command == "screencap -p":
+            replay.problem = "height" if t.now == delays[0] else ""
+        if not replay.sheet or len(delays) >= (2 if twice else 1):
             return
         if case == "after_copy" and (not replay.copy_times or t.now < replay.copy_times[0] + 11):
             return
         if command == "tesseract":
             reads += 1
-        if case == "ocr":
+        if case == "slow_retry" and delays:
+            if command != "tesseract":
+                return
+        elif case == "ocr":
             if command != "tesseract" or reads != 2:
                 return
         elif command != "pmset" or reads < (1 if case == "after_copy" else 2):
             return
         t.sleep(6)
-        delays += 1
+        delays.append(t.now)
         reads = 0
         if case == "copy":
             replay.problem = "moved"
@@ -3154,16 +3201,82 @@ def test_run_share_stale_menu(replay, capsys, case):
             replay.sheet = False
 
     replay.before = slow
-    report = batch(replay, capsys, code=int(case == "twice"))
+    report = batch(replay, capsys, code=int(twice))
     first = ROUTE + ["tap 295 552", SHARE]
-    if case == "twice":
-        assert delays == 2 and report["stop"] == "stale_screen"
+    if twice:
+        assert len(delays) == 2 and report["stop"] == "stale_screen"
         assert replay.inputs == first and not replay.saves and not logs()
         return
+    if case == "moving":
+        assert replay.copy_times == [delays[0] + 1]
     actions = {"back": [BACK], "closed": [], "copy": ["tap 436 1462"], "after_copy": [COPY, BACK]}
     reason = {"back": "menu", "closed": "menu", "after_copy": "stale"}.get(case, "copied")
-    assert delays == report["saved"] == 1 and report["links"] == {reason: 1}
+    assert len(delays) == report["saved"] == 1 and report["links"] == {reason: 1}
     assert replay.inputs == first + actions.get(case, [COPY]) + [BACK] + [SWIPE] * 3
+
+
+@pytest.mark.parametrize("seconds", [6, 7, 8, 9])
+@pytest.mark.parametrize("case", ["stuck", "no_sheet"])
+def test_run_share_slow_read(replay, capsys, case, seconds):
+    replay.icon, replay.problem = "share", case
+    replay.t.add()
+    times = {}
+    delayed = []
+    action, tool = (COPY, "tesseract") if case == "stuck" else (SHARE, "ffmpeg")
+
+    def record(event):
+        times[event] = replay.t.now
+
+    def slow(command):
+        if command == tool and action in times and replay.t.now == times[action] + seconds:
+            delayed.append(replay.t.now)
+            replay.t.sleep(6)
+
+    replay.on_input, replay.before = record, slow
+    report = batch(replay, capsys)
+    assert delayed == [times[action] + seconds]
+    actions, reason = ([COPY, BACK], "stale") if case == "stuck" else ([], "menu")
+    assert replay.inputs == ROUTE + ["tap 295 552", SHARE, *actions, BACK] + [SWIPE] * 3
+    assert report["saved"] == 1 and report["links"] == {reason: 1}
+    assert times[BACK] - times["tap 295 552"] < 90
+
+
+@pytest.mark.parametrize("point,seconds", [("clipboard", 1), ("back", 12), ("back", 15)])
+def test_run_share_bright_page(replay, capsys, point, seconds):
+    replay.icon = "share"
+    replay.t.add()
+    if point == "clipboard":
+        replay.clips[-1] = "timeout"
+    screen = replay.screen
+    bright = []
+
+    def frame():
+        data = screen()
+        if replay.page != PLAYER:
+            return data
+        if point == "clipboard" and len(replay.clip_reads) == 2:
+            start = replay.clip_reads[1] + 30
+        elif point == "back" and replay.saves:
+            start = replay.save_times[0][1]
+        else:
+            return data
+        if start <= replay.t.now < start + seconds:
+            bright.append(replay.t.now)
+            data = bytearray(data)
+            paint(data, (10, 52, 50, 55, 250))
+            if seconds == 15:
+                paint(data, (890, 1570, 278, 140, 90))
+        return bytes(data)
+
+    replay.screen = frame
+    report = batch(replay, capsys)
+    assert replay.inputs == ROUTE + ["tap 295 552", SHARE, COPY, BACK] + [SWIPE] * 3
+    assert report["bottom"] and report["saved"] == 1 and replay.t.now < 90
+    if point == "clipboard":
+        assert bright == [replay.clip_reads[1] + 30]
+        assert replay.scans[1] == bright[0] + 1 and report["links"] == {"denied": 1}
+    else:
+        assert bright == [replay.save_times[0][1]] and report["links"] == {"copied": 1}
 
 
 @pytest.mark.parametrize("transition", ["open", "close"])
@@ -4043,7 +4156,8 @@ def test_run_stop(replay, capsys, case):
     report = batch(replay, capsys, code=1)
     assert not report["bottom"]
     if case == "overlay":
-        assert report["stop"] == "unexpected_page" and replay.reads[PLAYER] == 1
+        assert report["stop"] == "unexpected_page" and replay.reads[PLAYER] == 12
+        assert not replay.saves and not logs()
     assert replay.inputs == (ROUTE + ["tap 295 552"] if case == "overlay" else [])
 
 
