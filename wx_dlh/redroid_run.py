@@ -1140,13 +1140,11 @@ def playback(tablet, progress, reopened):
             return outcome("skipped", before)
         if reason not in RETRY or reason == "unsupported" and result["kind"] != "pictures":
             raise Stop(reason if reason else "unknown_result")
-        if reason == "unsupported" and args.unfinished_video:
-            reason, info = "timeout", {}
-        elif reason in ("missing_pages", "unsupported"):
+        if reason in ("missing_pages", "unsupported"):
             limited[reason] += 1
             if limited[reason] >= 2:
                 break
-        if reason == "missing_pages":
+        if reason in ("missing_pages", "order_unconfirmed"):
             progress.pictures = True
             if (result["have"] or 0) > progress.pages:
                 progress.pages = result["have"]
@@ -1160,7 +1158,7 @@ def playback(tablet, progress, reopened):
         tablet.wait(min(15, progress.left()))
         if progress.left() > 0:
             progress.observe(tablet)
-            seconds = progress.growing()
+            seconds = None if reason == "unsupported" else progress.growing()
             if skipped := long(seconds):
                 return skipped
             if seconds and len(progress.samples[-1][1]) == 1:

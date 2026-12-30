@@ -2851,7 +2851,7 @@ def test_run_card_duration(replay, capsys, seconds):
         assert batch(replay, capsys, "--max-seconds", "1801")["saved"] == 1
 
 
-@pytest.mark.parametrize("source", ["pictures", "partial", "preloaded", "slow", "static"])
+@pytest.mark.parametrize("source", ["pictures", "partial", "preloaded", "slow"])
 def test_run_card(replay, capsys, source):
     t = replay.t
     if source == "pictures":
@@ -2865,12 +2865,9 @@ def test_run_card(replay, capsys, source):
         replay.before = appear
     else:
         t.add()
-        if source == "static":
-            t.scores[clip()] = [0.1] * 9 + [0.9] * 9
-        else:
-            other = clip(b"other").replace(struct.pack(">I", 12500), struct.pack(">I", 1810000))
-            t.add("other", other[:-2] if source == "partial" else other)
-            t.scores[other] = 0.1
+        other = clip(b"other").replace(struct.pack(">I", 12500), struct.pack(">I", 1810000))
+        t.add("other", other[:-2] if source == "partial" else other)
+        t.scores[other] = 0.1
     assert batch(replay, capsys)["saved"] == 1
     assert replay.events.count("stamp") == replay.inputs.count(BACK) == 1
     if source == "pictures":
@@ -2916,9 +2913,12 @@ def broken_picture(t, failure, *, recent):
     run = t.run
 
     def fail(argv, **kw):
+        nonlocal failure
         flag = "-show_streams" if failure == "probe" else "-xerror"
         if flag in argv and argv[-1].endswith(".png"):
-            if failure == "timeout":
+            if failure in ("timeout", "timeout-then-png"):
+                if failure == "timeout-then-png":
+                    failure = "png"
                 raise subprocess.TimeoutExpired(argv, kw["timeout"])
             if failure == "wxgf":
                 assert "hevc" in argv
@@ -2938,16 +2938,18 @@ def test_run_bad_picture(replay, capsys, failure, recent):
         t.add()
         t.scores[clip()] = 0.1
     assert invoke(capsys, 1)["reason"] == "tool_error"
+    reason = "no_match" if recent else "unsupported"
     for night in (1, 2):
         replay.page = CHAT
         replay.inputs.clear()
         t.transfers.clear()
         report = batch(replay, capsys)
-        assert report["bottom"] and report["failed"] == 2
+        assert report["bottom"] and report["failed"] == 2 and not logs()
+        assert report["reasons"] == {reason: 2}
         assert replay.inputs == ROUTE + ["tap 295 552", BACK, "tap 873 552", BACK] + [SWIPE] * 3
-        assert sum(token.startswith("image-") for token in t.transfers) == 4
+        assert sum(token.startswith("image-") for token in t.transfers) == (10 if recent else 4)
         assert [(r["status"], r["reason"], r["attempts"]) for r in rows()] == [
-            ("failed", "unsupported", night)
+            ("failed", reason, night)
         ] * 2
         t.sleep(24 * 3600)
 
@@ -2961,18 +2963,21 @@ def test_run_picture_with_video_match(replay, capsys, failure):
     assert invoke(capsys)["status"] == "already_saved"
 
 
-@pytest.mark.parametrize("width,height", [(5000, 200), (60, 4000), (10000, 90), (0, 200)])
-@pytest.mark.parametrize("source", ["old", "recent-with-video", "video"])
-def test_run_picture_size(replay, capsys, width, height, source):
-    t = replay.t
+def probe_size(t, suffix, width, height):
     probe = json.loads(PROBE_OUTPUT)
     probe["streams"][0].update(width=width, height=height)
-    suffix = ".mp4" if source == "video" else ".png"
 
     def dimensions(argv):
         return json.dumps(probe) if argv[-1].endswith(suffix) else PROBE_OUTPUT
 
     t.tools.rules[0] = ("-show_streams", dimensions)
+
+
+@pytest.mark.parametrize("width,height", [(5000, 200), (60, 4000), (10000, 90), (0, 200)])
+@pytest.mark.parametrize("source", ["old", "recent-with-video", "video"])
+def test_run_picture_size(replay, capsys, width, height, source):
+    t = replay.t
+    probe_size(t, ".mp4" if source == "video" else ".png", width, height)
     if source != "old":
         t.add()
     if source != "video":
@@ -2994,45 +2999,94 @@ def test_run_picture_size(replay, capsys, width, height, source):
 
 
 @pytest.mark.parametrize("recent", [False, True], ids=["old", "new"])
-@pytest.mark.parametrize("arrive,done", [(0, 100), (45, 100), (60, 100), (0, None)])
-def test_run_bad_picture_during_download(replay, capsys, recent, arrive, done):
+@pytest.mark.parametrize("arrive", [0, 45, 60, 70])
+def test_run_bad_picture_during_download(replay, capsys, recent, arrive):
     t = replay.t
     broken_picture(t, "png", recent=recent)
-    if done is None:
-        replay.pages = [gallery([(12, 270, 700, 65), (590, 270, 700, 95)])]
     start = path = None
-    complete = False
 
     def appear(command):
-        nonlocal start, path, complete
-        if replay.page != PLAYER or complete:
+        nonlocal start, path
+        if replay.page != PLAYER:
             return
         if start is None:
             start = t.now
         age = t.now - start
         if age >= arrive and path is None:
             path = t.add(data=clip()[:-1])
-        if done is None and command == "input keyevent BACK":
-            # The first scan starts the idle clock; each nine-frame save takes eight seconds.
-            assert t.now - replay.scans[0] - 8 * (len(t.screens) // 9) == 90
-        elif done is None or age < done:
-            return
-        path.write_bytes(clip())
-        complete = True
+        if age >= 100 and path.stat().st_size < len(clip()):
+            path.write_bytes(clip())
 
     replay.before = appear
     report = batch(replay, capsys)
-    assert report["bottom"] and report["saved"] == 1 and report["failed"] == (done is None)
-    assert replay.inputs.count(BACK) == len(rows()) == report["seen"]
-    assert logs()[0]["kind"] == "video" and rows()[-1]["status"] == "saved"
-    if done is None:
-        assert rows()[0]["reason"] == "timeout" and rows()[0]["kind"] is None
+    if recent and arrive == 70:
+        assert report["bottom"] and report["reasons"] == {"unsupported": 1}
+        assert len(t.screens) == 18 and not logs()
+        return
+    assert report["bottom"] and report["saved"] == 1 and not report["failed"]
+    assert replay.inputs.count(BACK) == len(rows()) == report["seen"] == 1
+    assert logs()[0]["kind"] == "video" and rows()[0]["status"] == "saved"
 
 
-def test_run_picture_timeout_without_video_match(replay, capsys):
+@pytest.mark.parametrize(
+    "good,video,reason",
+    [
+        ("new", "complete", "no_match"),
+        ("old", "complete", "no_match"),
+        ("post", None, "unsupported"),
+        ("post", "complete", "unsupported"),
+        ("post", "long", "unsupported"),
+        ("post", "late-long", "unsupported"),
+        ("new", "partial", "multiple_candidates"),
+    ],
+)
+def test_run_bad_picture_blocks_other_pictures(replay, capsys, good, video, reason):
+    t = replay.t
+    if video == "partial":
+        t.add(data=clip()[:-1])
+        t.add("other", clip()[:-2])
+    elif video == "complete":
+        t.add()
+        t.scores[clip()] = 0.1
+    elif video in ("long", "late-long"):
+        data = clip(bytes(500)).replace(struct.pack(">I", 12500), struct.pack(">I", 1_900_000))
+        source = t.add(data=data[:-200])
+        start = 2 if video == "long" else 3
+
+        def grow(command):
+            if command == "limactl" and len(replay.scans) >= start:
+                os.truncate(source, source.stat().st_size + 1)
+
+        replay.before = grow
+    if good == "post":
+        for page in picture_post(t, order=(1, 2, 3) * 10, times=(1, 2)):
+            stamp(page, OPENED + 100)
+        t.frames[0] = bytes(1168 * 25)  # Only the save sees the bar.
+    else:
+        stamp(t.picture(1), OPENED + 100 if good == "new" else OPENED - 1)
+    bad = t.picture(3)
+    bad.write_bytes(b"RIFF")
+    stamp(bad, OPENED + 100)
+    assert invoke(capsys, 1, *FILTER)["reason"] == "unsupported"
+    replay.scans.clear()
+    t.transfers.clear()
+    report = batch(replay, capsys)
+    assert report["bottom"] and report["failed"] == 1 and report["reasons"] == {reason: 1}
+    assert not logs() and not list(Path("process").glob("*"))
+    if good == "post":
+        assert rows()[0]["kind"] == "pictures"
+        assert set(Counter(t.transfers).values()) == {2}
+    if good == "old":
+        assert len({token for token in t.transfers if token.startswith("image-")}) == 1
+
+
+@pytest.mark.parametrize("failure", ["timeout", "timeout-then-png"])
+def test_run_picture_timeout_without_video_match(replay, capsys, failure):
     replay.t.add()
     replay.t.scores[clip()] = 0.1
-    broken_picture(replay.t, "timeout", recent=True)
+    if failure == "timeout-then-png":
+        stamp(replay.t.picture(2), OPENED + 100)
+    broken_picture(replay.t, failure, recent=True)
     assert batch(replay, capsys, code=1)["stop"] == "tool_error"
     assert replay.inputs == ROUTE + ["tap 295 552"] and not logs()
 
@@ -3418,6 +3472,31 @@ def test_run_card_growth(replay, capsys, other):
         assert report["failed"] == 1 and len(replay.scans) > 3
 
 
+def unfinished_with_preload(replay, growth):
+    t = replay.t
+    start = len(replay.scans)
+    t.add("short")
+    t.scores[clip()] = 0.1
+    data = clip(b"").replace(struct.pack(">I", 12500), struct.pack(">I", 2_460_000))
+    source = t.add(data=data[:-8] + struct.pack(">I4s", 40_000_000, b"mdat"))
+    os.truncate(source, 6_000_000)
+    if growth == "static":
+        t.scores[clip()] = [0.1] * 9 + [0.9] * 9
+    if growth == "hole":
+        t.hole = 5_500_000
+
+    def grow(command):
+        scans = len(replay.scans) - start
+        if command != "limactl" or not 1 <= scans <= 7:
+            return
+        if growth == "hole":
+            t.hole += 1000
+        elif growth and (growth != "once" or scans == 1):
+            os.truncate(source, source.stat().st_size + 1000)
+
+    replay.before = grow
+
+
 @pytest.mark.parametrize(
     "limit,growth,reason",
     [
@@ -3432,26 +3511,7 @@ def test_run_card_growth(replay, capsys, other):
 )
 def test_run_card_unfinished_with_preload(replay, capsys, limit, growth, reason):
     t = replay.t
-    t.add("short")
-    t.scores[clip()] = 0.1
-    data = clip(b"").replace(struct.pack(">I", 12500), struct.pack(">I", 2_460_000))
-    source = t.add(data=data[:-8] + struct.pack(">I4s", 40_000_000, b"mdat"))
-    os.truncate(source, 6_000_000)
-    if growth == "static":
-        t.scores[clip()] = [0.1] * 9 + [0.9] * 9
-    if growth == "hole":
-        t.hole = 5_500_000
-
-    def grow(command):
-        if command != "limactl" or not 1 <= len(replay.scans) <= 7:
-            return
-        if growth == "hole":
-            t.hole += 1000
-        elif growth and (growth != "once" or len(replay.scans) == 1):
-            os.truncate(source, source.stat().st_size + 1000)
-
-    replay.before = grow
-
+    unfinished_with_preload(replay, growth)
     report = batch(replay, capsys, "--max-seconds", str(limit))
     if reason == "saved":
         assert report["saved"] == 1 and next(Path("download").glob("*.mp4")).read_bytes() == clip()
@@ -3464,6 +3524,70 @@ def test_run_card_unfinished_with_preload(replay, capsys, limit, growth, reason)
         assert len(t.screens) == 18 and t.screens[9] - t.screens[8] >= 15
     else:
         assert report["skipped"] == 0 and report["failed"] == 1
+
+
+@pytest.mark.parametrize("picture", [None, "old", "new", "size"])
+@pytest.mark.parametrize(
+    "state,status,reason",
+    [
+        ("hole", "saved", None),
+        ("long", "skipped", "possible_long"),
+        ("still", "saved", None),
+        ("unfinished", "failed", "size"),
+    ],
+)
+def test_run_video_state_with_bad_picture(replay, capsys, state, status, reason, picture):
+    t = replay.t
+    if picture == "size":
+        probe_size(t, ".png", 5000, 200)
+        stamp(t.picture(1), OPENED + 100)
+    elif picture:
+        broken_picture(t, "png", recent=picture == "new")
+
+    if state == "unfinished":
+        replay.pages = [gallery([(12, 270, 700, 65), (590, 270, 700, 95)])]
+        source = t.add(data=clip()[:-1])
+    else:
+        # Let the first miss bring old pictures into the next comparison.
+        def appear(command):
+            if len(t.screens) != 9 or command != "pmset":
+                return
+            if state == "long":
+                unfinished_with_preload(replay, "size")
+                return
+            t.add()
+            if state == "hole":
+                t.hole = len(clip()) - 2
+            else:
+                t.scores[clip()] = [0.1] * 27 + [0.9] * 9
+            replay.before = lambda command: None
+
+        replay.before = appear
+
+    def finish(action):
+        if action == BACK and replay.inputs.count(BACK) == 1:
+            if state == "unfinished":
+                assert t.now - replay.scans[0] - 8 * (len(t.screens) // 9) == 90
+                source.write_bytes(clip())
+            t.hole = None
+
+    replay.on_input = finish
+    report = batch(replay, capsys)
+    first, *rest = rows()
+    assert report["bottom"] and report[status] == 1
+    assert (first["status"], first["kind"], first["reason"]) == (status, "video", reason)
+    assert len(rest) == (state == "unfinished")
+    opens = 2 if state in ("hole", "unfinished") else 1
+    assert replay.inputs.count(BACK) == replay.events.count("stamp") == opens
+    if picture:
+        assert any(token.startswith("image-") for token in t.transfers)
+    if state == "long":
+        assert len(t.screens) == 27 and first["duration_s"] == 2460 and not logs()
+    else:
+        assert logs()[0]["kind"] == "video" and report["saved"] == 1
+        assert next(Path("download").glob("*.mp4")).read_bytes() == clip()
+    if rest:
+        assert rest[0]["status"] == "saved"
 
 
 def test_run_consecutive_misses(replay):
@@ -3482,11 +3606,14 @@ def test_run_consecutive_misses(replay):
         assert progress.unfinished(result) == expected
 
 
-def test_run_card_missing_pages_with_growing_preload(replay, capsys):
+@pytest.mark.parametrize("reason", ["missing_pages", "order_unconfirmed"])
+def test_run_card_missing_pages_with_growing_preload(replay, capsys, reason):
     t = replay.t
     for page in picture_post(t, order=(1, 2, 3, 1, 2, 3, 1), times=(1, 2)):
         stamp(page, OPENED + 100)
     t.frames[0] = bytes(1168 * 25)  # Only the save's later frames show the bar.
+    if reason == "order_unconfirmed":
+        t.frames[2] = bar(3, 1)  # The player skipped page 3.
     t.on_screen = lambda n: stamp(t.picture(3), OPENED + 200) if n == 5 else None
     data = clip(bytes(500)).replace(struct.pack(">I", 12500), struct.pack(">I", 1_900_000))
     source = t.add(data=data[:-200])
@@ -4180,11 +4307,19 @@ def test_run_month_review_guide(run_guide):
     assert any(all(field in line for field in fields) for line in run_guide.splitlines())
 
 
+def test_run_timeout_guide(run_guide):
+    terms = ("`timeout`", "限时", "下次运行", "重试")
+    assert any(all(term in line for term in terms) for line in run_guide.splitlines())
+
+
 @pytest.mark.parametrize(
     "reason,terms",
     [
         ("conflict", ("downloads/", "processed/", ".mp4", "同名目录", "一起移走")),
-        ("unsupported", ("哪张原图", "微信自行管理缓存", "第 9 节", "redroid-save")),
+        (
+            "unsupported",
+            ("哪张原图", "微信自行管理缓存", "第 9 节", "redroid-save", "size", "hole", "no_match"),
+        ),
     ],
 )
 def test_run_recovery_guide(run_guide, reason, terms):

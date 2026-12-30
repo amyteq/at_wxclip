@@ -1091,8 +1091,6 @@ def observe(args, temp):
         latest = scan(args)
         if not latest or latest["root"] != listing["root"]:
             raise Stop("source_changed")
-        if hasattr(args, "before_publish"):
-            args.unfinished_video = any(v["have"] < v["need"] for v in latest["videos"])
         if not {i["token"] for i in listing["pictures"]} <= {
             i["token"] for i in latest["pictures"]
         }:
@@ -1163,6 +1161,8 @@ def picture_candidates(args, items, directory, *, strict):
         except (Stop, media.MediaError) as exc:
             if batch and isinstance(exc, Stop) and exc.reason == "unsupported":
                 exc.kind = "pictures"
+                if error:  # A later bad picture must not mask a tool failure.
+                    continue
             if strict:
                 raise
             error = exc
@@ -1271,7 +1271,14 @@ def _save(args, temp):
 
         videos, partial = video_candidates(args, listing["videos"], stack)
         for pictures, error in rounds:
-            winner, moments = match_screens(pool, screens, pictures, videos, unread_bar, error)
+            try:
+                winner, moments = match_screens(pool, screens, pictures, videos, unread_bar, error)
+            except Stop as exc:
+                # A run retries the listed video instead of blaming an unreadable picture.
+                if exc is not error or not listing["videos"] or not hasattr(args, "before_publish"):
+                    raise
+                winner = None
+                break
             if winner in videos:
                 if follows_clock(screens, moments, winner.info.duration):
                     return publish(args, [winner], video=True)
