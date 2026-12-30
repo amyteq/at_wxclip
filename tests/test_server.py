@@ -1380,6 +1380,28 @@ def idle_worker(*args, **kwargs):
     return SimpleNamespace(pid=os.getpid(), stdin=io.BytesIO(), wait=lambda: None)
 
 
+@pytest.mark.parametrize("status", ["pending", "running"])
+def test_panel_workflow_poll_worker_finishes(dashboard, panel_config, monkeypatch, status):
+    [video] = clips(dashboard, "a.mp4")
+    [key] = ids(dashboard)
+    marker = dashboard.workflows.videos[key].marker(panel_config.with_suffix(""), "local")
+    workflow._write(marker, dict(batch="a" * 32, status=status, pid=1, run=None))
+    read = dashboard_workflow._snapshot
+
+    def finish_after_read(root, item):
+        state = read(root, item)
+        snapshot(dashboard, video, "success")
+        marker.unlink()
+        return state
+
+    with monkeypatch.context() as patch:
+        patch.setattr(workflow, "_alive", lambda pid: marker.exists())
+        patch.setattr(dashboard_workflow, "_snapshot", finish_after_read)
+        assert progress(dashboard, key)["manual"] == status
+    done = progress(dashboard, key)
+    assert done["manual"] is None and done["status"] == "success"
+
+
 def test_panel_workflow_poll_budget(dashboard, panel_config, monkeypatch):
     paths = clips(dashboard, *(f"{i:04}.mp4" for i in range(2000)))
     for video in paths:
@@ -1734,6 +1756,26 @@ def test_panel_workflow_replaced(dashboard, panel_config, tmp_path, batch, chang
     fresh = ids(dashboard)[1]
     assert progress(dashboard, fresh) == dict(status="new", steps=[], manual=None)
     assert api(dashboard, DETAIL + fresh) == dict(logs=[], results=[])
+
+
+def test_panel_workflow_repaired_state(dashboard, panel_config, tmp_path):
+    [video] = clips(dashboard, "a.mp4")
+    events = recorder(panel_config, tmp_path, "one")
+    [key] = ids(dashboard)
+    assert main(["workflow", "local", str(video)]) == 0
+    [state] = panel_config.with_suffix("").glob("videos/*/state.json")
+    link = tmp_path / "extra-link"
+    link.hardlink_to(state)
+    assert submit(dashboard, [key], "force")[0] == 202
+    assert finished(dashboard, key)["manual"] == "blocked"
+    link.unlink()
+    repaired = progress(dashboard, key)
+    assert repaired["status"] == "success" and repaired["manual"] == "blocked"
+    assert events.read_text().splitlines() == ["a.mp4 one"]
+    assert submit(dashboard, [key], "force")[0] == 202
+    retried = finished(dashboard, key)
+    assert retried["status"] == "success" and retried["manual"] is None
+    assert events.read_text().splitlines() == ["a.mp4 one"] * 2
 
 
 def test_panel_workflow_ticket(dashboard, panel_config, inline_worker):

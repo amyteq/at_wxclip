@@ -265,22 +265,22 @@ def _status(marker):
 
 def _manual(root, video, name):
     try:
-        return _marker(root, video.marker(root, name))
+        marker = _marker(root, video.marker(root, name))
     except INVALID:
-        return {"status": "blocked"}
+        marker = {"status": "blocked"}
+    return marker, _status(marker)
 
 
-def _run_id(snapshot, name):
-    records, _ = snapshot
+def _run_id(records, name):
     if records and name in records:
         record = records[name]
         return workflow._digest([record["manual_ns"], record.get("task")])
     return None
 
 
-def _summary(name, snapshot, marker):
+def _summary(name, snapshot, request):
     records, current = snapshot
-    manual = _status(marker)
+    marker, manual = request
     if not records or name not in records:
         return dict(status="unavailable" if records is None else "new", steps=[], manual=manual)
     record = records[name]
@@ -288,7 +288,7 @@ def _summary(name, snapshot, marker):
     if (
         manual in ("failed", "blocked")
         and "run" in marker
-        and _run_id(snapshot, name) not in (marker["run"], marker.get("at_failure"))
+        and _run_id(records, name) not in (marker["run"], marker.get("at_failure"))
         and not (marker["status"] == record["status"] == "running")
     ):
         manual = None
@@ -404,9 +404,10 @@ class PanelWorkflows:
             root, pipes, videos = self._select(ids)
         page = {}
         for key, video in videos.items():
-            markers = {name: _manual(root, video, name) for name in pipes}
+            # A worker that finishes after the snapshot would look dead beside its old state.
+            requests = {name: _manual(root, video, name) for name in pipes}
             snapshot = _snapshot(root, video)
-            page[key] = {name: _summary(name, snapshot, markers[name]) for name in pipes}
+            page[key] = {name: _summary(name, snapshot, requests[name]) for name in pipes}
         return page
 
     def detail(self, key, name):
@@ -483,9 +484,13 @@ def _submit(root, settings, videos, name, mode, definition):
         with worker.stdin as stream:
             threading.Thread(target=worker.wait, daemon=True).start()
             for video, path, old in markers:
-                run = _run_id(_snapshot(root, video), name)
+                records, _ = _snapshot(root, video)
+                marker = dict(batch=batch, status="pending", pid=worker.pid)
+                # Reserve null for a known absence of prior runs of this pipeline.
+                if records is not None:
+                    marker["run"] = _run_id(records, name)
                 touched.append((path, old))
-                workflow._write(path, dict(batch=batch, status="pending", pid=worker.pid, run=run))
+                workflow._write(path, marker)
             # EOF releases the worker only after every reservation is visible.
             stream.write(json.dumps(context).encode())
     except Exception:
@@ -570,7 +575,8 @@ def _run_batch(context):
     reasons = {}
 
     def unsuccessful(path, video, marker, status):
-        run = _run_id(_snapshot(root, video), context["name"])
+        records, _ = _snapshot(root, video)
+        run = _run_id(records, context["name"])
         marker.pop("pid", None)
         workflow._write(path, dict(marker, status=status, at_failure=run))
 
