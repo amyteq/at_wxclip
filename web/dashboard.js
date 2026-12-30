@@ -47,20 +47,26 @@ function showError(message) {
   box.hidden = !message;
 }
 
+let generation = 0;
+
 async function poll() {
+  const current = ++generation;
   let state;
   try {
     const response = await fetch("/api/state", { cache: "no-store" });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     state = await response.json();
+    if (current !== generation) return;
     showError("");
   } catch (err) {
+    if (current !== generation) return;
     showError(`读不到面板状态：${err.message}。wx-dlh serve 还在跑吗？`);
     schedule(POLL_IDLE);
     return;
   }
-  render(state);
-  const busy = state.jobs.some((job) => BUSY_STATES.includes(job.state));
+  const active = await render(state, current);
+  if (current !== generation) return;
+  const busy = active || state.jobs.some((job) => BUSY_STATES.includes(job.state));
   schedule(busy ? POLL_BUSY : POLL_IDLE);
 }
 
@@ -69,11 +75,11 @@ function schedule(delay) {
   timer = setTimeout(poll, delay);
 }
 
-function render(state) {
+function render(state, current) {
   renderStatus(state);
   renderMedia(state.media);
   renderJobs(state.jobs);
-  renderFiles(state.downloads);
+  return updateFiles(state, current);
 }
 
 function renderStatus(state) {
@@ -237,7 +243,7 @@ async function showPictures(file) {
   }
 }
 
-function renderFiles(files) {
+function renderFiles(files, progress) {
   const body = el("files");
   clear(body);
   el("files-empty").hidden = files.length > 0;
@@ -289,6 +295,290 @@ function renderFiles(files) {
       actions.append(play, " ", save);
     }
     body.appendChild(row);
+    if (progress && file.video_id) {
+      renderProgress(body, file, progress[file.video_id]);
+    }
+  }
+}
+
+
+const PAGE_SIZE = 50;
+const STATUS = {
+  new: "未运行", unavailable: "状态不可用", pending: "等待", running: "运行中",
+  success: "成功", failed: "失败", skipped: "跳过", interrupted: "中断",
+};
+const REASON = {
+  "nonzero exit": "程序以非零退出码结束",
+  "missing artifacts": "缺少产物",
+  timeout: "超时",
+  "cannot start or isolate step": "无法启动或隔离步骤",
+  "cleanup unconfirmed": "无法确认进程已结束",
+  "previous step failed": "前一步失败",
+  "runner exited": "运行进程已退出",
+};
+const MANUAL = {
+  pending: "面板请求等待中", running: "面板请求运行中",
+  failed: "面板请求失败，请检查文件和流水线配置后重新选择",
+  blocked: "面板请求受阻，请查看本机的 blocked.log 并核对进程",
+};
+const selected = new Set();
+const expanded = new Map();
+let pageIndex = 0;
+let submitting = false;
+let toolbar;
+let lastPage;
+
+function element(tag, text, className) {
+  const node = document.createElement(tag);
+  if (text !== undefined) node.textContent = text;
+  if (className) node.className = className;
+  return node;
+}
+
+function action(label, handler) {
+  const button = element("button", label);
+  button.addEventListener("click", handler);
+  return button;
+}
+
+function notice(id, text) {
+  el(id).textContent = text || "";
+  el(id).hidden = !text;
+}
+
+function updateSelection() {
+  if (!toolbar) return;
+  toolbar.count.textContent = "已选 " + selected.size + " 个视频";
+  toolbar.resume.disabled = toolbar.force.disabled = submitting || !selected.size;
+  toolbar.select.disabled = submitting;
+}
+
+function setupToolbar(names) {
+  const select = element("select");
+  const label = element("label", "运行流水线 ");
+  for (const name of names) select.appendChild(element("option", name));
+  select.value = names[0];
+  label.appendChild(select);
+  const resume = action("续跑", () => submitWorkflow("resume"));
+  const force = action("全部重跑", () => submitWorkflow("force"));
+  const count = element("span");
+  const reset = action("清空选择", () => {
+    selected.clear();
+    if (lastPage) lastPage.files = null;
+    updateSelection();
+    poll();
+  });
+  const controls = element("div", "", "row");
+  controls.append(label, count, reset, resume, force);
+
+  function changePage(delta) {
+    pageIndex += delta;
+    poll();
+  }
+  const prev = action("上一页", () => changePage(-1));
+  const next = action("下一页", () => changePage(1));
+  const pageNumber = element("span");
+  const pages = element("div", "", "row");
+  pages.append(prev, pageNumber, next);
+  const tools = el("workflow-tools");
+  clear(tools);
+  tools.append(controls, element("div",
+    "按勾选顺序处理。续跑会复用可用的成功步骤，全部重跑会另开一轮。重复调用外部服务可能再次收费。",
+    "muted"), pages);
+  toolbar = { names, select, count, resume, force, pages, prev, next, pageNumber };
+}
+
+async function submitWorkflow(mode) {
+  if (submitting || !selected.size) return;
+  submitting = true;
+  const videos = [...selected];
+  const pipeline = toolbar.select.value;
+  updateSelection();
+  notice("workflow-message", "正在提交…");
+  try {
+    const response = await fetch("/api/workflow", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ videos, pipeline, mode }),
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || "HTTP " + response.status);
+    notice("workflow-message", "已受理 " + videos.length + " 个视频，进度将在下方更新。");
+    for (const id of videos) selected.delete(id);
+    if (lastPage) lastPage.files = null;
+  } catch (err) {
+    notice("workflow-message", "提交失败：" + err.message);
+  } finally {
+    submitting = false;
+    updateSelection();
+    schedule(POLL_BUSY);
+  }
+}
+
+async function updateFiles(state, current) {
+  const names = state.pipelines;
+  const files = state.downloads;
+  notice("workflow-config", state.workflow_error);
+  el("workflow-tools").hidden = !names;
+  el("local").className = names ? "scroll paged" : "scroll";
+  if (!names) {
+    toolbar = lastPage = null;
+    selected.clear();
+    expanded.clear();
+    pageIndex = 0;
+    notice("workflow-read", "");
+    notice("workflow-message", "");
+    renderFiles(files);
+    return false;
+  }
+
+  if (!toolbar || JSON.stringify(names) !== JSON.stringify(toolbar.names)) setupToolbar(names);
+  const valid = new Set(files.map(f => f.video_id));
+  for (const id of selected) {
+    if (!valid.has(id)) {
+      selected.delete(id);
+      notice("workflow-message", "文件或配置已变更，已清除失效的选择，请重新勾选。");
+    }
+  }
+  updateSelection();
+  const pages = Math.max(1, Math.ceil(files.length / PAGE_SIZE));
+  pageIndex = Math.min(pages - 1, Math.max(0, pageIndex));
+  toolbar.pages.hidden = pages === 1;
+  toolbar.pageNumber.textContent = "第 " + (pageIndex + 1) + " / " + pages + " 页";
+  toolbar.prev.disabled = !pageIndex;
+  toolbar.next.disabled = pageIndex === pages - 1;
+  const page = files.slice(pageIndex * PAGE_SIZE, (pageIndex + 1) * PAGE_SIZE);
+  const ids = page.map(f => f.video_id).filter(Boolean);
+  let progress = {};
+  try {
+    if (ids.length) {
+      const response = await fetch("/api/workflow/state?ids=" + ids.join(","), { cache: "no-store" });
+      if (!response.ok) throw new Error();
+      progress = await response.json();
+    }
+    if (current !== generation) return;
+    notice("workflow-read", "");
+  } catch {
+    if (current !== generation) return;
+    notice("workflow-read", "暂时读不到流水线进度，正在等待下一次刷新。");
+    for (const id of ids) {
+      if (lastPage?.progress[id]) progress[id] = lastPage.progress[id];
+    }
+  }
+  for (const [key, entry] of expanded) {
+    const record = progress[entry.id]?.[entry.name];
+    if (!record?.steps.length) expanded.delete(key);
+  }
+  const listing = JSON.stringify(page);
+  const summary = JSON.stringify(progress);
+  if (lastPage?.files !== listing || lastPage?.summary !== summary) {
+    renderFiles(page, progress);
+    lastPage = { files: listing, summary, progress };
+  }
+  return Object.values(progress).some(row => Object.values(row).some(record =>
+    record.status === "running" || ["pending", "running"].includes(record.manual)));
+}
+
+function renderProgress(body, file, records) {
+  const id = file.video_id;
+  const row = element("tr");
+  const panel = cell(row, "", "workflow");
+  panel.colSpan = 8;
+  body.appendChild(row);
+  const label = element("label");
+  const check = element("input");
+  check.type = "checkbox";
+  check.checked = selected.has(id);
+  check.addEventListener("change", () => {
+    if (check.checked) selected.add(id);
+    else selected.delete(id);
+    updateSelection();
+  });
+  label.append(check, "选择此视频");
+  check.ariaLabel = "选择视频 " + file.name;
+  panel.appendChild(label);
+  for (const name of toolbar.names) {
+    const record = records?.[name] || { status: "unavailable", steps: [] };
+    const group = element("div");
+    const heading = element("div", "", "row");
+    heading.appendChild(element("strong", name));
+    if (record.manual) heading.appendChild(element("span", MANUAL[record.manual], "warning"));
+    const prefix = record.manual ? "已记录进度：" : "";
+    heading.appendChild(element("span", prefix + STATUS[record.status]));
+    group.appendChild(heading);
+    panel.appendChild(group);
+    if (!record.steps.length) continue;
+    const steps = element("ol");
+    for (const step of record.steps) {
+      const reason = step.reason ? " · " + (REASON[step.reason] || step.reason) : "";
+      steps.appendChild(element("li", step.name + " · " + STATUS[step.status] + reason,
+        step.status === "failed" ? "warning" : ""));
+    }
+    group.appendChild(steps);
+    const key = id + "/" + name;
+    const box = element("div");
+    function load() {
+      const node = element("div", "", "detail");
+      const entry = { id, name, revision: record.revision, node };
+      expanded.set(key, entry);
+      display();
+      return readDetail(key, entry, record.steps);
+    }
+    const toggle = action("", () => {
+      if (!expanded.has(key)) return load();
+      expanded.delete(key);
+      display();
+    });
+    function display() {
+      clear(box);
+      const entry = expanded.get(key);
+      toggle.textContent = entry ? "收起详情" : "详情 · 日志和文字";
+      toggle.ariaLabel = toggle.textContent + " " + file.name + " " + name;
+      if (!entry) return;
+      if (entry.revision !== record.revision) {
+        // Invalidate the previous request without fetching details on a poll.
+        expanded.set(key, { id, name, revision: record.revision });
+      }
+      const current = expanded.get(key);
+      if (current.node) box.appendChild(current.node);
+      else box.append("进度已变更。", action("刷新详情", load));
+    }
+    heading.appendChild(toggle);
+    group.appendChild(box);
+    display();
+  }
+}
+
+async function readDetail(key, entry, steps) {
+  const { id, name, revision, node } = entry;
+  node.textContent = "正在读取详情…";
+  try {
+    const path = "/api/workflow/detail?video=" + id + "&pipeline=" + encodeURIComponent(name);
+    const response = await fetch(path, { cache: "no-store" });
+    if (!response.ok) throw new Error();
+    const data = await response.json();
+    if (expanded.get(key) !== entry) return;
+    if (data.revision !== revision) {
+      node.textContent = "进度已变更，请重新查看详情。";
+      return;
+    }
+    node.textContent = "";
+    node.appendChild(element("strong", "步骤日志"));
+    steps.forEach((step, index) => {
+      const log = data.logs[index];
+      const fields = log ? [
+        STATUS[log.status] || log.status, "开始 " + (log.started_at ?? "—"),
+        "结束 " + (log.finished_at ?? "—"), "原因 " + (REASON[log.reason] || log.reason || "—"),
+        "退出码 " + (log.exit_code ?? "—"),
+      ].join(" · ") : "日志不可用";
+      node.appendChild(element("p", step.name + " · " + fields));
+    });
+    node.appendChild(element("strong", "本轮文字结果"));
+    if (!data.results.length) node.appendChild(element("p", "无可用结果"));
+    for (const result of data.results) {
+      node.append(element("p", result.name, "mono"), element("pre", result.text));
+    }
+  } catch {
+    if (expanded.get(key) === entry) node.textContent = "详情不可用，请稍后重新查看。";
   }
 }
 
