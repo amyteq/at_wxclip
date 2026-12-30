@@ -1,6 +1,7 @@
 """One-card saves from a synthetic cache. No ADB, VM, server or model."""
 
 import builtins
+import errno
 import hashlib
 import io
 import json
@@ -22,7 +23,7 @@ from unittest.mock import patch
 import pytest
 
 from tests.conftest import PROBE_OUTPUT, SCENE_OUTPUT, FakeRunner, write_still
-from wx_dlh import media, pipeline, redroid
+from wx_dlh import media, pipeline, redroid, redroid_run
 from wx_dlh.__main__ import main
 
 DATE = "2024-02-29"
@@ -2488,3 +2489,2271 @@ def test_redroid_missing_page_during_listing(tablet, capsys, monkeypatch):
     monkeypatch.setattr(os, "listdir", vanish)
     assert invoke(capsys, 1)["reason"] == "source_changed"
     assert not logs()
+
+
+# Batch playback. Paint whole synthetic screens and label only the expected OCR crops.
+CHAT = "LauncherUI"
+INFO = "SingleChatInfoUI"
+FILTERS = "FTSChattingConvMultiTabUI"
+LIST = "MsgHistoryGalleryUI"
+PLAYER = "OccupyFinderUI25"
+HOME_TITLES = {"home": "WeChat (1)", "home_plain": "WeChat", "home_badge": "WeChat(1)"}
+ROUTE = ["tap 1107 74", "tap 150 368", "tap 584 429"]
+SWIPE = "swipe 584 1450 584 880 900"
+BACK = "keyevent BACK"
+BOOK = Path("capture/.redroid-run.jsonl")
+RUN = ["redroid-run", "--conversation", "Synthetic", "--until", "2030-01-02T12:00:00+00:00"]
+
+
+def paint(data, *blocks):
+    for x, y, w, h, color in blocks:
+        for row in range(y, y + h):
+            start = row * 1168 + x
+            data[start : start + w] = bytes([color]) * w
+
+
+def chevron(data, color):
+    for dx in range(13):
+        paint(data, (26 + dx, 78 - dx, 2, 3, color), (26 + dx, 79 + dx, 2, 3, color))
+
+
+def gallery(cards, labels=()):
+    data = bytearray([237]) * (1168 * 1866)
+    chevron(data, 20)
+    paint(data, (440, 44, 288, 60, 255), (492, 60, 130, 24, 40), (1015, 60, 148, 24, 40))
+    for dx in range(8):
+        paint(data, (630 + dx, 70 + dx, 2, 2, 40), (645 - dx, 70 + dx, 2, 2, 40))
+    paint(data, (24, 130, 1120, 65, 255), (17, 223, 115, 18, 130))
+    for y in labels:
+        paint(data, (17, y, 115, 20, 130))
+    for x, y, height, shade in cards:
+        b = min(1780, y + height)
+        top = max(254, y)
+        if b <= top:
+            continue
+        paint(data, (x, top, 560, b - top, 255))
+        h = min(b, y + height - 136) - top
+        stripe = 239 if shade == 235 else min(255, shade + 32)
+        paint(data, (x, top, 560, h, shade), (x + 130, top, 100, h, stripe))
+        if y + height <= 1780:
+            line = max(b - 40, top)
+            paint(data, (x + 52, line, 100, b - 20 - line, 15))
+    return data
+
+
+class Replay:
+    def __init__(self, tablet):
+        self.t = tablet
+        self.page = CHAT
+        self.problem = ""
+        self.inputs = []
+        self.events = []
+        self.scans = []
+        self.children = []
+        self.pages = [gallery([(12, 270, 700, 65)])]
+        self.index = 0
+        self.month = "2024-02"
+        self.inline = "2024-01"
+        self.battery = "AC Power", 5
+        self.free = 5_000_000_000
+        self.vm_free = 5_000_000_512
+        self.df_lines = 1
+        self.epoch = datetime(2029, 1, 1, 23, 59).timestamp()
+        self.notice = ""
+        self.background = 82
+        self.icon_shift = 0
+        self.before = lambda command: None
+        self.on_input = lambda action: None
+        self.peak = self.active = 0
+        self.lock = Lock()
+        self.reads = Counter()
+
+    def popen(self, argv, **kw):
+        assert Path(argv[0]).name == "caffeinate" and argv[1:] == ["-i", "-w", str(os.getpid())]
+        if self.problem == "awake":
+            raise OSError("secret")
+        child = SimpleNamespace(done=False, joined=False)
+        child.poll = lambda: 0 if child.done else None
+        child.terminate = lambda: setattr(child, "done", True)
+        child.wait = lambda **kw: setattr(child, "joined", True)
+        self.children.append(child)
+        return child
+
+    def screen(self):
+        self.reads[self.page] += 1
+        p = self.problem
+        if p == "loading":
+            return bytes([237]) * (1168 * 1866)
+        if self.page == LIST:
+            return bytes(self.pages[self.index])
+        data = bytearray([237]) * (1168 * 1866)
+        chevron(data, 20)
+        paint(data, (520, 60, 125, 24, 20))
+        if self.page == CHAT:
+            paint(data, (0, 1690, 1168, 90, 250))
+            if p in HOME_TITLES:
+                paint(data, (20, 52, 65, 50, 237), (1086, 52, 42, 42, 20))
+                for x in (146, 438, 730, 1022):
+                    paint(data, (x - 20, 1700, 40, 45, 50))
+            else:
+                paint(data, (100, 1700, 790, 60, 255))
+                for x in (1085, 1103, 1121):
+                    paint(data, (x, 70, 9, 9, 20))
+                if p == "plus":
+                    paint(data, (1086, 52, 42, 42, 20))
+        elif self.page == INFO:
+            paint(data, (0, 118, 1168, 300, 255), (18, 156, 100, 100, 70))
+            paint(data, (28, 267, 80, 18, 150), (186, 179, 4, 54, 160), (161, 204, 54, 4, 160))
+            if p == "avatars":
+                paint(data, (278, 156, 100, 100, 50))
+            paint(data, (17, 351, 267, 35, 20), (17, 769, 250, 35, 20))
+        elif self.page == FILTERS:
+            paint(data, (20, 50, 995, 56, 255), (1045, 60, 90, 25, 60))
+            paint(data, (288, 417, 137, 25, 80), (536, 417, 95, 25, 80), (743, 417, 135, 25, 90))
+        elif self.page == PLAYER:
+            shade = 0 if self.notice else self.background
+            data[:] = bytes([shade]) * len(data)
+            # A local shadow keeps the white arrow visible even on a white frame.
+            paint(data, (10, 52, 50, 55, shade * 4 // 5))
+            chevron(data, 255)
+            if self.notice:
+                paint(data, (540, 277, 87, 88, 145), (430, 436, 310, 22, 110))
+            else:
+                if len(self.t.frames) > 1:
+                    data[1618 * 1168 : 1643 * 1168] = self.t.frames[0]
+                for x in (921, 988, 1057, 1125):
+                    paint(data, (x - 2, 1668 - self.icon_shift, 4, 25, 204 + shade // 5))
+                if p == "overlay":
+                    paint(data, (0, 0, 1168, 120, 45), (0, 1480, 1168, 300, 255))
+        return bytes(data)
+
+    def read(self, pgm):
+        assert pgm.startswith(b"P5\n")
+        _, size, _, pixels = pgm.split(b"\n", 3)
+        width = int(size.split()[0])
+        p = self.problem
+        if self.page == CHAT:
+            if p in HOME_TITLES:
+                assert size == b"408 48"
+                return HOME_TITLES[p]
+            assert width == (408 if p == "plus" else 928)
+            return {
+                "group": "Synthetic (2)",
+                "blank": "",
+                "wrong": "synthetic",
+            }.get(p, "Synthetic")
+        if self.page == INFO:
+            return {
+                220: "Chat Info",
+                134: "Other" if p == "name" else "Synthetic",
+                340: "Clear Chat History" if p == "clear" else "Search Chat History",
+            }[width]
+        if self.page == FILTERS:
+            if width == 175:
+                return {80: "Mini Program", 90: "Contact Card"}[min(pixels)]
+            return {
+                145: "Cancel",
+                200: "Suggested" if p == "recommend" else "Channels",
+            }[width]
+        if self.page == LIST:
+            if width == 130:
+                assert size == b"130 38" and pixels.count(40) == 130 * 24
+                return "Channels"
+            return {
+                148: "Select",
+                170: self.month,
+                171: self.inline,
+            }.get(width, "Synthetic label")
+        assert self.page == PLAYER and self.notice
+        return self.notice
+
+    def run(self, argv, **kw):
+        if Path(argv[0]).name != "ffmpeg":
+            return self.tool(argv, **kw)
+        with self.lock:
+            self.active += 1
+            self.peak = max(self.peak, self.active)
+            if "format=gray" in argv:
+                assert self.active == 1
+        try:
+            return self.tool(argv, **kw)
+        finally:
+            with self.lock:
+                self.active -= 1
+
+    def tool(self, argv, **kw):
+        name = Path(argv[0]).name
+        command = " ".join(argv[4:]) if name == "adb" else name
+        self.before(command)
+        if name == "pmset":
+            source, percent = self.battery
+            data = f"Now drawing from '{source}'\n -InternalBattery-0\t{percent}%; charging"
+        elif name == "adb" and argv[3] == "shell":
+            if command.startswith("input "):
+                action = command[6:]
+                self.inputs.append(action)
+                self.events.append(action)
+                if action.startswith("tap"):
+                    self.page = {CHAT: INFO, INFO: FILTERS, FILTERS: LIST, LIST: PLAYER}[self.page]
+                elif action == BACK:
+                    assert self.page == PLAYER
+                    self.page = LIST
+                else:
+                    assert action == SWIPE and self.page == LIST
+                    self.index = min(self.index + 1, len(self.pages) - 1)
+                self.on_input(action)
+                data = ""
+            elif command == "dumpsys activity activities":
+                data = f"mResumedActivity: ActivityRecord{{a u0 com.tencent.mm/.ui.{self.page} t1}}"
+            elif command == "dumpsys package com.tencent.mm":
+                data = "versionCode=3200 minSdk=24\nversionName=8.0.79\n"
+            elif command == "wm size":
+                data = "Physical size: 1752x2800\nOverride size: 1168x1866"
+            elif command == "wm density":
+                data = "Physical density: 340\nOverride density: 227"
+            elif command == "df -k /data":
+                mount = "/storage/emulated/0/Android/obb"
+                data = f"dev 9000000 1000000 {self.vm_free // 1024} 5% {mount}\n" * self.df_lines
+            else:
+                pytest.fail(command)
+        elif name == "adb":
+            assert argv[3:] == ["exec-out", "screencap", "-p"]
+            data = PNG + bytes([(len(self.t.screens) + 1) % 256])
+        elif name == "ffmpeg" and "format=gray" in argv:
+            data = self.screen()
+        elif name == "tesseract" and argv[1] == "stdin":
+            data = self.read(kw["input"])
+        elif name == "limactl" and "time.time_ns()" in argv[-1]:
+            self.events.append("stamp")
+            data = str(OPENED + len(self.inputs))
+        else:
+            if name == "ffmpeg" and "crop=1168:25:0:1618,format=gray" in argv:
+                self.t.screens.append(int(self.t.now))
+                self.t.on_screen(len(self.t.screens))
+            if name == "limactl" and argv[-1] == "scan":
+                self.scans.append(self.t.now)
+            return self.t.run(argv, **kw)
+        if isinstance(data, str):
+            data = data.encode()
+        return subprocess.CompletedProcess(argv, 0, data, b"")
+
+
+@pytest.fixture
+def replay(tablet, monkeypatch):
+    ui = Replay(tablet)
+    monkeypatch.delenv("ADB_SERVER_SOCKET", raising=False)
+    monkeypatch.delenv("ANDROID_ADB_SERVER_ADDRESS", raising=False)
+    monkeypatch.setattr(subprocess, "run", ui.run)
+    monkeypatch.setattr(subprocess, "Popen", ui.popen)
+    monkeypatch.setattr(redroid.time, "time", lambda: ui.epoch + tablet.now)
+    monkeypatch.setattr(shutil, "disk_usage", lambda p: SimpleNamespace(free=ui.free))
+    return ui
+
+
+def batch(ui, capsys, *options, code=0):
+    assert main([*RUN, *options]) == code
+    captured = capsys.readouterr()
+    assert not captured.err and "Synthetic" not in captured.out and "secret" not in captured.out
+    report = json.loads(captured.out)
+    assert report["seen"] == sum(report[k] for k in ("saved", "already_saved", "skipped", "failed"))
+    assert all(c.done and c.joined for c in ui.children)
+    return report
+
+
+def rows():
+    assert "Synthetic" not in BOOK.read_text()
+    return [json.loads(line) for line in BOOK.read_text().splitlines()]
+
+
+def test_run_actions_and_resume(replay, capsys):
+    replay.t.add()
+    report = batch(replay, capsys)
+    assert report["saved"] == report["seen"] == 1 and report["bottom"]
+    assert replay.events == ROUTE + ["stamp", "tap 295 552", BACK] + [SWIPE] * 3
+    assert len(replay.scans) == 5
+    [row] = rows()
+    assert row["sha256"] == logs()[0]["sha256"]
+    assert row["date_precision"] == "month" and row["card_date"] == "2024-02-01"
+    assert row["attempts"] == row["night_count"] == 1
+    assert BOOK.stat().st_mode & 0o777 == 0o600
+    assert BOOK.parent.stat().st_mode & 0o777 == 0o700
+    replay.page = CHAT
+    replay.t.links.clear()
+    replay.inputs.clear()
+    assert batch(replay, capsys)["already_saved"] == 1
+    assert replay.inputs == ROUTE + [SWIPE] * 3
+    assert rows() == [row]
+
+
+def test_run_opening(replay, capsys):
+    replay.t.add()
+    pending = {}
+
+    def tapped(action):
+        if action.startswith("tap"):
+            previous = {INFO: CHAT, FILTERS: INFO, LIST: FILTERS, PLAYER: LIST}[replay.page]
+            pending[replay.t.now + 1] = previous, ""
+            pending[replay.t.now + 2] = replay.page, "loading"
+            pending[replay.t.now + 3] = replay.page, ""
+
+    def refresh(command):
+        if replay.t.now in pending:
+            replay.page, replay.problem = pending.pop(replay.t.now)
+
+    replay.on_input = tapped
+    replay.before = refresh
+    assert batch(replay, capsys, "--count", "1")["saved"] == 1
+    assert not pending and replay.inputs == ROUTE + ["tap 295 552", BACK]
+
+
+@pytest.mark.parametrize(
+    "problem,allowed",
+    [
+        *((page, 0) for page in HOME_TITLES),
+        ("group", 0),
+        ("wrong", 0),
+        ("blank", 0),
+        ("plus", 0),
+        ("avatars", 1),
+        ("clear", 1),
+        ("name", 1),
+        ("recommend", 2),
+    ],
+)
+def test_run_actions_refuse(replay, capsys, problem, allowed):
+    replay.problem = problem
+    assert not batch(replay, capsys, code=1)["bottom"]
+    assert replay.inputs == ROUTE[:allowed]
+    if problem in HOME_TITLES:
+        assert replay.reads[CHAT] == 1
+
+
+@pytest.mark.parametrize("extra", [["--count", "0"], ["--until", "now"], ["--conv", "bad"]])
+def test_run_cli(capsys, extra):
+    with pytest.raises(SystemExit) as exc:
+        main([*RUN, *extra])
+    assert exc.value.code == 2 and not capsys.readouterr().out
+
+
+@pytest.mark.parametrize("seconds", [1800, 1801])
+def test_run_card_duration(replay, capsys, seconds):
+    replay.t.add()
+    replay.t.times = list(range(64))
+    replay.t.tools.rules[0] = ("-show_streams", PROBE_OUTPUT.replace("7.476009", str(seconds)))
+    report = batch(replay, capsys)
+    assert rows()[0]["duration_s"] == seconds
+    if seconds == 1800:
+        assert report["saved"] == len(logs()) == 1
+    else:
+        assert report["skipped"] == 1 and not logs() and not list(Path("download").glob("*"))
+        assert rows()[0]["reason"] == "too_long"
+        replay.page = CHAT
+        assert batch(replay, capsys, "--max-seconds", "1801")["saved"] == 1
+
+
+@pytest.mark.parametrize("source", ["pictures", "partial", "preloaded", "slow"])
+def test_run_card(replay, capsys, source):
+    t = replay.t
+    if source == "pictures":
+        picture_post(t, order=(2, 3, 1) * 2)
+    elif source == "slow":
+
+        def appear(command):
+            if t.now >= 60 and not t.links:
+                t.add()
+
+        replay.before = appear
+    else:
+        t.add()
+        other = clip(b"other").replace(struct.pack(">I", 12500), struct.pack(">I", 1810000))
+        t.add("other", other[:-2] if source == "partial" else other)
+        t.scores[other] = 0.1
+    assert batch(replay, capsys)["saved"] == 1
+    assert replay.events.count("stamp") == replay.inputs.count(BACK) == 1
+    if source == "pictures":
+        assert len(t.screens) == 6 and len(t.transfers) == 3
+        [bundle] = Path("process").iterdir()
+        assert (bundle / "text.txt").read_text() == "重复标题\npage-001\npage-002\npage-003\n"
+        assert [x.read_bytes() for x in sorted(bundle.glob("*.png"))] == [
+            PNG + bytes([i]) for i in (1, 2, 3)
+        ]
+    else:
+        [video] = Path("download").glob("*.mp4")
+        assert video.read_bytes() == clip()
+
+
+def test_run_old_picture_after_video_misses(replay, capsys):
+    t = replay.t
+    old = t.picture(1).read_bytes()
+    t.scores[clip()] = 0.1
+    t.on_screen = lambda n: t.add() if n == 1 else None
+    assert batch(replay, capsys)["saved"] == 1
+    # The first four attempts stage only the video. The fifth adds the image.
+    assert [token.split("-")[0] for token in t.transfers] == ["video"] * 5 + ["image"]
+    assert t.decoded == [old] and t.compared.count(old) == 9
+
+
+def test_run_old_picture_after_empty(replay, capsys):
+    t = replay.t
+
+    def load(command):
+        if len(t.screens) == 9 and not t.links and command == "pmset":
+            t.picture(1)
+
+    replay.before = load
+    assert batch(replay, capsys)["saved"] == 1
+    assert len(t.screens) == 18 and len(t.decoded) == 1
+
+
+def broken_picture(t, failure, *, recent):
+    source = t.picture(1)
+    header = b"wxgf\0\0\0\1\x40\1" if failure == "wxgf" else PNG
+    source.write_bytes(header + b"truncated")
+    stamp(source, OPENED + 100 if recent else OPENED - 1)
+    run = t.run
+
+    def fail(argv, **kw):
+        nonlocal failure
+        flag = "-show_streams" if failure == "probe" else "-xerror"
+        if flag in argv and argv[-1].endswith(".png"):
+            if failure in ("timeout", "timeout-then-png"):
+                if failure == "timeout-then-png":
+                    failure = "png"
+                raise subprocess.TimeoutExpired(argv, kw["timeout"])
+            if failure == "wxgf":
+                assert "hevc" in argv
+            return subprocess.CompletedProcess(argv, 183, "", "secret")
+        return run(argv, **kw)
+
+    t.run = fail
+
+
+@pytest.mark.parametrize("failure", ["png", "wxgf", "probe"])
+@pytest.mark.parametrize("recent", [False, True])
+def test_run_bad_picture(replay, capsys, failure, recent):
+    replay.pages = [gallery([(12, 270, 700, 65), (590, 270, 700, 95)])]
+    t = replay.t
+    broken_picture(t, failure, recent=recent)
+    if recent:
+        t.add()
+        t.scores[clip()] = 0.1
+    assert invoke(capsys, 1)["reason"] == "tool_error"
+    reason = "no_match" if recent else "unsupported"
+    for night in (1, 2):
+        replay.page = CHAT
+        replay.inputs.clear()
+        t.transfers.clear()
+        report = batch(replay, capsys)
+        assert report["bottom"] and report["failed"] == 2 and not logs()
+        assert report["reasons"] == {reason: 2}
+        assert replay.inputs == ROUTE + ["tap 295 552", BACK, "tap 873 552", BACK] + [SWIPE] * 3
+        assert sum(token.startswith("image-") for token in t.transfers) == (10 if recent else 4)
+        assert [(r["status"], r["reason"], r["attempts"]) for r in rows()] == [
+            ("failed", reason, night)
+        ] * 2
+        t.sleep(24 * 3600)
+
+
+@pytest.mark.parametrize("failure", ["png", "timeout"])
+def test_run_picture_with_video_match(replay, capsys, failure):
+    replay.t.add()
+    broken_picture(replay.t, failure, recent=True)
+    report = batch(replay, capsys)
+    assert report["bottom"] and report["saved"] == 1 and logs()[0]["kind"] == "video"
+    assert invoke(capsys)["status"] == "already_saved"
+
+
+def probe_size(t, suffix, width, height):
+    probe = json.loads(PROBE_OUTPUT)
+    probe["streams"][0].update(width=width, height=height)
+
+    def dimensions(argv):
+        return json.dumps(probe) if argv[-1].endswith(suffix) else PROBE_OUTPUT
+
+    t.tools.rules[0] = ("-show_streams", dimensions)
+
+
+@pytest.mark.parametrize("width,height", [(5000, 200), (60, 4000), (10000, 90), (0, 200)])
+@pytest.mark.parametrize("source", ["old", "recent-with-video", "video"])
+def test_run_picture_size(replay, capsys, width, height, source):
+    t = replay.t
+    probe_size(t, ".mp4" if source == "video" else ".png", width, height)
+    if source != "old":
+        t.add()
+    if source != "video":
+        stamp(t.picture(1), OPENED - 1 if source == "old" else OPENED + 100)
+    single = invoke(capsys, 1)
+    assert single["reason"] == "unsupported" and single["kind"] is None
+    if source == "video":
+        assert batch(replay, capsys, code=1)["stop"] == "unsupported"
+        assert replay.inputs == ROUTE + ["tap 295 552"] and not logs()
+    elif source == "old":
+        replay.pages = [gallery([(12, 270, 700, 65), (590, 270, 700, 95)])]
+        report = batch(replay, capsys)
+        assert report["bottom"] and report["failed"] == 2 and not logs()
+        assert [(r["kind"], r["reason"]) for r in rows()] == [("pictures", "unsupported")] * 2
+        assert replay.inputs.count(BACK) == 2 and len(t.decoded) == 5
+    else:
+        assert batch(replay, capsys)["saved"] == 1 and logs()[0]["kind"] == "video"
+        assert len(t.decoded) == 2
+
+
+@pytest.mark.parametrize("recent", [False, True], ids=["old", "new"])
+@pytest.mark.parametrize("arrive", [0, 45, 60, 70])
+def test_run_bad_picture_during_download(replay, capsys, recent, arrive):
+    t = replay.t
+    broken_picture(t, "png", recent=recent)
+    start = path = None
+
+    def appear(command):
+        nonlocal start, path
+        if replay.page != PLAYER:
+            return
+        if start is None:
+            start = t.now
+        age = t.now - start
+        if age >= arrive and path is None:
+            path = t.add(data=clip()[:-1])
+        if age >= 100 and path.stat().st_size < len(clip()):
+            path.write_bytes(clip())
+
+    replay.before = appear
+    report = batch(replay, capsys)
+    if recent and arrive == 70:
+        assert report["bottom"] and report["reasons"] == {"unsupported": 1}
+        assert len(t.screens) == 18 and not logs()
+        return
+    assert report["bottom"] and report["saved"] == 1 and not report["failed"]
+    assert replay.inputs.count(BACK) == len(rows()) == report["seen"] == 1
+    assert logs()[0]["kind"] == "video" and rows()[0]["status"] == "saved"
+
+
+@pytest.mark.parametrize(
+    "good,video,reason",
+    [
+        ("new", "complete", "no_match"),
+        ("old", "complete", "no_match"),
+        ("post", None, "unsupported"),
+        ("post", "complete", "unsupported"),
+        ("post", "long", "unsupported"),
+        ("post", "late-long", "unsupported"),
+        ("new", "partial", "multiple_candidates"),
+    ],
+)
+def test_run_bad_picture_blocks_other_pictures(replay, capsys, good, video, reason):
+    t = replay.t
+    if video == "partial":
+        t.add(data=clip()[:-1])
+        t.add("other", clip()[:-2])
+    elif video == "complete":
+        t.add()
+        t.scores[clip()] = 0.1
+    elif video in ("long", "late-long"):
+        data = clip(bytes(500)).replace(struct.pack(">I", 12500), struct.pack(">I", 1_900_000))
+        source = t.add(data=data[:-200])
+        start = 2 if video == "long" else 3
+
+        def grow(command):
+            if command == "limactl" and len(replay.scans) >= start:
+                os.truncate(source, source.stat().st_size + 1)
+
+        replay.before = grow
+    if good == "post":
+        for page in picture_post(t, order=(1, 2, 3) * 10, times=(1, 2)):
+            stamp(page, OPENED + 100)
+        t.frames[0] = bytes(1168 * 25)  # Only the save sees the bar.
+    else:
+        stamp(t.picture(1), OPENED + 100 if good == "new" else OPENED - 1)
+    bad = t.picture(3)
+    bad.write_bytes(b"RIFF")
+    stamp(bad, OPENED + 100)
+    assert invoke(capsys, 1, *FILTER)["reason"] == "unsupported"
+    replay.scans.clear()
+    t.transfers.clear()
+    report = batch(replay, capsys)
+    assert report["bottom"] and report["failed"] == 1 and report["reasons"] == {reason: 1}
+    assert not logs() and not list(Path("process").glob("*"))
+    if good == "post":
+        assert rows()[0]["kind"] == "pictures"
+        assert set(Counter(t.transfers).values()) == {2}
+    if good == "old":
+        assert len({token for token in t.transfers if token.startswith("image-")}) == 1
+
+
+@pytest.mark.parametrize("failure", ["timeout", "timeout-then-png"])
+def test_run_picture_timeout_without_video_match(replay, capsys, failure):
+    replay.t.add()
+    replay.t.scores[clip()] = 0.1
+    if failure == "timeout-then-png":
+        stamp(replay.t.picture(2), OPENED + 100)
+    broken_picture(replay.t, failure, recent=True)
+    assert batch(replay, capsys, code=1)["stop"] == "tool_error"
+    assert replay.inputs == ROUTE + ["tap 295 552"] and not logs()
+
+
+@pytest.mark.parametrize(
+    "mode", ["hole", "size", "missing_pages", "unsupported", "no_active_media"]
+)
+def test_run_card_failures(replay, capsys, mode):
+    if mode == "hole":
+        replay.t.add()
+        replay.t.hole = len(clip()) - 2
+    elif mode == "size":
+        replay.t.add(data=clip()[:-1])
+    elif mode == "missing_pages":
+        picture_post(replay.t, times=(1, 2))
+        replay.t.scores.clear()
+        picture_scores(replay.t, (2, 3, 1) + (1,) * 60)
+    elif mode == "unsupported":
+        replay.t.picture(1).write_bytes(b"unknown")
+    report = batch(replay, capsys)
+    assert report["failed"] == 1 and report["bottom"] and not logs()
+    assert replay.events.count("stamp") == (2 if mode == "hole" else 1)
+    assert rows()[0]["reason"] == mode
+    if mode == "hole":
+        assert rows()[0]["night_count"] == rows()[0]["attempts"] == 2
+
+
+@pytest.mark.parametrize(
+    "message,reason",
+    [
+        ("Private video", "private"),
+        ("Expired", "expired"),
+        ("Removed", "removed"),
+        ("This video has been deleted", "removed"),
+    ],
+)
+def test_run_card_notice(replay, capsys, message, reason):
+    replay.notice = message
+    assert batch(replay, capsys)["skipped"] == 1
+    assert rows()[0]["reason"] == reason
+    replay.page = CHAT
+    replay.inputs.clear()
+    assert batch(replay, capsys)["skipped"] == 1
+    assert replay.inputs == ROUTE + [SWIPE] * 3
+
+
+@pytest.mark.parametrize("case", ["mac", "vm", "battery", "awake", "overlay", "unknown"])
+def test_run_stop(replay, capsys, case):
+    replay.problem = case
+    if case == "mac":
+        replay.free -= 1
+    if case == "vm":
+        replay.vm_free -= 1
+    if case == "battery":
+        replay.battery = "Battery Power", 19
+    if case == "unknown":
+        replay.page = LIST
+    report = batch(replay, capsys, code=1)
+    assert not report["bottom"]
+    if case == "overlay":
+        assert report["stop"] == "unexpected_page" and replay.reads[PLAYER] == 12
+    assert replay.inputs == (ROUTE + ["tap 295 552"] if case == "overlay" else [])
+
+
+@pytest.mark.parametrize("lines", [0, 2])
+def test_run_space_unknown(replay, capsys, lines):
+    replay.df_lines = lines
+    assert batch(replay, capsys, code=1)["stop"] == "space_unknown"
+    assert not replay.inputs
+
+
+@pytest.mark.parametrize("shade,shift", [(255, 0), (0, 18), (128, 85)])
+def test_run_player(replay, capsys, shade, shift):
+    replay.background = shade
+    replay.icon_shift = shift
+    replay.t.add()
+    assert batch(replay, capsys, "--count", "1")["saved"] == 1
+    assert replay.inputs == ROUTE + ["tap 295 552", BACK]
+
+
+def test_run_limits(replay, capsys):
+    replay.battery = "Battery Power", 20
+    replay.t.add()
+    assert batch(replay, capsys, "--count", "1")["stop"] == "count"
+    assert replay.inputs == ROUTE + ["tap 295 552", BACK]
+    replay.t.sleep(120)
+    replay.inputs.clear()
+    replay.page = CHAT
+    assert batch(replay, capsys, "--count", "1")["stop"] == "count"
+    assert not replay.inputs
+
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt, OSError])
+def test_run_awake(replay, capsys, error):
+    def interrupt(command):
+        if command == "screencap -p":
+            raise error("secret")
+
+    replay.before = interrupt
+    assert not batch(replay, capsys, code=1)["bottom"]
+    assert len(replay.children) == 1 and not replay.inputs
+
+
+def test_run_gallery_and_report(replay, capsys):
+    first = [(12, 270, 700, 60), (590, 270, 700, 65)]
+    later = [(12, 1040, 800, 110), (590, 1040, 800, 150)]
+    page = gallery(first + later, [1000])
+    shifted = gallery([(x, y - 550, h, c) for x, y, h, c in first + later], [450])
+    replay.pages = [page, page, page, shifted]
+    replay.t.add()
+
+    def switch(action):
+        if replay.page == PLAYER and replay.inputs.count(BACK) >= 2:
+            replay.t.links.clear()
+            replay.notice = "Expired" if replay.inputs.count(BACK) == 2 else ""
+
+    replay.on_input = switch
+    report = batch(replay, capsys, "--min-pause", "0", "--max-pause", "0")
+    assert report["bottom"] and report["seen"] == 4
+    assert [report[k] for k in ("saved", "already_saved", "skipped", "failed")] == [1] * 4
+    assert len(logs()) == 1 and replay.inputs.count(SWIPE) == 6
+    assert [r["occurrence"] for r in rows()] == [1, 2, 1, 1]
+    assert [r["card_date"] for r in rows()] == ["2024-02-01"] * 2 + ["2024-01-01"] * 2
+    assert [item["card"] for item in report["items"]] == [2, 3, 4]
+    assert report["reasons"]["expired"] == 1
+
+
+@pytest.mark.parametrize("height,tap_y", [(540, None), (600, 502), (914, 659), (980, None)])
+def test_run_pale_cover(replay, capsys, height, tap_y):
+    replay.pages = [gallery([(12, 270, height, 235)])]
+    if tap_y is not None:
+        replay.t.add()
+        assert batch(replay, capsys)["saved"] == 1
+        assert replay.inputs == ROUTE + [f"tap 295 {tap_y}", BACK] + [SWIPE] * 3
+    else:
+        assert batch(replay, capsys, code=1)["stop"] == "card_layout"
+        assert replay.inputs == ROUTE
+
+
+@pytest.mark.parametrize("issue", ["gap", "half", "edge", "lost", "size", "time", "month", "shape"])
+def test_run_pixels(replay, capsys, issue):
+    page = replay.pages[0]
+    if issue == "gap":
+        paint(page, (578, 270, 8, 700, 255))
+    elif issue == "half":
+        replay.pages = [gallery([(12, 1150, 700, 60)])]
+    elif issue == "edge":
+        replay.pages = [gallery([(12, 1080, 700, 60)])]
+    elif issue == "lost":
+        replay.t.add()
+        replay.pages.append(gallery([(12, 270, 700, 175)]))
+    elif issue == "size":
+        page.pop()
+    elif issue == "month":
+        replay.month = "Yesterday"
+    elif issue == "shape":
+        replay.month = ""
+    elif issue == "time":
+
+        def slow(command):
+            if command == "ffmpeg":
+                replay.t.sleep(2.1)
+
+        replay.before = slow
+    report = batch(replay, capsys, code=1)
+    assert not report["bottom"]
+    if issue == "gap":
+        assert report["stop"] == "column_gap" and replay.reads[LIST] == 46
+    if issue in ("half", "edge"):
+        assert report["items"] == [dict(card=1, month="2024-02", reason="cut_bottom")]
+    assert replay.inputs == {
+        "half": ROUTE + [SWIPE] * 3,
+        "edge": ROUTE + [SWIPE] * 3,
+        "lost": ROUTE + ["tap 295 552", BACK, SWIPE],
+        "time": [],
+    }.get(issue, ROUTE)
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        [],
+        RUN[1:3],
+        RUN[3:],
+        ["--conversation", " ", *RUN[3:]],
+        [*RUN[1:3], "--until", "2029-01-01T19:00"],
+        [*RUN[1:], *RUN[1:3]],
+        [*RUN[1:], "--count", "3", "--count=1"],
+        [*RUN[1:], "--max-seconds", "-1"],
+        [*RUN[1:], "--min-pause", "-0.01"],
+        [*RUN[1:], "--max-pause", "4"],
+        [*RUN[1:], "--min-pause", "nan"],
+        [*RUN[1:], "--max-pause", "inf"],
+        [*RUN[1:], "--serial", "device:1234"],
+        [*RUN[1:], "--serial", "127.0.0.1:65536"],
+    ],
+)
+def test_run_cli_reject(replay, capsys, invalid):
+    with pytest.raises(SystemExit) as exc:
+        main(["redroid-run", *invalid])
+    assert exc.value.code == 2 and not replay.inputs and not replay.children
+    assert "Synthetic" not in capsys.readouterr().err
+
+
+def test_run_cli_defaults_and_expiry(replay, capsys):
+    with pytest.raises(SystemExit) as exc:
+        main(["redroid-run", "--help"])
+    assert exc.value.code == 0
+    help_text = capsys.readouterr().out
+    for default in (160, 5, 20, 1800):
+        assert f"default: {default}" in help_text
+    assert main([*RUN[:-1], "2000-02-02T10:00:00Z"]) == 0
+    assert json.loads(capsys.readouterr().out)["stop"] == "until"
+    assert not replay.inputs and not replay.children
+
+
+@pytest.mark.parametrize("point", ["wait", "save", "after", "tap", "swipe"])
+def test_run_stop_last_input(replay, capsys, point):
+    replay.t.add()
+    end = datetime.fromisoformat(RUN[-1]).timestamp()
+
+    def change(command):
+        if point == "wait" and replay.page == PLAYER and replay.reads[PLAYER] == 1:
+            replay.epoch = end
+        if point == "save" and command == "ffprobe":
+            replay.epoch = end
+        if point == "after" and command == "pmset" and logs():
+            replay.page = "LoginUI"
+        if point == "tap" and command == "pmset" and replay.reads[LIST] == 4:
+            replay.page = "SecurityUI"
+        if point == "swipe" and command == "pmset" and replay.reads[LIST] == 8:
+            replay.page = "SecurityUI"
+
+    replay.before = change
+    expired = point in ("wait", "save")
+    result = batch(replay, capsys, code=0 if expired else 1)
+    assert result["stop"] == ("until" if expired else "foreground")
+    allowed = [] if point == "tap" else ["tap 295 552"]
+    assert replay.inputs == ROUTE + allowed + ([BACK] if point == "swipe" else [])
+    if expired:
+        assert result["failed"] == 1 and not logs()
+        assert result["items"] == [dict(card=1, month="2024-02", reason="interrupted")]
+    if point == "after":
+        assert result["saved"] == 1
+
+
+@pytest.mark.parametrize("times", [1, 10, 11])
+def test_run_stop_takeover(replay, capsys, times):
+    replay.t.add()
+
+    def take(action):
+        if action == ROUTE[-1] and replay.inputs.count(action) <= times:
+            replay.page = CHAT
+
+    replay.on_input = take
+    result = batch(replay, capsys, code=int(times == 11))
+    assert replay.t.now >= 120 * min(times, 10)
+    assert replay.inputs.count(ROUTE[0]) == min(times + 1, 11)
+    assert result["bottom"] == (times <= 10)
+
+
+@pytest.mark.parametrize("break_at", ["open", "publish", "replace"])
+def test_run_resume_interrupted(replay, capsys, monkeypatch, break_at):
+    replay.t.add()
+    original = os.replace
+
+    def crash(src, dest):
+        if Path(dest) == BOOK.absolute() and (break_at == "open" or logs()):
+            raise KeyboardInterrupt
+        return original(src, dest)
+
+    def before(command):
+        if command == "input tap 295 552" and break_at == "open":
+            raise KeyboardInterrupt
+
+    with monkeypatch.context() as m:
+        if break_at == "open":
+            replay.before = before
+        else:
+            m.setattr(os, "replace", crash)
+        report = batch(replay, capsys, code=1)
+        assert report["stop"] == "interrupted" and rows()[0]["status"] == "opening"
+    prior = BOOK.read_bytes()
+    replay.page = CHAT
+    replay.before = lambda command: None
+    if break_at == "replace":
+        with monkeypatch.context() as m:
+            m.setattr(os, "replace", crash)
+            assert batch(replay, capsys, code=1)["stop"] == "interrupted"
+            assert BOOK.read_bytes() == prior
+        replay.page = CHAT
+    report = batch(replay, capsys)
+    assert report["saved" if break_at == "open" else "already_saved"] == 1
+    assert len(logs()) == len(rows()) == 1 and rows()[0]["attempts"] == 2
+
+
+@pytest.mark.parametrize("problem", ["record", "mode", "symlink", "artifact", "missing", "lock"])
+def test_run_resume_conflict(replay, capsys, problem):
+    replay.t.add()
+    assert batch(replay, capsys)["saved"] == 1
+    replay.page = CHAT
+    replay.inputs.clear()
+    if problem == "record":
+        BOOK.write_bytes(b"{")
+    if problem == "mode":
+        BOOK.chmod(0o644)
+    if problem == "symlink":
+        BOOK.rename("backup")
+        BOOK.symlink_to(Path("backup").absolute())
+    if problem == "artifact":
+        next(Path("download").glob("*.mp4")).write_bytes(b"other")
+    if problem == "missing":
+        next(Path("capture").glob("redroid-*.jsonl")).unlink()
+    prior = BOOK.read_bytes()
+    if problem == "lock":
+        with redroid.writer(BOOK.parent):
+            assert batch(replay, capsys, code=1)["stop"] == "busy"
+            assert invoke(capsys, 1)["reason"] == "busy"
+    else:
+        assert not batch(replay, capsys, code=1)["bottom"]
+    assert replay.inputs in ([], ROUTE) and prior == BOOK.read_bytes()
+
+
+@pytest.mark.parametrize("pause", [5, 20, 0.25])
+def test_run_limits_random(replay, capsys, monkeypatch, pause):
+    replay.pages = [gallery([(12, 270, 700, 60), (590, 270, 700, 60)])]
+    replay.t.add()
+    draws = []
+    waits = []
+
+    def draw(a, b):
+        draws.append((a, b))
+        return pause
+
+    def sleep(seconds):
+        waits.append(seconds)
+        replay.t.sleep(seconds)
+
+    monkeypatch.setattr(random, "uniform", draw)
+    monkeypatch.setattr(redroid.time, "sleep", sleep)
+    options = ["--min-pause", "0", "--max-pause", "0.5"] if pause < 1 else []
+    report = batch(replay, capsys, *options)
+    assert report["seen"] == 2 and draws == ([(0, 0.5)] if options else [(5, 20)])
+    assert pause in waits and replay.inputs.count(BACK) == 2
+
+
+def test_run_process_limit(replay, capsys):
+    replay.t.add()
+    assert batch(replay, capsys)["saved"] == 1
+    assert replay.active == 0 and 1 <= replay.peak <= 5
+
+
+@pytest.mark.parametrize("other", [None, "video", "pictures"])
+def test_run_card_growth(replay, capsys, other):
+    t = replay.t
+    data = clip(bytes(500)).replace(struct.pack(">I", 12500), struct.pack(">I", 1900000))
+    source = t.add(data=data[:-200])
+    if other == "video":
+        t.add("second", clip()[:-2])
+    if other == "pictures":
+        picture_post(t, order=(2, 3, 1) * 2)
+
+    def grow(command):
+        if replay.page == PLAYER and command == "limactl" and len(replay.scans) < 3:
+            with source.open("ab") as stream:
+                stream.write(b"x")
+
+    replay.before = grow
+    report = batch(replay, capsys)
+    if other == "pictures":
+        assert report["saved"] == 1 and len(logs()[0]["pages"]) == 3
+        return
+    assert not logs()
+    if other is None:
+        assert report["skipped"] == 1 and report["reasons"] == {"possible_long": 1}
+        first, second, third = replay.scans
+        assert third - second == second - first == 10
+        replay.page = CHAT
+        t.links.clear()
+        t.add("short")
+        assert batch(replay, capsys)["saved"] == 1
+    else:
+        assert report["failed"] == 1 and len(replay.scans) > 3
+
+
+def unfinished_with_preload(replay, growth):
+    t = replay.t
+    start = len(replay.scans)
+    t.add("short")
+    t.scores[clip()] = 0.1
+    data = clip(b"").replace(struct.pack(">I", 12500), struct.pack(">I", 2_460_000))
+    source = t.add(data=data[:-8] + struct.pack(">I4s", 40_000_000, b"mdat"))
+    os.truncate(source, 6_000_000)
+    if growth == "static":
+        t.scores[clip()] = [0.1] * 9 + [0.9] * 9
+    if growth == "hole":
+        t.hole = 5_500_000
+
+    def grow(command):
+        scans = len(replay.scans) - start
+        if command != "limactl" or not 1 <= scans <= 7:
+            return
+        if growth == "hole":
+            t.hole += 1000
+        elif growth and (growth != "once" or scans == 1):
+            os.truncate(source, source.stat().st_size + 1000)
+
+    replay.before = grow
+
+
+@pytest.mark.parametrize(
+    "limit,growth,reason",
+    [
+        (1800, "size", "possible_long"),
+        (1800, "hole", "possible_long"),
+        (1800, "once", "size"),
+        (1800, "static", "saved"),
+        (2460, "size", "size"),
+        (2461, "size", "size"),
+        (1800, None, "size"),
+    ],
+)
+def test_run_card_unfinished_with_preload(replay, capsys, limit, growth, reason):
+    t = replay.t
+    unfinished_with_preload(replay, growth)
+    report = batch(replay, capsys, "--max-seconds", str(limit))
+    if reason == "saved":
+        assert report["saved"] == 1 and next(Path("download").glob("*.mp4")).read_bytes() == clip()
+        return
+    assert report["reasons"] == {reason: 1} and rows()[0]["duration_s"] == 2460
+    assert not logs() and not list(Path("download").glob("*"))
+    assert clip() in t.compared and len(t.transfers) >= 2
+    if reason == "possible_long":
+        assert report["skipped"] == 1 and report["failed"] == 0
+        assert len(t.screens) == 18 and t.screens[9] - t.screens[8] >= 15
+    else:
+        assert report["skipped"] == 0 and report["failed"] == 1
+
+
+@pytest.mark.parametrize("picture", [None, "old", "new", "size"])
+@pytest.mark.parametrize(
+    "state,status,reason",
+    [
+        ("hole", "saved", None),
+        ("long", "skipped", "possible_long"),
+        ("still", "saved", None),
+        ("unfinished", "failed", "size"),
+    ],
+)
+def test_run_video_state_with_bad_picture(replay, capsys, state, status, reason, picture):
+    t = replay.t
+    if picture == "size":
+        probe_size(t, ".png", 5000, 200)
+        stamp(t.picture(1), OPENED + 100)
+    elif picture:
+        broken_picture(t, "png", recent=picture == "new")
+
+    if state == "unfinished":
+        replay.pages = [gallery([(12, 270, 700, 65), (590, 270, 700, 95)])]
+        source = t.add(data=clip()[:-1])
+    else:
+        # Let the first miss bring old pictures into the next comparison.
+        def appear(command):
+            if len(t.screens) != 9 or command != "pmset":
+                return
+            if state == "long":
+                unfinished_with_preload(replay, "size")
+                return
+            t.add()
+            if state == "hole":
+                t.hole = len(clip()) - 2
+            else:
+                t.scores[clip()] = [0.1] * 27 + [0.9] * 9
+            replay.before = lambda command: None
+
+        replay.before = appear
+
+    def finish(action):
+        if action == BACK and replay.inputs.count(BACK) == 1:
+            if state == "unfinished":
+                assert t.now - replay.scans[0] - 8 * (len(t.screens) // 9) == 90
+                source.write_bytes(clip())
+            t.hole = None
+
+    replay.on_input = finish
+    report = batch(replay, capsys)
+    first, *rest = rows()
+    assert report["bottom"] and report[status] == 1
+    assert (first["status"], first["kind"], first["reason"]) == (status, "video", reason)
+    assert len(rest) == (state == "unfinished")
+    opens = 2 if state in ("hole", "unfinished") else 1
+    assert replay.inputs.count(BACK) == replay.events.count("stamp") == opens
+    if picture:
+        assert any(token.startswith("image-") for token in t.transfers)
+    if state == "long":
+        assert len(t.screens) == 27 and first["duration_s"] == 2460 and not logs()
+    else:
+        assert logs()[0]["kind"] == "video" and report["saved"] == 1
+        assert next(Path("download").glob("*.mp4")).read_bytes() == clip()
+    if rest:
+        assert rest[0]["status"] == "saved"
+
+
+def test_run_consecutive_misses(replay):
+    progress = redroid_run.Progress()
+    progress.first["long"] = 5_000_000
+    progress.samples.append((0, {"long": {"need": 9_000_000}, "short": {"need": 300}}))
+    result = dict(reason="size", have=6_000_000, need=9_000_000, duration_s=2460)
+    assert progress.unfinished(result) is None
+    replay.t.sleep(14)
+    result["have"] += 1
+    assert progress.unfinished(result) is None
+    assert progress.unfinished(dict(result, reason="close_scores")) is None
+    for expected in (None, 2460):
+        replay.t.sleep(15)
+        result["have"] += 1
+        assert progress.unfinished(result) == expected
+
+
+@pytest.mark.parametrize("reason", ["missing_pages", "order_unconfirmed"])
+def test_run_card_missing_pages_with_growing_preload(replay, capsys, reason):
+    t = replay.t
+    for page in picture_post(t, order=(1, 2, 3, 1, 2, 3, 1), times=(1, 2)):
+        stamp(page, OPENED + 100)
+    t.frames[0] = bytes(1168 * 25)  # Only the save's later frames show the bar.
+    if reason == "order_unconfirmed":
+        t.frames[2] = bar(3, 1)  # The player skipped page 3.
+    t.on_screen = lambda n: stamp(t.picture(3), OPENED + 200) if n == 5 else None
+    data = clip(bytes(500)).replace(struct.pack(">I", 12500), struct.pack(">I", 1_900_000))
+    source = t.add(data=data[:-200])
+
+    def grow(command):
+        if command == "limactl" and len(replay.scans) >= 2:
+            os.truncate(source, source.stat().st_size + 1)
+
+    replay.before = grow
+    report = batch(replay, capsys)
+    assert report["reasons"] == {} and report["saved"] == 1
+    assert len(logs()[0]["pages"]) == 3
+
+
+@pytest.mark.parametrize("picture", [None, "good-old", "bad-new"])
+@pytest.mark.parametrize("seconds", [600, 1900])
+def test_run_card_long_video_appears_late(replay, capsys, picture, seconds):
+    t = replay.t
+    if picture == "good-old":
+        t.scores[t.picture(1).read_bytes()] = 0.1
+    elif picture == "bad-new":
+        broken_picture(t, "png", recent=True)
+    data = clip(bytes(500)).replace(struct.pack(">I", 12500), struct.pack(">I", seconds * 1000))
+    t.tools.rules[0] = ("-show_streams", PROBE_OUTPUT.replace("7.476009", str(seconds)))
+    t.times = list(range(64))
+    start = source = None
+
+    def grow(command):
+        nonlocal start, source
+        if replay.page != PLAYER:
+            return
+        if start is None:
+            start = t.now
+        age = t.now - start
+        if age >= 45 and source is None:
+            source = t.add(data=data[:100])
+        elif source and command == "limactl" and source.stat().st_size < len(data):
+            source.write_bytes(data if age >= 400 else data[: 100 + int(age)])
+
+    replay.before = grow
+    report = batch(replay, capsys)
+    if seconds == 600:
+        assert report["saved"] == 1 and logs()[0]["duration_s"] == 600
+    else:
+        assert report["skipped"] == 1 and report["reasons"] == {"possible_long": 1}
+        assert t.now - start < 120 and not logs()
+
+
+def test_run_card_save_time_excluded_from_idle(replay, capsys):
+    replay.t.add()
+    replay.t.scores[clip()] = [0.1] * 9 + [0.9] * 9
+
+    def slow(command):
+        if command == "ffprobe" and replay.t.now < 100:
+            replay.t.sleep(100)
+
+    replay.before = slow
+    assert batch(replay, capsys)["saved"] == 1
+    assert replay.t.now >= 150
+
+
+def test_run_gallery_late_and_assumed_month(replay, capsys):
+    replay.t.add()
+    page = replay.pages[0]
+    missing = gallery([(12, 270, 700, 255)])
+    replay.pages = [missing]
+    replay.month = "This month"
+
+    def load(command):
+        if command == "screencap -p" and replay.reads[LIST] == 2:
+            replay.pages[0] = page
+        if command == "screencap -p" and replay.reads[LIST] >= 4:
+            replay.month = ""
+        if command == "input tap 295 552":
+            assert replay.reads[LIST] == 4 + 3
+
+    replay.before = load
+    assert batch(replay, capsys)["saved"] == 1
+    [row] = rows()
+    assert row["card_date"] == "2029-01-01" and row["date_precision"] == "month_assumed"
+
+
+def six_cards():
+    cards = [
+        (12, 270, 684, 60),
+        (590, 270, 684, 80),
+        (12, 966, 684, 100),
+        (590, 966, 684, 120),
+        (12, 1662, 684, 140),
+        (590, 1662, 684, 160),
+    ]
+    return [gallery([(x, y - offset, h, v) for x, y, h, v in cards]) for offset in (0, 550, 1100)]
+
+
+def test_run_failure_reset(replay, capsys):
+    replay.pages = six_cards()
+
+    def play(action):
+        if action == "tap 295 1240":
+            replay.t.add()
+        elif action == BACK:
+            replay.t.links.clear()
+
+    replay.on_input = play
+    for success in ("saved", "already_saved"):
+        replay.page, replay.index = CHAT, 0
+        replay.inputs.clear()
+        report = batch(replay, capsys)
+        assert report["bottom"] and report[success] == 1 and report["failed"] == 5
+        assert replay.inputs.count("tap 295 1240") == int(success == "saved")
+
+
+@pytest.mark.parametrize("skip", [False, True])
+def test_run_stop_fifth_failure(replay, capsys, skip):
+    replay.pages = six_cards()
+
+    def notice(action):
+        replay.notice = "Expired" if skip and replay.inputs.count(BACK) == 2 else ""
+
+    replay.on_input = notice
+    report = batch(replay, capsys, code=1)
+    assert report["stop"] == "failures" and report["failed"] == 5
+    assert report["skipped"] == int(skip) and replay.inputs.count(BACK) == 4 + skip
+    assert replay.inputs[-1] == ("tap 873 836" if skip else "tap 295 836")
+
+
+@pytest.mark.parametrize("change", ["header", "offset", "sparse", "failed_swipe"])
+def test_run_gallery_guards(replay, capsys, change):
+    replay.t.add()
+    if change == "header":
+        paint(replay.pages[0], (0, 210, 160, 40, 237))
+    if change == "offset":
+        replay.pages = [gallery([(48, 270, 700, 65)])]
+    if change == "sparse":
+        page = gallery([(12, 270, 700, 65), (12, 1040, 700, 160)])
+        for left in range(18, 133, 12):
+            paint(page, (left, 1000, 4, 18, 150))
+        replay.pages = [page]
+        report = batch(replay, capsys)
+        assert report["seen"] == 2 and rows()[1]["card_date"] == "2024-01-01"
+        return
+    if change == "failed_swipe":
+
+        def fail(command):
+            if command.startswith("input swipe"):
+                raise OSError
+
+        replay.before = fail
+    assert not batch(replay, capsys, code=1)["bottom"]
+    assert replay.inputs == ROUTE + (["tap 295 552", BACK] if change == "failed_swipe" else [])
+
+
+def test_run_limits_default(replay, capsys):
+    replay.t.add()
+    assert batch(replay, capsys)["saved"] == 1
+    [row] = rows()
+    row.update(attempts=160, night_count=160)
+    BOOK.write_text(json.dumps(row) + "\n")
+    replay.page = CHAT
+    replay.inputs.clear()
+    assert batch(replay, capsys)["stop"] == "count"
+    assert not replay.inputs
+    replay.t.sleep(13 * 3600)
+    assert batch(replay, capsys)["already_saved"] == 1
+    assert replay.inputs == ROUTE + [SWIPE] * 3
+
+
+@pytest.mark.parametrize(
+    "case", ["invalid_offset", "unknown_clock", "language", "png", "ocr", "server", "version"]
+)
+def test_run_cli_and_screen_guard(replay, capsys, monkeypatch, case):
+    if case == "invalid_offset":
+        with pytest.raises(SystemExit) as exc:
+            main([*RUN[:-1], "2030-02-03T04:05:06+02:99"])
+        assert exc.value.code == 2 and not replay.inputs
+        return
+    if case == "server":
+        monkeypatch.setenv("ADB_SERVER_SOCKET", "tcp:remote:5037")
+
+    def problem(argv, **kw):
+        result = replay.run(argv, **kw)
+        if case == "png" and "screencap" in argv:
+            result.stdout = PNG[:16] + bytes(8)
+        if case == "version" and "package" in argv:
+            result.stdout = result.stdout.replace(b"3200", b"3201")
+        if case == "ocr" and "stdin" in argv:
+            replay.t.sleep(5.01)
+        if case == "language" and "stdin" in argv:
+            result.stderr = b"Failed loading language"
+        if case == "unknown_clock" and "time.time_ns()" in argv[-1]:
+            result.stdout = b"nan"
+        return result
+
+    monkeypatch.setattr(subprocess, "run", problem)
+    assert not batch(replay, capsys, code=1)["bottom"]
+    assert replay.inputs == (ROUTE if case == "unknown_clock" else [])
+
+
+def test_run_resume_failed_and_cache_loss(replay, capsys):
+    assert batch(replay, capsys)["failed"] == 1
+    replay.t.add()
+    replay.page = CHAT
+    assert batch(replay, capsys)["saved"] == 1
+    assert rows()[0]["attempts"] == 2
+    replay.page = CHAT
+    replay.t.links.clear()
+    assert batch(replay, capsys)["already_saved"] == 1
+    assert len(rows()) == len(logs()) == 1
+
+
+@pytest.mark.parametrize("seconds,budget", [(12.5, 180), (130, 320)])
+def test_run_card_timeout_with_progress(replay, capsys, seconds, budget):
+    t = replay.t
+    data = clip(bytes(1000)).replace(
+        struct.pack(">I", 12500), struct.pack(">I", int(seconds * 1000))
+    )
+    source = t.add(data=data[:-500])
+
+    def grow(command):
+        if replay.page == PLAYER and command == "limactl":
+            with source.open("ab") as stream:
+                stream.write(b"x")
+
+    replay.before = grow
+    events = {}
+    replay.on_input = lambda action: events.update({action: t.now})
+    assert batch(replay, capsys)["failed"] == 1
+    assert events[BACK] - events["tap 295 552"] == budget + 1 and not logs()
+
+
+def test_run_card_preload_hole(replay, capsys):
+    replay.t.add()
+    replay.t.add("other", clip(b"other")[:-2])
+    replay.t.scores[clip()] = 0.1
+
+    def hole(argv, **kw):
+        result = replay.run(argv, **kw)
+        if argv[-1] == "scan":
+            listing = json.loads(result.stdout)
+            for video in listing["videos"]:
+                if video["have"] < video["need"]:
+                    video["reason"] = "hole"
+            result.stdout = json.dumps(listing).encode()
+        return result
+
+    with patch.object(subprocess, "run", hole):
+        assert batch(replay, capsys)["failed"] == 1
+    assert replay.events.count("stamp") == 1 and rows()[0]["reason"] == "hole"
+
+
+def test_run_gallery_ambiguous_boundary(replay, capsys):
+    # Either stationary or advanced one repeated row. Neither edge supplies another anchor.
+    replay.pages = [gallery([(12, 260, 750, 60), (12, 1022, 750, 60)])]
+    replay.t.add()
+    report = batch(replay, capsys, code=1)
+    assert report["stop"] == "lost_overlap" and report["seen"] == 2
+    assert replay.inputs.count(SWIPE) == 1 and len(logs()) == 1
+
+
+@pytest.mark.parametrize("case", ["corrupt_sequence", "foreign_field", "orphan"])
+def test_run_resume_reject_invalid(replay, capsys, case):
+    replay.t.add()
+    assert batch(replay, capsys)["saved"] == 1
+    replay.page = CHAT
+    replay.inputs.clear()
+    [row] = rows()
+    if case == "corrupt_sequence":
+        row["occurrence"] = 2
+    if case == "foreign_field":
+        row["untrusted"] = "untrusted"
+    if case == "orphan":
+        Path("download/2024-01-01-video-0123456789.mp4").write_bytes(clip())
+    BOOK.write_text(json.dumps(row) + "\n")
+    assert batch(replay, capsys, code=1)["stop"] == "conflict"
+    assert not replay.inputs and rows() == [row]
+
+
+def test_run_proxy_bundle_conflict(replay, capsys):
+    name = redroid.downloader.suggest_filename("synthetic", description="2024-02-01 sample")
+    video = Path("download") / name
+    bundle = Path("process") / video.stem
+    video.parent.mkdir()
+    video.write_bytes(clip())
+    bundle.mkdir(parents=True)
+    for path in (video, bundle):
+        assert batch(replay, capsys, code=1)["stop"] == "conflict"
+        assert not replay.inputs
+        path.rename(path.name)
+    replay.t.add()
+    assert batch(replay, capsys)["bottom"]
+
+
+@pytest.mark.parametrize("case", ["private", "unrecognized", "normal_black"])
+def test_run_card_black_is_not_enough(replay, capsys, case):
+    if case == "normal_black":
+        replay.background = 0
+    else:
+        replay.notice = "Private video" if case == "private" else "This notice is unknown"
+    if case == "private":
+        replay.t.add(data=clip()[:-1])
+    report = batch(replay, capsys, code=int(case == "unrecognized"))
+    assert report["skipped"] == 0 and report["failed"] == 1
+    if case == "unrecognized":
+        assert report["stop"] == "unknown_notice" and replay.reads[PLAYER] == 1
+    assert replay.inputs.count(BACK) == int(case != "unrecognized")
+
+
+def test_run_linked_capture(replay, capsys):
+    replay.t.add()
+    real = Path("storage")
+    real.mkdir(mode=0o700)
+    BOOK.parent.symlink_to(real, target_is_directory=True)
+    with redroid.writer(real):
+        assert invoke(capsys, 1)["reason"] == "busy"
+    assert invoke(capsys)["status"] == "saved"
+    assert len(list(real.glob("redroid-*.jsonl"))) == 1
+    assert batch(replay, capsys, code=1)["stop"] == "unsafe_path"
+    assert not replay.inputs
+
+
+def test_run_single_without_fcntl(tablet, capsys, monkeypatch):
+    tablet.add()
+    monkeypatch.setitem(sys.modules, "fcntl", None)
+    assert invoke(capsys)["status"] == "saved"
+
+
+@pytest.mark.parametrize("error", [errno.ENOTSUP, errno.EOPNOTSUPP, errno.EAGAIN, errno.EIO])
+def test_run_flock(replay, capsys, error):
+    replay.t.add()
+    reason = "busy" if error == errno.EAGAIN else "tool_error"
+    with patch("fcntl.flock", side_effect=OSError(error, "secret")):
+        assert batch(replay, capsys, code=1)["stop"] == reason and not replay.inputs
+        if error in (errno.ENOTSUP, errno.EOPNOTSUPP):
+            assert invoke(capsys)["status"] == "saved"
+        else:
+            assert invoke(capsys, 1)["reason"] == reason
+
+
+def test_run_restore_moved_file(replay, capsys):
+    replay.t.add()
+    assert batch(replay, capsys)["saved"] == 1
+    [video] = Path("download").glob("*.mp4")
+    moved = video.rename("moved.mp4")
+    prior = BOOK.read_bytes()
+    replay.page = CHAT
+    replay.inputs.clear()
+    report = batch(replay, capsys, code=1)
+    assert report["stop"] == "conflict" and report["seen"] == 0
+    assert report["items"] == [{"card": 1, "month": "2024-02", "reason": "conflict"}]
+    assert replay.inputs == ROUTE and BOOK.read_bytes() == prior
+    moved.rename(video)
+    replay.page = CHAT
+    assert batch(replay, capsys)["already_saved"] == 1
+    assert replay.inputs == ROUTE * 2 + [SWIPE] * 3
+
+
+@pytest.mark.parametrize("same_video", [True, False])
+def test_run_group_grew(replay, capsys, same_video):
+    t = replay.t
+    source = t.add()
+    assert batch(replay, capsys)["saved"] == 1
+    replay.pages = [gallery([(12, 270, 700, 60), (590, 270, 700, 65)])]
+
+    def play(action):
+        if replay.page == PLAYER:
+            source.write_bytes(clip() if same_video or action == "tap 873 552" else clip(b"new"))
+
+    replay.on_input = play
+    for first in (True, False):
+        replay.page = CHAT
+        replay.inputs.clear()
+        report = batch(replay, capsys)
+        assert report["bottom"] and report["already_saved"] == 2
+        expected = [(1, "group_grew"), (2, "group_grew")]
+        if first:
+            expected.append((2, "first_already_saved"))
+        assert report["reasons"] == Counter(reason for _, reason in expected)
+        assert report["items"] == [
+            dict(card=card, month="2024-02", reason=reason) for card, reason in expected
+        ]
+        assert [row["review"] for row in rows()] == ["group_grew"] * 2
+        assert replay.inputs == ROUTE + (["tap 873 552", BACK] if first else []) + [SWIPE] * 3
+        assert len(logs()) == 1
+
+
+@pytest.mark.parametrize("case", ["new", "complete", "partial"])
+def test_run_group_takeover(replay, capsys, case):
+    source = replay.t.add()
+    pair = gallery([(12, 270, 700, 60), (590, 270, 700, 65)])
+    if case != "new":
+        replay.pages = [pair]
+    complete = case == "complete"
+
+    def take(action):
+        if action == BACK and replay.inputs.count(BACK) == (2 if complete else 1):
+            replay.page = CHAT
+            replay.pages = [pair]
+        if replay.page == PLAYER:
+            if case == "new":
+                other = replay.inputs.count(ROUTE[0]) == 2 and action == "tap 295 552"
+            else:
+                other = action == "tap 873 552"
+            source.write_bytes(clip(b"other") if other else clip())
+
+    replay.on_input = take
+    report = batch(replay, capsys)
+    assert report["bottom"] and report["saved"] == (1 if case == "new" else 2)
+    right = ["tap 873 552", BACK]
+    resumed = right + ROUTE if complete else ROUTE + right
+    assert replay.inputs == ROUTE + ["tap 295 552", BACK] + resumed + [SWIPE] * 3
+    assert report["reasons"].get("group_grew", 0) == (0 if complete else 2)
+    assert [r["review"] for r in rows()] == ([None] * 2 if complete else ["group_grew"] * 2)
+    if complete:
+        assert not report["items"] and not report["reasons"]
+
+
+def test_run_nontransitive_covers(replay, capsys):
+    replay.t.add()
+    replay.pages = [gallery([(12, 270, 700, 80)])]
+    assert batch(replay, capsys)["saved"] == 1
+    replay.page = CHAT
+    replay.pages = [gallery([(12, 270, 700, 60), (590, 270, 700, 70), (12, 982, 700, 80)])]
+    assert batch(replay, capsys, code=1)["stop"] == "duplicate"
+    assert [r["occurrence"] for r in rows()] == [1, 1]
+    replay.page = CHAT
+    replay.pages = [gallery([(12, 270, 700, 80)])]
+    assert batch(replay, capsys)["already_saved"] == 1
+
+
+def test_run_stale_tap(replay, capsys):
+    def stall(command):
+        if command == "limactl" and replay.page == LIST:
+            replay.t.sleep(5.01)
+
+    replay.before = stall
+    assert batch(replay, capsys, code=1)["stop"] == "stale_screen"
+    assert replay.events == ROUTE + ["stamp"]
+
+
+def test_run_vm_stamp(replay, capsys):
+    t = replay.t
+    t.add()
+    stamp(t.picture(1), OPENED + 2)
+    recent = stamp(t.picture(2), OPENED + 3)
+    t.scores[recent] = 0.1
+    assert batch(replay, capsys)["saved"] == 1
+    assert t.decoded == [recent]
+
+
+def test_run_other_chat(replay, capsys):
+    def switch(action):
+        if replay.page == PLAYER:
+            replay.page, replay.problem = CHAT, "wrong"
+
+    replay.on_input = switch
+    assert batch(replay, capsys, code=1)["stop"] == "title"
+    assert replay.t.now < 30 and replay.inputs == ROUTE + ["tap 295 552"]
+
+
+@pytest.mark.parametrize("volume", ["capture", "process", "download"])
+def test_run_output_volume(replay, capsys, monkeypatch, volume):
+    for name in ("capture", "process", "download"):
+        Path(name).mkdir(mode=0o700)
+
+    def space(path):
+        return SimpleNamespace(free=replay.free - (path == Path(volume).absolute()))
+
+    monkeypatch.setattr(shutil, "disk_usage", space)
+    assert batch(replay, capsys, code=1)["stop"] == "mac_space"
+    assert not replay.inputs
+
+
+def test_run_clipped_mismatch(replay, capsys):
+    replay.t.add()
+    replay.pages = [
+        gallery([(12, 270 - dy, 700, 60), (12, 1100 - dy, 800, shade)])
+        for dy, shade in [(0, 100), (550, 170)]
+    ]
+    assert batch(replay, capsys, code=1)["stop"] == "lost_overlap"
+    assert replay.inputs == ROUTE + ["tap 295 552", BACK, SWIPE]
+
+
+def test_run_cut_top_item(replay, capsys):
+    replay.pages = [gallery([(12, 230, 700, 60)])]
+    report = batch(replay, capsys, code=1)
+    assert report["items"] == [dict(card=1, month="2024-02", reason="cut_top")]
+    assert not report["seen"] and replay.inputs == ROUTE
+
+
+@pytest.mark.parametrize(
+    "dy,top,height,stop",
+    [(700, 990, 800, "lost_overlap"), (620, 860, 940, "cut_top"), (690, 935, 880, "lost_overlap")],
+)
+def test_run_swipe_overlap(replay, capsys, dy, top, height, stop):
+    replay.t.add()
+    cards = [(12, 270, 700, 60), (590, top, height, 120)]
+    taps = ["tap 295 552", BACK]
+    if height == 940:
+        cards.extend([(590, 270, 570, 90), (12, 982, 700, 150)])
+        taps.extend(["tap 873 487", BACK])
+    replay.pages = [gallery([(x, y - offset, h, v) for x, y, h, v in cards]) for offset in (0, dy)]
+    report = batch(replay, capsys, code=1)
+    assert report["stop"] == stop and not report["bottom"]
+    assert replay.inputs == ROUTE + taps + [SWIPE]
+
+
+def test_run_cut_top_other_column(replay, capsys, monkeypatch):
+    replay.t.add()
+    replay.pages.append(gallery([(590, 270 - 550, 700, 65)]))
+    shift = redroid_run.Gallery.shift_to
+
+    def align(layout, new, *, swiped=False):
+        # Isolate the walker's column check; alignment normally rejects this move first.
+        if swiped and not layout.origin:
+            return 550, []
+        return shift(layout, new, swiped=swiped)
+
+    monkeypatch.setattr(redroid_run.Gallery, "shift_to", align)
+    assert batch(replay, capsys, code=1)["stop"] == "cut_top"
+    assert replay.inputs == ROUTE + ["tap 295 552", BACK, SWIPE]
+
+
+def month_page(cards, labels, offset):
+    page = gallery([(x, y - offset, h, shade) for x, y, h, shade in cards])
+    paint(page, (17, 223, 115, 18, 237))
+    headings = [(223, 129)]
+    for shade, y in enumerate(labels, 130):
+        y -= offset
+        if y <= 223:
+            headings = [(223, shade)]
+        else:
+            if len(headings) == 1:
+                headings[0] = (min(223, y - 56), headings[0][1])
+            headings.append((y, shade))
+    for y, shade in headings:
+        top = max(195, y)
+        paint(page, (17, top, 115, min(y + 20, 1780) - top, shade))
+    return page
+
+
+def month_ocr(replay, bad):
+    read = replay.read
+    readings = []
+
+    def ocr(pgm):
+        if not pgm.startswith((b"P5\n170 ", b"P5\n171 ")):
+            return read(pgm)
+        pixels = pgm.split(b"\n", 3)[-1]
+        shades = [shade for shade in range(129, 133) if shade in pixels]
+        if len(shades) == 1 and pixels.count(shades[0]) == 115 * 20:
+            value = f"2024-0{133 - shades[0]}"
+        else:
+            value = bad
+        readings.append((replay.index, value))
+        return value
+
+    replay.read = ocr
+    return readings
+
+
+@pytest.mark.parametrize("y", range(223, 281))
+def test_run_month_push(replay, y):
+    replay.page = LIST
+    replay.pages = [month_page([(12, y + 40, 700, 60)], [y], 0)]
+    readings = month_ocr(replay, "garbage" if y % 2 else "2023-11")
+    screen = redroid_run.Screen(SimpleNamespace(serial="fake", run_month="2024-04-01"))
+    layout, months = screen.gallery()
+    assert readings == [(0, "2024-03")] and months == ["2024-03-01"]
+    assert not layout.labels
+
+
+@pytest.mark.parametrize("top,pinned", [(250, 223), (233, 204)])
+def test_run_month_dark_clipped_cover(replay, top, pinned):
+    replay.page = LIST
+    page = gallery([(12, 100, 700, 60)])
+    paint(page, (17, 223, 115, 18, 237), (17, pinned, 115, 20, 129), (12, top, 560, 254 - top, 60))
+    replay.pages = [page]
+    readings = month_ocr(replay, "garbage")
+    screen = redroid_run.Screen(SimpleNamespace(serial="fake", run_month="2024-04-01"))
+    layout, months = screen.gallery()
+    assert layout.fixed == pinned and not layout.cards[0].complete
+    assert readings == [(0, "2024-04")] and months == ["2024-04-01"]
+
+
+def test_run_month_missing_pinned(replay, capsys):
+    page = gallery([(12, 360, 700, 60)], [320])
+    paint(page, (17, 223, 115, 18, 237))
+    replay.pages = [page]
+    assert batch(replay, capsys, code=1)["stop"] == "month"
+    assert replay.inputs == ROUTE and not BOOK.exists()
+
+
+@pytest.mark.parametrize("cut", [0, 1, 10, 19])
+def test_run_month_edges(replay, capsys, cut):
+    replay.t.add()
+    labels = [1000, 1760 + cut, 2540]
+    cards = [(12, y, 700, 60 + 30 * i) for i, y in enumerate([270, 1040, 1820, 2580])]
+    replay.pages = [
+        month_page(cards, labels, offset) for offset in (0, 430, 746 + cut, 1200, 1526, 1900)
+    ]
+    if cut == 1:
+        paint(replay.pages[0], (17, 1770, 115, 1, 237))
+    bad = "garbage" if cut % 2 else "2023-11"
+    readings = month_ocr(replay, bad)
+    assert batch(replay, capsys)["bottom"]
+    assert (0, "2024-02") not in readings and all(m != bad for _, m in readings)
+    assert [r["card_date"] for r in rows()] == [f"2024-0{m}-01" for m in (4, 3, 2, 1)]
+
+
+def test_run_month_empty_section(replay, capsys):
+    replay.t.add()
+    cards = [(12, 270, 560, 60), (12, 920, 700, 90), (12, 1680, 690, 150)]
+    replay.pages = [month_page(cards, [880, 1640], dy) for dy in (0, 600)]
+    month_ocr(replay, "garbage")
+    read = replay.read
+
+    def obscure(pgm):
+        value = read(pgm)
+        return "" if replay.index and value == "2024-04" else value
+
+    replay.read = obscure
+    assert batch(replay, capsys)["bottom"]
+    assert [r["card_date"] for r in rows()] == ["2024-04-01", "2024-03-01", "2024-02-01"]
+
+
+@pytest.mark.parametrize("left_height,right_height", [(700, 800), (800, 700)])
+def test_run_month_assumed_overlap(replay, capsys, left_height, right_height):
+    replay.t.add()
+    cards = [
+        (12, 270, 700, 60),
+        (12, 1040, left_height, 90),
+        (590, 1040, right_height, 150),
+    ]
+    replay.pages = [
+        gallery([(x, y - dy, h, v) for x, y, h, v in cards], [1000 - dy]) for dy in (0, 550)
+    ]
+    replay.inline = ""
+
+    def clarify(action):
+        if action == SWIPE:
+            replay.inline = "2024-01"
+
+    replay.on_input = clarify
+    assert batch(replay, capsys)["bottom"]
+    january = ("2024-01-01", "month")
+    left = ("2024-02-01", "month_assumed") if left_height == 700 else january
+    dates = [(r["card_date"], r["date_precision"]) for r in rows()]
+    assert dates == [("2024-02-01", "month"), left, january]
+
+
+@pytest.mark.parametrize("clear", ["2024-01", "2024-02"])
+def test_run_month_clear_before_tap(replay, capsys, clear):
+    replay.t.add()
+    replay.pages = [gallery([(12, 270, 700, 60), (12, 1040, 700, 120)], [1000])]
+    replay.inline = ""
+
+    def clarify(command):
+        if command == "screencap -p" and replay.inputs[-1:] == [BACK] and replay.reads[LIST] >= 9:
+            replay.inline = clear
+
+    replay.before = clarify
+    assert batch(replay, capsys)["bottom"]
+    first, second = rows()
+    assert first["card_date"] == "2024-02-01"
+    assert (second["card_date"], second["date_precision"]) == (clear + "-01", "month")
+    if clear == "2024-01":
+        replay.page, replay.inline = CHAT, ""
+        replay.inputs.clear()
+        replay.reads.clear()
+
+        def again(command):
+            if command == "screencap -p" and replay.reads[LIST] == 3:
+                replay.inline = clear
+
+        replay.before = again
+        assert batch(replay, capsys)["already_saved"] == 2
+        assert replay.inputs == ROUTE + [SWIPE] * 3 and rows() == [first, second]
+
+
+@pytest.fixture
+def run_guide():
+    root = Path(__file__).resolve().parents[1]
+    guide = root / "docs/redroid-m5.md"
+    if not guide.exists() and (root / "PKG-INFO").is_file() and not (root / ".git").exists():
+        pytest.skip("The source distribution omits docs/redroid-m5.md")
+    return guide.read_text(encoding="utf-8").split("\n## 10.", 1)[1]
+
+
+def test_run_month_review_guide(run_guide):
+    fields = ("date_precision", "month_assumed", "first_already_saved")
+    assert any(all(field in line for field in fields) for line in run_guide.splitlines())
+
+
+def test_run_timeout_guide(run_guide):
+    terms = ("`timeout`", "限时", "下次运行", "重试")
+    assert any(all(term in line for term in terms) for line in run_guide.splitlines())
+
+
+@pytest.mark.parametrize(
+    "reason,terms",
+    [
+        ("conflict", ("downloads/", "processed/", ".mp4", "同名目录", "一起移走")),
+        (
+            "unsupported",
+            ("哪张原图", "微信自行管理缓存", "第 9 节", "redroid-save", "size", "hole", "no_match"),
+        ),
+    ],
+)
+def test_run_recovery_guide(run_guide, reason, terms):
+    row = next(line for line in run_guide.splitlines() if line.startswith(f"| `{reason}` |"))
+    assert all(term in row for term in terms)
+
+
+def test_run_month_review_on_resume(replay, capsys):
+    replay.t.add()
+    replay.pages = [gallery([(12, 270, 700, 60), (12, 1040, 700, 120)], [1000])]
+    replay.inline = ""
+    assert batch(replay, capsys)["bottom"]
+    assert rows()[1]["date_precision"] == "month_assumed"
+    replay.page, replay.inline = CHAT, "2024-01"
+    replay.inputs.clear()
+    report = batch(replay, capsys)
+    assert report["items"] == [dict(card=2, month="2024-01", reason="first_already_saved")]
+    assert replay.inputs.count(BACK) == 1 and len(rows()) == 3
+    assert rows()[2]["sha256"] == rows()[1]["sha256"]
+
+
+def test_run_month_overlap_before_last(replay, capsys):
+    replay.t.add()
+    cards = [(12, 270, 700, 60), (12, 1040, 800, 90)]
+    replay.pages = [
+        gallery([(x, y - dy, h, v) for x, y, h, v in cards], [1000 - dy]) for dy in (0, 550)
+    ]
+
+    first = True
+
+    def obscure(command):
+        nonlocal first
+        if replay.index and command == "screencap -p":
+            replay.inline = "2023-11" if first else ""
+            first = False
+
+    replay.before = obscure
+    assert batch(replay, capsys)["bottom"]
+    assert rows()[1]["card_date"] == "2024-01-01"
+    assert rows()[1]["date_precision"] == "month_assumed"
+
+
+@pytest.mark.parametrize("fixed", [True, False])
+def test_run_month_conflicting_overlap(replay, capsys, fixed):
+    replay.t.add()
+    cards = [(12, 270, 700, 60), (12, 1040, 700, 90), (590, 1040, 800, 150)]
+    replay.pages = [
+        gallery([(x, y - dy, h, v) for x, y, h, v in cards], [] if fixed else [1000 - dy])
+        for dy in (0, 550)
+    ]
+
+    reads = []
+
+    def misread(action):
+        if action == SWIPE:
+            reads.append(replay.reads[LIST])
+            if fixed:
+                replay.month = "2023-12"
+            else:
+                replay.inline = "2023-12"
+        elif replay.page == PLAYER and reads:
+            reads.append(replay.reads[LIST])
+
+    replay.on_input = misread
+    assert batch(replay, capsys)["bottom"]
+    confirmed = "2024-02-01" if fixed else "2024-01-01"
+    assert [r["card_date"] for r in rows()] == ["2024-02-01", confirmed, confirmed]
+    assert rows()[-1]["date_precision"] == "month_assumed"
+    assert reads[1] - reads[0] == 6  # Three reads after the swipe and three before the tap.
+
+
+def test_run_month_conflict_above_clear_section(replay, capsys):
+    replay.t.add()
+    cards = [(12, 270, 700, 60), (12, 982, 750, 90), (12, 1810, 700, 150)]
+    replay.pages = [
+        gallery([(x, y - dy, h, v) for x, y, h, v in cards], [1770 - dy]) for dy in (0, 550, 1000)
+    ]
+
+    def misread(action):
+        if action == SWIPE:
+            replay.month = "2023-12"
+
+    replay.on_input = misread
+    assert batch(replay, capsys)["bottom"]
+    assert [r["card_date"] for r in rows()] == ["2024-02-01"] * 2 + ["2024-01-01"]
+    assert rows()[-1]["date_precision"] == "month"
+
+
+@pytest.mark.parametrize("label", ["2024-02.", "2024-021"])
+def test_run_month_first_before_clear_section(replay, capsys, label):
+    replay.t.add()
+    replay.pages = [gallery([(12, 270, 700, 60), (12, 1040, 700, 120)], [1000])]
+    replay.month = label
+    if label == "2024-021":
+        assert batch(replay, capsys, code=1)["stop"] == "month"
+        assert replay.reads[LIST] == 3 and replay.inputs == ROUTE and not BOOK.exists()
+    else:
+        assert batch(replay, capsys)["bottom"]
+        assert [r["card_date"] for r in rows()] == ["2024-02-01", "2024-01-01"]
+        assert all(r["date_precision"] == "month" for r in rows())
+
+
+@pytest.mark.parametrize("bad", ["9096-11", "2096-11"])
+def test_run_month_future_first(replay, capsys, bad):
+    replay.month = bad
+    assert batch(replay, capsys, code=1)["stop"] == "month"
+    assert replay.reads[LIST] == 3
+    assert replay.inputs == ROUTE and not BOOK.exists()
+
+
+@pytest.mark.parametrize("clear", [True, False])
+def test_run_month_out_of_order(replay, capsys, clear):
+    replay.pages = [gallery([(12, 270, 700, 60), (12, 1040, 700, 120)], [1000])]
+    replay.t.add()
+    replay.inline = "2024-03"
+
+    def correct(command):
+        if replay.reads[LIST] == 2 and command == "screencap -p" and clear:
+            replay.inline = "2024-01"
+
+    replay.before = correct
+    assert batch(replay, capsys)["bottom"]
+    assert rows()[1]["card_date"] == ("2024-01-01" if clear else "2024-02-01")
+    assert rows()[1]["date_precision"] == ("month" if clear else "month_assumed")
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "2024-1I",
+        "2024-13",
+        "9096-11",
+        "2096-11",
+        "2024-021",
+        "...",
+        "Last week",
+        "This mnth",
+        "This-wk",
+    ],
+)
+@pytest.mark.parametrize("fixed", [True, False])
+def test_run_month_ocr(replay, capsys, fixed, bad):
+    replay.t.add()
+    if fixed:
+        cards = [(12, 270, 700, 60), (12, 1100, 800, 120)]
+        replay.pages = [gallery([(x, y - dy, h, v) for x, y, h, v in cards]) for dy in (0, 550)]
+
+        def change(action):
+            if action == SWIPE:
+                replay.month = bad
+
+        replay.on_input = change
+    else:
+        replay.pages = [gallery([(12, 270, 700, 60), (12, 1040, 700, 120)], [1000])]
+        replay.inline = bad
+    if bad in ("Last week", "This mnth", "This-wk"):
+        assert batch(replay, capsys, code=1)["stop"] == "month"
+        assert replay.inputs == ROUTE + (["tap 295 552", BACK, SWIPE] if fixed else [])
+    else:
+        assert batch(replay, capsys)["bottom"]
+        assert [r["card_date"] for r in rows()] == ["2024-02-01", "2024-02-01"]
+        assert rows()[-1]["date_precision"] == "month_assumed"
+        assert replay.reads[LIST] >= 12
+
+
+@pytest.mark.parametrize("label", ["2024-02.", "  ( 2024-02 )  ", "“2024-02。”"])
+def test_run_month_punctuation_walk(replay, capsys, label):
+    replay.t.add()
+    cards = [(12, 270, 700, 60), (12, 1040, 800, 120)]
+    replay.pages = [
+        gallery([(x, y - dy, h, v) for x, y, h, v in cards], [1000 - dy]) for dy in (0, 550)
+    ]
+    replay.month, replay.inline = "2024-03", label
+    assert batch(replay, capsys)["bottom"]
+    assert [r["card_date"] for r in rows()] == ["2024-03-01", "2024-02-01"]
+    assert all(r["date_precision"] == "month" for r in rows())
+
+
+@pytest.mark.parametrize("label", ["This week", "This month"])
+def test_run_month_rollover(replay, capsys, label):
+    replay.month = label
+    replay.epoch = datetime(2029, 1, 31, 23, 59, 45).timestamp()
+    replay.t.add()
+    assert batch(replay, capsys)["bottom"]
+    assert rows()[0]["card_date"] == "2029-01-01"
+    replay.page = CHAT
+    assert batch(replay, capsys)["reasons"] == {"first_already_saved": 1}
+    assert [r["card_date"] for r in rows()] == ["2029-01-01", "2029-02-01"]
+
+
+def test_run_month_must_repeat(replay, capsys):
+    replay.t.add()
+
+    def misread(command):
+        if command == "screencap -p":
+            replay.month = "2024-01" if replay.reads[LIST] == 1 else "2024-02"
+
+    replay.before = misread
+    assert batch(replay, capsys)["bottom"]
+    assert rows()[0]["card_date"] == "2024-02-01"
+
+
+def test_run_month_single_clear_read(replay, capsys):
+    replay.t.add()
+
+    def obscure(command):
+        if command == "screencap -p" and replay.reads[LIST]:
+            replay.month = "2024-XX"
+
+    replay.before = obscure
+    assert batch(replay, capsys)["bottom"]
+    [row] = rows()
+    assert (row["card_date"], row["date_precision"]) == ("2024-02-01", "month_assumed")
+
+
+@pytest.mark.parametrize("arrive", ["open", "swipe", "during_wait"])
+def test_run_late_cover(replay, capsys, arrive):
+    replay.t.add()
+    cards = [(12, 270, 700, 60), (590, 270, 700, 90), (12, 1100, 800, 150)]
+    page = gallery(cards)
+    waiting = page.copy()
+    paint(waiting, (12, 1100, 560, 664, 255))
+    replay.pages = [waiting, gallery([(x, y - 550, h, v) for x, y, h, v in cards])]
+    taps = []
+
+    def load(command):
+        if arrive == "during_wait" and replay.t.now >= 9:
+            replay.pages[0] = page
+        if command.startswith("input tap") and replay.page == LIST:
+            taps.append(replay.t.now)
+            if arrive == "open":
+                replay.pages[0] = page
+
+    replay.before = load
+    report = batch(replay, capsys, "--min-pause", "0", "--max-pause", "0")
+    assert report["bottom"] and report["seen"] == 3
+    assert (10 <= taps[0] < 18) if arrive == "during_wait" else (18 <= taps[0] <= 20)
+    assert taps[1] - taps[0] < 50
+
+
+@pytest.mark.parametrize("arrive", [False, True])
+def test_run_plain_black(replay, capsys, arrive):
+    replay.t.add()
+    cards = [(12, 270, 700, 60), (590, 270, 700, 100), (12, 1000, 700, 140)]
+    page = gallery(cards)
+    plain = page.copy()
+    paint(plain, (590, 270, 560, 564, 0))
+    replay.pages = [plain]
+
+    def load(action):
+        if replay.page == PLAYER and arrive:
+            replay.pages[0] = page
+
+    replay.on_input = load
+    report = batch(replay, capsys, "--min-pause", "0", "--max-pause", "0")
+    assert report["bottom"] and report["seen"] == 3
+    assert replay.inputs.count(BACK) == 3 and 16 <= replay.reads[LIST] < 40
+
+
+@pytest.mark.parametrize("shade", [0, 255])
+def test_run_edge_strip(replay, capsys, shade):
+    replay.t.add()
+    cards = [(12, 270, 700, 60), (12, 1740, 700, 140)]
+    replay.pages = []
+    for dy in (0, 550, 900):
+        page = gallery([(x, y - dy, h, v) for x, y, h, v in cards])
+        paint(page, (12, 1740 - dy, 560, 40, shade))
+        replay.pages.append(page)
+    assert batch(replay, capsys)["seen"] == 2
+
+
+@pytest.mark.parametrize("case", ["single", "late", "mixed", "swipe"])
+def test_run_plain_screen(replay, capsys, case):
+    replay.t.add()
+    cards = [(12, 270, 700, 255)]
+    if case != "single":
+        cards.append((590, 270, 700, 255))
+    replay.pages = [gallery(cards)]
+    late = case in ("late", "mixed")
+    if case == "mixed":
+        paint(replay.pages[0], (590, 270, 560, 564, 0))
+    if case == "swipe":
+        replay.pages.append(gallery([(x, y - 550, h, v) for x, y, h, v in cards]))
+    taps = []
+    loaded = gallery([(12, 270, 700, 60), (590, 270, 700, 110)])
+
+    def load(command):
+        if late and replay.t.now >= 44:
+            replay.pages[0] = loaded
+        if replay.page == LIST and command.startswith("input tap"):
+            taps.append(replay.t.now)
+
+    replay.before = load
+    report = batch(replay, capsys, code=int(not late))
+    assert report["seen"] == len(taps) == len(cards)
+    assert 18 <= taps[0] <= 20
+    if late:
+        assert report["bottom"] and taps[1] > 44
+    else:
+        assert report["stop"] == "lost_overlap" and replay.inputs[-1:] == [SWIPE]
+
+
+@pytest.mark.parametrize("duration", [20, None])
+def test_run_plain_after_return(replay, capsys, duration):
+    replay.t.add()
+    loaded = gallery([(12, 270, 700, 60), (590, 270, 700, 110)])
+    replay.pages = [loaded]
+    plain = loaded.copy()
+    paint(plain, (590, 270, 560, 564, 255))
+    times = []
+
+    def change(command):
+        if command == "input keyevent BACK" and not times:
+            times.append(replay.t.now)
+            replay.pages[0] = plain
+        if times and duration and replay.t.now - times[0] >= duration:
+            replay.pages[0] = loaded
+        if command == "input tap 873 552":
+            times.append(replay.t.now)
+
+    replay.before = change
+    report = batch(replay, capsys, "--min-pause", "0", "--max-pause", "0")
+    assert report["bottom"] and report["seen"] == 2
+    assert 15 <= times[1] - times[0] < 20
+
+
+@pytest.mark.parametrize("new_cards,right", [(False, 110), (True, 110), (False, 65)])
+def test_run_cover_on_resume(replay, capsys, new_cards, right):
+    replay.t.add()
+
+    def unload(action):
+        if action == BACK:
+            paint(replay.pages[0], (590, 270, 560, 564, 255))
+
+    replay.on_input = unload
+    for shift in (0, 80 if new_cards else 0):
+        replay.page = CHAT
+        replay.inputs.clear()
+        replay.pages = [gallery([(12, 270, 700, 60 + shift), (590, 270, 700, right + shift)])]
+        assert batch(replay, capsys)["bottom"]
+    taps = ["tap 295 552", BACK, "tap 873 552", BACK] if new_cards else []
+    assert replay.inputs == ROUTE + taps + [SWIPE] * 3
+    assert len(rows()) == (4 if new_cards else 2)
+
+
+@pytest.mark.parametrize("swipe", [False, True], ids=["three-on-screen", "four-across-swipe"])
+@pytest.mark.parametrize("new_cards", [False, True], ids=["resume", "new"])
+def test_run_cover_across_readings(replay, capsys, swipe, new_cards):
+    replay.t.add()
+    cards = [(12, 270, 684, 40), (590, 270, 700, 60), (590, 982, 700, 100)]
+    if swipe:
+        cards.append((12, 966, 850, 80))
+    offsets = (0, 550) if swipe else (0,)
+
+    def unload(action):
+        if action == BACK and replay.inputs.count(BACK) == 1:
+            for page, offset in zip(replay.pages, offsets, strict=True):
+                paint(page, (590, 982 - offset, 560, 564, 255))
+
+    replay.on_input = unload
+    for shift in (0, 90 if new_cards else 0):
+        replay.page, replay.index = CHAT, 0
+        replay.inputs.clear()
+        replay.pages = [
+            gallery([(x, y - offset, h, v + shift) for x, y, h, v in cards]) for offset in offsets
+        ]
+        report = batch(replay, capsys)
+        assert report["bottom"] and report["seen"] == len(cards)
+    assert replay.inputs.count(BACK) == (len(cards) if new_cards else 0)
+    assert len(rows()) == len(cards) * (2 if new_cards else 1)
+
+
+def test_run_clipped_cover_not_reused():
+    before = redroid_run.geometry(gallery([(12, 270, 700, 60), (590, 1300, 700, 110)]))
+    clipped = before.cards[-1]
+    assert not clipped.complete and not clipped.plain
+    clipped.cover = [110] * 128  # Even a sample of the visible strip cannot identify the card.
+    page = gallery([(12, -280, 700, 60), (590, 750, 700, 255)])
+    paint(page, (590, 750, 560, 564, 110))
+    after = redroid_run.geometry(page)
+    before.shift_to(after, swiped=True)
+    whole = after.cards[-1]
+    assert whole.complete and whole.plain and whole.prior_cover is None
+
+
+def test_run_plain_before_tap(replay, capsys):
+    replay.t.add()
+    replay.pages = [gallery([(12, 270, 700, 60), (590, 270, 700, 110)])]
+
+    def unload(command):
+        if command == "screencap -p" and replay.reads[LIST] == 2:
+            paint(replay.pages[0], (12, 270, 560, 564, 255))
+
+    replay.before = unload
+    assert batch(replay, capsys)["bottom"]
+    assert replay.inputs[:5] == ROUTE + ["tap 295 552", BACK]
+
+
+@pytest.mark.parametrize("shades", [(0, 255), (60, 65), (60, 150)])
+def test_run_same_text_swapped(replay, capsys, shades):
+    replay.t.add()
+
+    def pair(left, right):
+        page = gallery([(12, 270, 700, left), (590, 270, 700, right)])
+        if 0 in shades:
+            paint(page, (12 if left == 0 else 590, 270, 560, 564, 0))
+        return page
+
+    def change(action):
+        if action == BACK:
+            replay.pages[0] = pair(*reversed(shades))
+
+    replay.pages = [pair(*shades)]
+    replay.on_input = change
+    assert batch(replay, capsys, code=1)["stop"] == "lost_overlap"
+    assert replay.inputs == ROUTE + ["tap 295 552", BACK]
+
+
+def test_run_plain_only_overlap(replay, capsys):
+    replay.t.add()
+    page = gallery([(12, 270, 560, 60), (12, 1400, 700, 255)])
+    replay.pages = [page, gallery([(12, 800, 700, 255)])]
+    assert batch(replay, capsys, code=1)["stop"] == "lost_overlap"
+    assert replay.inputs == ROUTE + ["tap 295 482", BACK, SWIPE]
+
+
+def test_run_plain_takeover(replay, capsys):
+    replay.t.add()
+    replay.pages = [gallery([(12, 270, 700, 60), (590, 270, 700, 255)])]
+
+    def return_to_chat(action):
+        if action == BACK and replay.inputs.count(BACK) == 1:
+            replay.page = CHAT
+
+    replay.on_input = return_to_chat
+    assert batch(replay, capsys)["seen"] == 2
+    assert replay.inputs.count(ROUTE[0]) == 2 and replay.reads[LIST] < 40

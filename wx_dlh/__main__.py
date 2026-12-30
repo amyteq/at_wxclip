@@ -22,6 +22,7 @@ from wx_dlh import (
     platforms,
     postprocess,
     redroid,
+    redroid_run,
 )
 from wx_dlh import decrypt as decrypt_module
 from wx_dlh import extract as extract_module
@@ -265,7 +266,8 @@ def build_parser(defaults: Settings | None = None) -> argparse.ArgumentParser:
     save.add_argument("--vm", type=redroid.target, default="redroid-m5-rebuild")
     save.add_argument("--tablet", type=redroid.target, default="redroid-wechat-galaxy")
     save.add_argument("--serial", type=redroid.serial, default="127.0.0.1:15557")
-    save.set_defaults(settings=defaults)
+    save.set_defaults(settings=defaults, recent_only=False)
+    redroid_run.add_parser(sub, defaults, save)
 
     proxy = sub.add_parser(
         "proxy",
@@ -1115,7 +1117,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         reconfigure(errors="replace")
 
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args, extra = parser.parse_known_args(argv)
+    if args.command == "redroid-run":
+        if extra or args.min_pause > args.max_pause:
+            parser.error("check redroid-run options and pause range")
+    elif extra:
+        parser.error("unrecognized arguments: " + " ".join(extra))
 
     if args.command is None:
         parser.print_help()
@@ -1129,6 +1136,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     commands = {
         "proxy": cmd_proxy,
         "redroid-save": redroid.command,
+        "redroid-run": redroid_run.command,
         "ca": cmd_ca,
         "download": cmd_download,
         "decrypt": cmd_decrypt,

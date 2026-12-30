@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import inspect
 import json
@@ -13,7 +14,7 @@ import struct
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from operator import mul, sub
@@ -355,7 +356,37 @@ def screenshot(args, path):
     path.write_bytes(png)
 
 
-def command(args):
+@contextmanager
+def writer(directory, *, single=False):
+    """Lock the directory inode. Replacing a journal must not release the lock."""
+    if directory.is_symlink() and not single:
+        raise Stop("unsafe_path")
+    try:
+        import fcntl
+    except ImportError:
+        if not single:
+            raise Stop("tool_error") from None
+        yield
+        return
+
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if single:
+        directory = directory.resolve(strict=True)
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Stop("busy") from None
+        except OSError as exc:
+            if not single or exc.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP):
+                raise
+        yield
+    finally:
+        os.close(fd)
+
+
+def save_result(args):
     result = dict(
         status="error",
         kind=None,
@@ -370,7 +401,10 @@ def command(args):
     # Serial CLI invocation. Restrict new files, including CaptureLog and OCR output.
     mask = os.umask(0o077)
     try:
-        with TemporaryDirectory() as temp:
+        with ExitStack() as stack:
+            if not hasattr(args, "before_publish"):
+                stack.enter_context(writer(args.settings.capture_dir, single=True))
+            temp = stack.enter_context(TemporaryDirectory())
             saved = _save(args, Path(temp))
         result.update(saved)
         code = 0
@@ -386,6 +420,11 @@ def command(args):
         result["reason"] = "tool_error"
     finally:
         os.umask(mask)
+    return code, result
+
+
+def command(args):
+    code, result = save_result(args)
     print(json.dumps(result, allow_nan=False))
     return code
 
@@ -730,6 +769,10 @@ def publish(args, selected, *, video):
         sha256=digest,
         duration_s=selected[0].info.duration if video else None,
     )
+    if hasattr(args, "before_publish"):
+        args.before_publish()
+        if video and row["duration_s"] > args.max_seconds:
+            raise Stop("too_long", kind, duration_s=row["duration_s"])
     row["name"] = filename(row)
     previous = None
     for old in records(settings.capture_dir):
@@ -756,6 +799,8 @@ def publish(args, selected, *, video):
     log = CaptureLog(settings.capture_dir, name="redroid")
     if log.path.is_symlink():
         raise Stop("unsafe_path")
+    if hasattr(args, "before_publish"):
+        args.before_publish()
     if os.path.lexists(path):
         raise Stop("conflict")
     staged.rename(path)
@@ -1061,7 +1106,7 @@ def observe(args, temp):
     return listing, screens, count, pages, suspect
 
 
-def decode_image(source, png):
+def decode_image(source, png, *, run=text_run):
     raw = source.read_bytes()
     codec = []
     if raw.startswith(b"wxgf"):
@@ -1086,7 +1131,7 @@ def decode_image(source, png):
             "1",
             str(png),
         ],
-        run=text_run,
+        run=run,
         timeout=45,
     )
     if not png.is_file() or not png.stat().st_size:
@@ -1094,6 +1139,13 @@ def decode_image(source, png):
 
 
 def picture_candidates(args, items, directory, *, strict):
+    batch = hasattr(args, "before_publish")
+
+    def run(argv, **kwargs):
+        if (result := text_run(argv, **kwargs)).returncode and batch:
+            raise Stop("unsupported", "pictures")
+        return result
+
     pictures = []
     error = None
     for item in sorted(items, key=lambda p: p["token"]):
@@ -1101,9 +1153,16 @@ def picture_candidates(args, items, directory, *, strict):
         digest = receive(args, item, raw)
         png = raw.with_suffix(".png")
         try:
-            decode_image(raw, png)
-            pictures.append(Candidate(media.probe(png, run=text_run), digest))
+            decode_image(raw, png, run=run)
+            info = media.probe(png, run=run)
+            if batch:
+                _detail_filters(info)
+            pictures.append(Candidate(info, digest))
         except (Stop, media.MediaError) as exc:
+            if batch and isinstance(exc, Stop) and exc.reason == "unsupported":
+                exc.kind = "pictures"
+                if error:  # A later bad picture must not mask a tool failure.
+                    continue
             if strict:
                 raise
             error = exc
@@ -1182,7 +1241,8 @@ def picture_rounds(args, items, stack, *, strict):
     directory = staging(stack, args.settings.process_dir) if items else None
     pictures, error = picture_candidates(args, recent, directory, strict=strict)
     yield pictures, error
-    if older:
+    # A run opened this post itself, so it asks for the slow comparison only when needed.
+    if older and not args.recent_only:
         extra, error = picture_candidates(args, older, directory, strict=strict)
         # Replay the whole comparison in the same token order as an unfiltered scan.
         yield sorted(pictures + extra, key=lambda c: c.info.path), error
@@ -1211,7 +1271,14 @@ def _save(args, temp):
 
         videos, partial = video_candidates(args, listing["videos"], stack)
         for pictures, error in rounds:
-            winner, moments = match_screens(pool, screens, pictures, videos, unread_bar, error)
+            try:
+                winner, moments = match_screens(pool, screens, pictures, videos, unread_bar, error)
+            except Stop as exc:
+                # A run retries the listed video instead of blaming an unreadable picture.
+                if exc is not error or not listing["videos"] or not hasattr(args, "before_publish"):
+                    raise
+                winner = None
+                break
             if winner in videos:
                 if follows_clock(screens, moments, winner.info.duration):
                     return publish(args, [winner], video=True)
