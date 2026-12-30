@@ -1684,17 +1684,38 @@ def finished(dash, key):
 
 
 @pytest.mark.parametrize("change", ["missing", "invalid", "removed", "different", "video"])
-def test_panel_workflow_stale(dashboard, panel_config, tmp_path, change):
+def test_panel_workflow_stale(dashboard, panel_config, tmp_path, monkeypatch, change):
+    from tests.test_workflow import observed_workers, waiting
+
     [video] = clips(dashboard, "clip.mp4")
-    events = recorder(panel_config, tmp_path, "one")
+    events = recorder(panel_config, tmp_path, "one", auto=change == "invalid")
     original = panel_config.read_text()
     [key] = ids(dashboard)
-    with workflow._lock(panel_config.with_suffix("")):
+    root = panel_config.with_suffix("")
+    if change == "invalid":
+        [other] = clips(dashboard, "other.mp4")
+        monkeypatch.setattr(workflow, "_wake", lambda: None)
+        for path in video, other:
+            workflow.notify_saved(path, settings=dashboard.settings)
+        tickets = {p: p.read_bytes() for p in root.glob("queue/*.json")}
+        assert len(tickets) == 2
+    with observed_workers(tmp_path, monkeypatch) as children, workflow._lock(root):
         assert submit(dashboard, [key])[0] == 202
+        if os.name == "posix":
+            until(lambda: waiting(root, children))
+        assert progress(dashboard, key)["manual"] == "pending"
         if change == "missing":
             panel_config.unlink()
         elif change == "invalid":
             panel_config.write_text("bad")
+            state = api(dashboard)
+            assert state["workflow_error"] == "流水线配置不可用，请检查 workflows.toml"
+            assert "pipelines" not in state
+            assert {row["name"] for row in state["downloads"]} == {video.name, other.name}
+            assert all("video_id" not in row for row in state["downloads"])
+            assert offline_get(dashboard, PROGRESS + key)[0] == 409
+            assert {p: p.read_bytes() for p in root.glob("queue/*.json")} == tickets
+            assert not list(root.glob("batches/*.log"))
         elif change == "removed":
             panel_config.write_text(OTHER)
         elif change == "different":
@@ -1705,10 +1726,20 @@ def test_panel_workflow_stale(dashboard, panel_config, tmp_path, change):
             submit(dashboard, [key], pipeline="other" if change == "removed" else "local")[0] == 409
         )
     # Leave the change in place until the independent child has rejected this version.
-    folder = panel_config.with_suffix("") / "panel"
+    folder = root / "panel"
     until(lambda: any('"failed"' in p.read_text() for p in folder.glob("*.json")))
+    if change == "invalid":
+        assert len(list(folder.glob("*.json"))) == 1
+        assert {p: p.read_bytes() for p in root.glob("queue/*.json")} == tickets
+        assert not list(root.glob("batches/*.log"))
+        assert workflow.drain() == 1 and (root / "batches/blocked.log").exists()
     panel_config.write_text(original)
-    [fresh] = ids(dashboard)
+    refreshed = {row["name"]: row["video_id"] for row in api(dashboard)["downloads"]}
+    fresh = refreshed[video.name]
+    if change == "invalid":
+        assert progress(dashboard, refreshed[other.name]) == dict(
+            status="new", steps=[], manual=None
+        )
     assert progress(dashboard, fresh)["manual"] == "failed"
     assert not events.exists()
     assert main(["workflow", "local", str(video)]) == 0
@@ -2167,6 +2198,48 @@ def test_panel_workflow_exit_during_cli(dashboard, panel_config, tmp_path, monke
     record = progress(dashboard, x)
     assert record["status"] == "success" and record["manual"] == "blocked"
     assert events.read_text().splitlines() == ["a.mp4 one", "b.mp4 one"]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="trace flock")
+def test_panel_workflow_manual_with_waiter(dashboard, panel_config, tmp_path, monkeypatch):
+    from tests.test_workflow import blocking, finish, observed_workers, process, waiting
+
+    automatic, manual, panel = clips(dashboard, "a.mp4", "b.mp4", "c.mp4")
+    blocking(panel_config, tmp_path)
+    root = panel_config.with_suffix("")
+    keys = {row["name"]: row["video_id"] for row in api(dashboard)["downloads"]}
+    key = keys[panel.name]
+    events = tmp_path / "events"
+    with observed_workers(tmp_path, monkeypatch) as children:
+        with workflow._lock(root):
+            workflow.notify_saved(automatic, settings=dashboard.settings)
+            [worker] = children
+            until(lambda: waiting(root, children) == {worker.pid})
+            cli = process("-m", "wx_dlh", "workflow", "local", manual)
+            assert submit(dashboard, [key])[0] == 202
+            _, _, request = children
+            until(lambda: waiting(root, children) == {worker.pid, cli.pid, request.pid})
+            assert progress(dashboard, key)["manual"] == "pending"
+            assert submit(dashboard, [key])[0] == 409
+            assert not events.exists()
+        until((tmp_path / "ready").exists)
+        assert len(events.read_text().splitlines()) == 1
+        (tmp_path / "release").touch()
+        assert "success=1" in finish(cli)
+        assert worker.wait(timeout=10) == request.wait(timeout=10) == 0
+        assert all((root / f"{child.pid}.acquired").exists() for child in children)
+    assert all(progress(dashboard, k)["status"] == "success" for k in keys.values())
+    assert progress(dashboard, key)["manual"] is None
+    assert not list(root.glob("queue/*.json"))
+    lines = events.read_text().splitlines()
+    order = [line.split()[0] for line in lines[::4]]
+    assert sorted(order) == sorted(keys)
+    assert lines == [
+        f"{name} {step} {action}"
+        for name in order
+        for step in ("a", "b")
+        for action in ("start", "end")
+    ]
 
 
 @pytest.mark.parametrize("first", ["panel", "cli"])

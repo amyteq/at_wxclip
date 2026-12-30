@@ -5,11 +5,13 @@ import io
 import json
 import os
 import random
+import runpy
 import shutil
 import signal
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from email.message import Message
 from pathlib import Path
 from threading import Event
@@ -189,8 +191,13 @@ def test_preview_unreadable_state(config, video, tmp_path, capsys):
 
 
 @pytest.mark.parametrize("flags", [("--dry-run",), ()], ids=["preview", "manual"])
-def test_closed_output(config, video, flags):
+@pytest.mark.parametrize("existing", [False, True])
+def test_closed_output(config, video, flags, existing, monkeypatch, capsys):
     config.write_text(command(sys.executable, "-V"))
+    log = config.with_suffix("") / "batches/blocked.log"
+    if existing:
+        log.parent.mkdir(parents=True)
+        log.write_bytes(b"previous")
     reader, writer = os.pipe()
     os.close(reader)
     with os.fdopen(writer, "wb") as output:
@@ -202,8 +209,17 @@ def test_closed_output(config, video, flags):
             timeout=10,
         )
     assert result.returncode == 2
-    assert not (config.with_suffix("") / "batches/blocked.log").exists()
+    assert log.read_bytes() == b"previous" if existing else not log.exists()
     assert result.stderr.strip() == f"workflow: {os.strerror(errno.EPIPE)}"
+
+    def disconnected(text):
+        raise OSError(errno.EIO, "private detail")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sys.stdout, "write", disconnected)
+        assert cli(video, *flags) == 2
+    assert capsys.readouterr().err.strip() == f"workflow: {os.strerror(errno.EIO)}"
+    assert log.read_bytes() == b"previous" if existing else not log.exists()
 
 
 def read(path):
@@ -758,6 +774,52 @@ def test_dashboard_trigger(config, wakes, enabled, host, address):
     assert len(queue(config)) == len(wakes) == int(enabled)
 
 
+@pytest.mark.parametrize("stream", ["normal", "none", "closed", "broken"])
+def test_redroid_save_diagnostic(config, video, stream, monkeypatch):
+    monkeypatch.delenv("PYTHONUNBUFFERED", raising=False)
+    script = """
+import sys
+from wx_dlh import redroid
+from wx_dlh.__main__ import main
+mode, path = sys.argv[1:]
+redroid._save = lambda *args: dict(status="saved", kind="video", path=path)
+if mode == "none":
+    sys.stderr = None
+elif mode == "closed":
+    sys.stderr.close()
+raise SystemExit(main(["redroid-save", "--card-date", "2024-01-01", "--title=x", "--author=y"]))
+"""
+
+    def run(mode, stderr=subprocess.PIPE):
+        return subprocess.run(
+            [sys.executable, "-c", script, mode, video],
+            stdout=subprocess.PIPE,
+            stderr=stderr,
+            timeout=10,
+        )
+
+    baseline = run("normal")
+    assert baseline.returncode == 0 and not baseline.stderr
+    assert len(baseline.stdout.splitlines()) == 1
+    saved = json.loads(baseline.stdout)
+    assert saved["status"] == "saved" and saved["kind"] == "video" and saved["path"] == str(video)
+    config.write_text("private = !")
+    if stream == "broken":
+        reader, writer = os.pipe()
+        os.close(reader)
+        with os.fdopen(writer, "wb") as pipe:
+            result = run(stream, pipe)
+    else:
+        result = run(stream)
+    assert result.returncode == 0 and result.stdout == baseline.stdout
+    assert not queue(config)
+    if stream == "normal":
+        assert (
+            result.stderr.strip()
+            == b"workflow: handoff failed; check workflows.toml and run manually"
+        )
+
+
 @pytest.mark.parametrize(
     "status,kind,reason,code",
     [
@@ -1115,19 +1177,160 @@ def test_process_lock_live_child(config, video, tmp_path, capsys):
 @pytest.mark.parametrize("platform", ["win32", "darwin", "linux"])
 def test_process_lock_platform(config, monkeypatch, platform):
     calls = []
+    busy = False
 
     def lock(fd, mode, *rest):
         calls.append((mode, rest, os.fstat(fd).st_ino))
+        if platform == "win32":
+            assert os.lseek(fd, 0, os.SEEK_CUR) == 0 and os.fstat(fd).st_size >= 1
+        if busy:
+            assert len(calls) == 1
+            raise OSError(errno.EACCES if platform == "win32" else errno.EWOULDBLOCK, "busy")
         if platform == "win32" and len(calls) == 1:
-            raise PermissionError
+            raise PermissionError(errno.EACCES, "busy")
 
     monkeypatch.setattr(sys, "platform", platform)
-    monkeypatch.setitem(sys.modules, "fcntl", SimpleNamespace(flock=lock, LOCK_EX=2))
+    monkeypatch.setitem(sys.modules, "fcntl", SimpleNamespace(flock=lock, LOCK_EX=2, LOCK_NB=4))
     monkeypatch.setitem(sys.modules, "msvcrt", SimpleNamespace(locking=lock, LK_NBLCK=1))
     root = config.with_suffix("")
     with workflow._lock(root):
         inode = (root / "runner.lock").stat().st_ino
         assert calls == ([(1, (1,), inode)] * 2 if platform == "win32" else [(2, (), inode)])
+    runner = calls[-1]
+    calls.clear()
+    busy = True
+    monkeypatch.setattr(workflow, "_next", forbid)
+    assert workflow.drain() == 0
+    waiter = (root / "waiter.lock").stat().st_ino
+    attempt = (1, (1,), waiter) if platform == "win32" else (6, (), waiter)
+    assert calls == [attempt] and not (root / "batches/blocked.log").exists()
+    busy = False
+    monkeypatch.setattr(workflow, "_next", lambda root: None)
+    assert workflow.drain() == 0
+    assert calls == [attempt, attempt, runner]
+
+
+@contextmanager
+def observed_workers(tmp_path, monkeypatch):
+    """Trace real blocking flock calls in each child, excluding startup and waiter.lock."""
+    trace = """
+import fcntl, os, runpy, sys
+from pathlib import Path
+root = Path(os.environ["XDG_CONFIG_HOME"]) / "wx-dlh/workflows"
+runner = root / "runner.lock"
+lock = fcntl.flock
+def observe(fd, mode):
+    if mode != fcntl.LOCK_EX or not os.path.samefile(fd, runner):
+        return lock(fd, mode)
+    (root / f"{os.getpid()}.waiting").touch()
+    lock(fd, mode)
+    (root / f"{os.getpid()}.acquired").touch()
+fcntl.flock = observe
+sys.argv.pop(0)
+runpy.run_module(sys.argv[0], run_name="__main__")
+"""
+    children = []
+    popen = subprocess.Popen
+
+    def launch(argv, **kwargs):
+        assert argv[1] == "-m"
+        if os.name == "posix":
+            argv = [argv[0], "-c", trace, *argv[2:]]
+        child = popen(argv, **kwargs)
+        children.append(child)
+        return child
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(subprocess, "Popen", launch)
+            yield children
+    finally:
+        (tmp_path / "release").touch()
+        for child in children:
+            try:
+                child.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait(timeout=5)
+
+
+def waiting(root, children):
+    return {
+        child.pid
+        for child in children
+        if (root / f"{child.pid}.waiting").exists()
+        and not (root / f"{child.pid}.acquired").exists()
+        and child.poll() is None
+    }
+
+
+@pytest.mark.skipif(os.name != "posix", reason="trace flock")
+@pytest.mark.parametrize("replace", [False, True], ids=["burst", "killed"])
+def test_one_automatic_waiter(config, video, tmp_path, monkeypatch, replace):
+    blocking(config, tmp_path)
+    root = config.with_suffix("")
+    videos = [tmp_path / f"{i}.mp4" for i in range(2 if replace else 12)]
+    with observed_workers(tmp_path, monkeypatch) as children:
+        holder = process("-m", "wx_dlh", "workflow", "local", video)
+        until((tmp_path / "ready").exists)
+        for index, path in enumerate(videos):
+            path.write_bytes(HEADER)
+            workflow.notify_saved(path)
+            candidates = children[1:]
+            assert len(candidates) == index + 1
+            child = candidates[-1]
+            until(lambda child=child: waiting(root, [child]) or child.poll() is not None)
+            assert len(waiting(root, candidates)) == 1
+            if replace and index == 0:
+                child.kill()
+                child.wait(timeout=5)
+                assert not waiting(root, candidates)
+        tickets = queue(config)
+        assert len(tickets) == len(videos) and holder.poll() is None
+        assert (root / "waiter.lock").is_file()
+        if not replace:
+            assert all(c.returncode == 0 for c in candidates[1:])
+            assert not any((root / f"{c.pid}.waiting").exists() for c in candidates[1:])
+        assert not list(root.glob("batches/*.log"))
+        (tmp_path / "release").touch()
+        finish(holder)
+        waiter = candidates[-1] if replace else candidates[0]
+        assert waiter.wait(timeout=10) == 0 and (root / f"{waiter.pid}.acquired").exists()
+    assert not queue(config)
+    assert len(list(root.glob("batches/*.log"))) == len(videos)
+    for ticket, path in zip(tickets, videos, strict=True):
+        assert receipt(ticket) == dict(video=str(path), success=1, failed=0, skipped=0, reason="")
+    assert (tmp_path / "events").read_text().splitlines() == [
+        f"{path.name} {step} {action}"
+        for path in [video, *videos]
+        for step in ("a", "b")
+        for action in ("start", "end")
+    ]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="trace flock")
+def test_waiter_after_empty_scan(config, video, tmp_path, monkeypatch):
+    config.write_text(AUTO + recording(tmp_path, "a"))
+    root = config.with_suffix("")
+    root.mkdir()
+    original = workflow._next
+
+    def scan(root):
+        assert original(root) is None
+        workflow.notify_saved(video)
+        [candidate] = children
+        until(lambda: waiting(root, children) or candidate.poll() is not None)
+        assert waiting(root, children) == {candidate.pid}
+        assert not Path("calls").exists()
+        return None
+
+    monkeypatch.setattr(workflow, "_next", scan)
+    with observed_workers(tmp_path, monkeypatch) as children:
+        assert workflow.drain() == 0
+        assert children[0].wait(timeout=10) == 0
+    assert not queue(config) and Path("calls").read_text() == "a\n"
+    [log] = root.glob("batches/*.log")
+    assert read(log)["success"] == 1
 
 
 def test_serial_order(config, tmp_path, video, wakes):
@@ -1320,6 +1523,56 @@ def test_step_timeout_cleanup_unknown(config, video, monkeypatch, capsys):
     first, second = pipeline(config)["steps"]
     assert first["reason"] == "cleanup unconfirmed" and second["status"] == "pending"
     assert cli(video, "--force") == 1 and len(calls) == 1
+
+
+@pytest.mark.skipif(sys.platform not in ("linux", "darwin"), reason="POSIX process groups")
+@pytest.mark.parametrize("failure", ["kill_denied", "reap_timeout"])
+def test_step_timeout_tree_cleanup(config, video, tmp_path, monkeypatch, capsys, failure):
+    config.write_text(
+        command(sys.executable, "-V", continue_on_error=True)
+        + command(sys.executable, "-V", name="two")
+    )
+    calls, signals = [], []
+
+    class Child:
+        pid = 234
+
+        def __init__(self, argv, **kwargs):
+            calls.append(self)
+            self.waits = []
+
+        def wait(self, timeout):
+            self.waits.append(timeout)
+            if len(self.waits) == 1 or (timeout == 1 and failure == "reap_timeout"):
+                raise subprocess.TimeoutExpired("tool", timeout)
+            return 0
+
+        def kill(self):
+            raise PermissionError
+
+    def killpg(pid, sig):
+        assert pid == Child.pid
+        signals.append(sig)
+        if sig == signal.SIGKILL and failure == "kill_denied":
+            raise PermissionError
+
+    monkeypatch.setattr(subprocess, "Popen", Child)
+    monkeypatch.setattr(os, "killpg", killpg)
+    with pytest.raises(summary_cli.CleanupError):
+        summary_cli.run_step(["tool"], tmp_path, {}, 600, lambda pid: None)
+    assert signals == [signal.SIGTERM, signal.SIGKILL] and calls[0].waits[-1] == 1
+
+    calls.clear()
+    other = tmp_path / "other.mp4"
+    other.write_bytes(HEADER)
+    assert cli(video, other) == 1 and "cleanup unconfirmed" in capsys.readouterr().err
+    assert len(calls) == 1
+    active = config.with_suffix("") / "active.json"
+    assert read(active) == {"id": workflow._digest(str(video))}
+    first, second = pipeline(config)["steps"]
+    assert first["reason"] == "cleanup unconfirmed" and second["status"] == "pending"
+    assert cli(other, "--force") == 1 and len(calls) == 1 and active.exists()
+    assert "cleanup unconfirmed" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("platform", ["win32", "darwin", "linux"])
@@ -1703,7 +1956,69 @@ def test_damaged_active_stops_queue(config, video, wakes, damage):
         assert ticket.exists() and active.exists()
 
 
-@pytest.mark.parametrize("name", ["workflows.toml", "ticket", "state.json"])
+@pytest.mark.parametrize("name", ["ticket", "state.json", "queue", "runner.lock", "waiter.lock"])
+def test_storage_error_location(config, video, wakes, monkeypatch, capsys, name):
+    config.write_text(AUTO + command(sys.executable, "-V"))
+    assert cli(video) == 0
+    capsys.readouterr()
+    workflow.notify_saved(video)
+    [ticket] = queue(config)
+    saved = ticket.read_bytes()
+    root = config.with_suffix("")
+    log = root / "batches/blocked.log"
+    [state] = snapshots(config)
+    target = {"ticket": ticket, "state.json": state}.get(name, root / name)
+    if name.endswith(".lock"):
+        if sys.platform == "win32":
+            import msvcrt as module
+
+            method = "locking"
+        else:
+            import fcntl as module
+
+            method = "flock"
+        code = errno.ENOLCK
+    else:
+        module, method = Path, "iterdir" if name == "queue" else "read_text"
+        code = errno.EIO
+    original = getattr(module, method)
+
+    def fail(item, *args, **kw):
+        if (
+            isinstance(item, int) and target.exists() and os.path.samefile(item, target)
+        ) or item == target:
+            raise OSError(code, "private detail")
+        return original(item, *args, **kw)
+
+    def check(message):
+        assert str(target) in message and os.strerror(code) in message
+        assert "private" not in message
+
+    monkeypatch.setattr(module, method, fail)
+    with pytest.raises(OSError) as error:
+        workflow.drain()
+    assert error.value.errno == code
+    check(read(log)["reason"])
+    log.unlink()
+    with pytest.raises(SystemExit) as result:
+        runpy.run_path(str(ROOT / "wx_dlh/workflow.py"), run_name="__main__")
+    assert result.value.code == 1
+    check(capsys.readouterr().err)
+    check(read(log)["reason"])
+    log.unlink()
+    if name in ("state.json", "queue", "runner.lock"):
+        assert cli(video, "--dry-run") == (2 if name == "state.json" else 0)
+        assert not log.exists()
+        capsys.readouterr()
+        assert cli(video) == 2
+        check(capsys.readouterr().err)
+        check(read(log)["reason"])
+    assert ticket.read_bytes() == saved
+
+
+@pytest.mark.parametrize(
+    "name", ["workflows.toml", "ticket", "state.json", "waiter.lock", "runner.lock"]
+)
 def test_storage_failure_keeps_ticket(config, video, wakes, monkeypatch, name):
     config.write_text(AUTO + command(sys.executable, "-V"))
     assert cli(video) == 0
@@ -1845,40 +2160,175 @@ def test_unrelated_pipeline_added(config, tmp_path, wakes):
     assert Path("calls").read_text().splitlines() == ["a"] * 3
 
 
-@pytest.mark.parametrize("change", ["steps changed", "automatic run switched off"])
+@pytest.mark.parametrize("change", ["edit", "disable", "remove"])
 def test_per_pipeline_change(config, tmp_path, video, wakes, change):
     first = AUTO + recording(tmp_path, "a")
     last = (AUTO + recording(tmp_path, "z")).replace("pipelines.local", "pipelines.last")
     config.write_text(first + last)
     workflow.notify_saved(video)
     [ticket] = queue(config)
-    first = (
-        AUTO + recording(tmp_path, "b") if change == "steps changed" else first.replace(AUTO, "")
-    )
+    if change == "edit":
+        first = AUTO + recording(tmp_path, "b")
+    elif change == "disable":
+        first = first.replace(AUTO, "")
+    else:
+        first = ""
     config.write_text(first + last + last.replace("pipelines.last", "pipelines.added"))
-    assert workflow.drain() == 0
+    assert workflow.drain() == 0 and not queue(config)
     assert Path("calls").read_text().splitlines() == ["z"]
     report = receipt(ticket)
     assert report["video"] == str(video) and report["failed"] == 1
-    assert "local" in report["reason"] and change in report["reason"]
+    reason = "steps changed" if change == "edit" else "automatic run switched off"
+    assert report["reason"] == f"local: {reason}"
 
 
 @pytest.mark.parametrize(
-    "reason", ["configuration missing", "configuration damaged", "video missing", "video replaced"]
+    "damage,location",
+    [
+        ("syntax", "line 1, column"),
+        ("field", "pipelines[2].steps[1].uses"),
+        ("link", "linked file"),
+        ("directory", "regular file"),
+    ],
+)
+def test_pause_before_ticket(config, tmp_path, wakes, monkeypatch, damage, location):
+    events = tmp_path / "events"
+    record = """
+import json, os, sys
+with open(sys.argv[1], "a") as log:
+    event = [sys.argv[2], os.environ["WX_DLH_TITLE"], os.environ["WX_DLH_AUTHOR"]]
+    print(json.dumps(event), file=log)
+"""
+    valid = AUTO + command(sys.executable, "-c", record, str(events), "{video}")
+    valid += LOCAL.replace("local", "manual")
+    config.write_text(valid)
+    expected = []
+    for i in range(3):
+        video = tmp_path / f"{i}.mp4"
+        video.write_bytes(HEADER)
+        expected.append([str(video), f"title-{i}", f"author-{i}"])
+        workflow.notify_saved(*expected[-1])
+    tickets = {p: p.read_bytes() for p in queue(config)}
+    assert len(tickets) == len(wakes) == 3
+    if damage == "syntax":
+        config.write_text("private = !")
+    elif damage == "field":
+        config.write_text(valid.replace("shots", "private"))
+    elif damage == "link":
+        config.rename(tmp_path / "original")
+        config.symlink_to(tmp_path / "original")
+    else:
+        config.unlink()
+        config.mkdir()
+    batches = config.with_suffix("") / "batches"
+    blocked = batches / "blocked.log"
+    worker = [sys.executable, "-m", "wx_dlh.workflow"]
+    for background in (False, True):
+        if background:
+            blocked.unlink()
+            assert subprocess.run(worker, timeout=10).returncode == 1
+        else:
+            with monkeypatch.context() as patch:
+                patch.setattr(workflow, "_ticket", forbid)
+                assert workflow.drain() == 1
+        assert {p: p.read_bytes() for p in queue(config)} == tickets
+        assert list(batches.iterdir()) == [blocked] and not events.exists()
+        reason = read(blocked)["reason"]
+        assert str(config) in reason and location in reason and "private" not in reason
+    if damage == "link":
+        config.unlink()
+    elif damage == "directory":
+        config.rmdir()
+    config.write_text(valid)
+    assert subprocess.run(worker, timeout=10).returncode == 0
+    assert not queue(config)
+    assert [json.loads(line) for line in events.read_text().splitlines()] == expected
+    for ticket, (path, _, _) in zip(tickets, expected, strict=True):
+        assert receipt(ticket) == dict(video=path, success=1, failed=0, skipped=0, reason="")
+
+
+@pytest.mark.parametrize("head", ["running", "acknowledged", "damaged", "output"])
+def test_pause_each_ticket(config, tmp_path, wakes, monkeypatch, head):
+    valid = AUTO + recording(tmp_path, "a")
+    config.write_text(valid)
+    for i in range(2):
+        video = tmp_path / f"{i}.mp4"
+        video.write_bytes(HEADER)
+        workflow.notify_saved(video)
+    first, last = queue(config)
+    batches = first.parents[1] / "batches"
+    log = batches / (first.stem + ".log")
+    if head == "acknowledged":
+        workflow._write(
+            log, dict(video=read(first)["video"], success=1, failed=0, skipped=0, reason="")
+        )
+    elif head == "damaged":
+        first.write_bytes(b"")
+    elif head == "output":
+        workflow._write(first, dict(read(first), output=str(config.parent)))
+    saved = {p: p.read_bytes() for p in queue(config)}
+    reports = {p: p.read_bytes() for p in batches.glob("*.log")}
+    calls = tmp_path / "calls"
+    with monkeypatch.context() as patch:
+        if head == "running":
+            invoke = workflow._invoke
+
+            def break_config(*args):
+                config.write_text("private = !")
+                return invoke(*args)
+
+            patch.setattr(workflow, "_invoke", break_config)
+        elif head != "output":
+            config.write_text("private = !")
+            patch.setattr(workflow, "_read", forbid)
+        assert workflow.drain() == 1
+    if head == "running":
+        assert calls.read_text() == "a\n" and receipt(first)["success"] == 1
+        del saved[first]
+        reports[log] = log.read_bytes()
+    else:
+        assert not calls.exists()
+    assert {p: p.read_bytes() for p in queue(config)} == saved
+    blocked = batches / "blocked.log"
+    assert str(config) in read(blocked)["reason"]
+    assert {p: p.read_bytes() for p in batches.iterdir() if p != blocked} == reports
+    if head == "output":
+        assert "media directory" in read(blocked)["reason"]
+        return
+    config.write_text(valid)
+    assert workflow.drain() == 0 and not queue(config) and receipt(last)["success"] == 1
+    assert calls.read_text() == "a\n" * (2 if head == "running" else 1)
+    if head == "damaged":
+        assert first.with_suffix(".invalid").read_bytes() == b""
+    else:
+        assert log.read_bytes() == reports[log]
+
+
+@pytest.mark.parametrize(
+    "reason",
+    ["configuration missing", "configuration next to video", "video missing", "video replaced"],
 )
 def test_batch_reason(config, video, tmp_path, wakes, reason):
     config.write_text(AUTO + recording(tmp_path, "a"))
     workflow.notify_saved(video)
-    [ticket] = queue(config)
+    other = tmp_path / "other.mp4"
+    other.write_bytes(HEADER)
+    workflow.notify_saved(other)
+    ticket, second = queue(config)
     if reason == "configuration missing":
         config.unlink()
-    elif reason == "configuration damaged":
-        config.write_text("invalid-private")
+    elif reason == "configuration next to video":
+        video = video.rename(config.parent / video.name)
+        workflow._write(ticket, dict(read(ticket), video=str(video)))
     elif reason == "video missing":
         video.unlink()
     else:
         video.write_bytes(HEADER + b"new")
-    assert workflow.drain() == 0 and not Path("calls").exists()
+    assert workflow.drain() == 0 and not queue(config)
+    if reason == "configuration missing":
+        assert not Path("calls").exists() and receipt(second)["reason"] == reason
+    else:
+        assert Path("calls").read_text() == "a\n" and receipt(second)["success"] == 1
     report = receipt(ticket)
     assert report["video"] == str(video) and report["reason"] == reason
     assert report["failed"] == 1 and "private" not in str(report)
