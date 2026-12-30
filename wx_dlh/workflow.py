@@ -17,7 +17,7 @@ from datetime import UTC, datetime
 from pathlib import Path, PureWindowsPath
 from uuid import uuid4
 
-from wx_dlh import frames, postprocess, summary_cli
+from wx_dlh import ds8t, frames, obsidian, postprocess, summary_cli
 from wx_dlh.config import Settings, _config_home
 from wx_dlh.decrypt import looks_like_mp4
 
@@ -43,10 +43,19 @@ SHELLS = {
     "busybox",
     "command.com",
 }
-BUILTINS = ("shots", "extract", "summarize")
+ARCHIVES = {"obsidian": obsidian, "ds8t": ds8t}
+BUILTINS = ("shots", "extract", "summarize", *ARCHIVES)
 START_ERRORS = (OSError, ValueError, summary_cli.SummarizeError, subprocess.SubprocessError)
 FAILURES = ("nonzero exit", "missing artifacts", "timeout", "cannot start or isolate step")
-STEP_REASONS = (*FAILURES, None, "cleanup unconfirmed", "previous step failed", "runner exited")
+STEP_REASONS = (
+    *FAILURES,
+    *obsidian.REASONS.values(),
+    *ds8t.REASONS.values(),
+    None,
+    "cleanup unconfirmed",
+    "previous step failed",
+    "runner exited",
+)
 
 
 class ConfigError(ValueError):
@@ -196,6 +205,19 @@ def _targets(paths: list[Path]) -> list[Path]:
     return list(result)
 
 
+def _archive_settings(steps):
+    """Resolve only selected destinations, in the process that will run the steps."""
+    targets = {}
+    for step in steps:
+        uses = step.get("uses")
+        if uses in ARCHIVES and uses not in targets:
+            try:
+                targets[uses] = ARCHIVES[uses].settings()
+            except ValueError as exc:
+                raise ConfigError(str(exc)) from None
+    return targets
+
+
 def command(args) -> int:
     root = None
     try:
@@ -211,12 +233,14 @@ def command(args) -> int:
         if args.name not in pipes:
             raise ConfigError("unknown pipeline")
         steps = pipes[args.name]["steps"]
+        targets = _archive_settings(steps)
         root = home / "workflows"
         counts = _counts()
         with nullcontext() if args.dry_run else _lock(root):
             for video in videos:
                 try:
                     job = _input(video, settings.process_dir)
+                    job["archives"] = targets
                     status, reason = _run(
                         root, job, args.name, steps, preview=args.dry_run, force=args.force
                     )
@@ -356,6 +380,7 @@ def _state(path):
                 or not Path(record["output_dir"]).is_absolute()
                 or type(record["manual_ns"]) is not int
                 or not _strings(record["title"], record["author"])
+                or not obsidian.valid_metadata(record)
                 or record["status"] not in ("running", "success", "failed", "interrupted")
                 or not isinstance(record["steps"], list)
                 or not record["steps"]
@@ -445,8 +470,10 @@ def _recover(path, state, *, check=False):
             _write(path, state)
 
 
-def _complete(directory: Path, uses: str | None) -> bool:
-    if not uses:
+def _complete(directory: Path, uses: str | None, job) -> bool:
+    if uses == "obsidian":
+        return obsidian.current(job, directory)
+    if not uses or uses == "ds8t":
         return True
     try:
         shots = frames.read_manifest(directory / "shots.json").shots
@@ -475,11 +502,16 @@ def _plan(job, name, steps, previous, directory, run_id, resume):
             prefix = old["fingerprint"]
             continue
         inputs = [job["title"], job["author"]] if "run" in step else []
+        uses = step.get("uses")
+        if uses in ARCHIVES:
+            inputs.append(job["archives"][uses])
+        if uses == "obsidian":
+            inputs.append(obsidian.metadata(job))
         prefix = _digest([prefix, step, inputs])
         if old.get("fingerprint") != prefix:
             reusable = False
         if reusable and old["status"] == "success":
-            if _complete(directory, step.get("uses")):
+            if _complete(directory, uses, job):
                 records.append(old)
                 continue
             reusable = False
@@ -503,6 +535,8 @@ def _invoke(job, step, directory, started, run_step):
     env = os.environ.copy()
     if "uses" in step:
         argv = [sys.executable, "-m", "wx_dlh", step["uses"], video, "--out", str(directory.parent)]
+        if step["uses"] == "obsidian":
+            env.update({"WX_DLH_" + k.upper(): v for k, v in obsidian.metadata(job).items()})
     else:
         args = step["run"][1:]
         executable = step["executable"]
@@ -536,7 +570,10 @@ def _attempt(root, path, state, job, step, record, run_step):
     try:
         code = _invoke(job, step, directory, started, run_step)
         reason = "nonzero exit" if code else None
-        if not reason and not _complete(directory, step.get("uses")):
+        uses = step.get("uses")
+        if reason and uses in ARCHIVES:
+            reason = ARCHIVES[uses].REASONS.get(code, reason)
+        if not reason and not _complete(directory, uses, job):
             reason = "missing artifacts"
     except subprocess.TimeoutExpired:
         reason = "timeout"
@@ -590,6 +627,10 @@ def _run(root, job, name, steps, *, preview=False, force=False, task=None):
             return "failed", reason
     elif previous:
         job.update(title=previous["title"], author=previous["author"])
+        if "obsidian" in job["archives"]:
+            job.update(
+                source=previous.get("source", "local"), card_date=previous.get("card_date", "")
+            )
     run_id = uuid4().hex
     base = Path(job["output"]) / key / name
     video = Path(job["video"])
@@ -609,13 +650,22 @@ def _run(root, job, name, steps, *, preview=False, force=False, task=None):
     if preview:
         print(f"{video}: {' '.join(pending) or 'skipped'}")
         return "skipped", ""
+    reused = any(
+        step.get("uses") == "ds8t" and record["status"] == "success"
+        for step, record in zip(steps, records, strict=True)
+    )
+    reuse_reason = "ds8t reused" if reused else ""
+    if reused and not task:
+        print(f"{video}: {reuse_reason}")
     if not pending and old_steps == records and previous["status"] == "success":
         if not task:
             previous["manual_ns"] = manual_ns
             _write(path, state)
-        return "skipped", "already completed"
+        return "skipped", reuse_reason or "already completed"
     pipe = dict(output_dir=str(directory), status="running", steps=records, task=task)
     pipe.update(title=job["title"], author=job["author"], manual_ns=manual_ns)
+    if "obsidian" in job["archives"]:
+        pipe.update(source=job.get("source", "local"), card_date=job.get("card_date", ""))
     state["pipelines"][name] = pipe
     _write(path, state)
     stop = False
@@ -635,14 +685,16 @@ def _run(root, job, name, steps, *, preview=False, force=False, task=None):
     reason = _failure(records)
     pipe["status"] = "failed" if reason else "success"
     _write(path, state)
-    return pipe["status"], reason
+    return pipe["status"], reason or reuse_reason
 
 
 def _definition(pipe):
     return _digest([{k: v for k, v in step.items() if k != "executable"} for step in pipe["steps"]])
 
 
-def notify_saved(path, title="", author="", *, settings=None, download_dir=None):
+def notify_saved(
+    path, title="", author="", *, settings=None, download_dir=None, source="capture", card_date=""
+):
     """Best effort only. No subprocess failure may turn a save into a download retry."""
     try:
         if not os.path.lexists(_config_home(os.environ) / "wx-dlh/workflows.toml"):
@@ -658,7 +710,9 @@ def notify_saved(path, title="", author="", *, settings=None, download_dir=None)
         selected = {name: _definition(pipe) for name, pipe in pipes.items() if pipe["on"]}
         if not selected or not _video(video):
             return
-        if not any("run" in step for name in selected for step in pipes[name]["steps"]):
+        steps = [step for name in selected for step in pipes[name]["steps"]]
+        notes = any(step.get("uses") == "obsidian" for step in steps)
+        if not notes and not any("run" in step for step in steps):
             title = author = ""
         if not _strings(title, author):
             raise ConfigError("invalid metadata")
@@ -666,6 +720,10 @@ def notify_saved(path, title="", author="", *, settings=None, download_dir=None)
             if not looks_like_mp4(stream.read(8)):
                 return
         job = _input(video.resolve(), settings.process_dir, title, author)
+        if notes:
+            job.update(source=source, card_date=card_date)
+            if not obsidian.valid_metadata(job):
+                raise ConfigError("invalid metadata")
         job["pipelines"] = selected
         _enqueue(home / "workflows", job)
     except Exception:
@@ -712,6 +770,7 @@ def _ticket(path):
         if (
             not TICKET.fullmatch(path.stem)
             or not _strings(job["video"], job["output"], job["title"], job["author"])
+            or not obsidian.valid_metadata(job)
             or not all(Path(job[k]).is_absolute() for k in ("video", "output"))
             or type(job["size"]) is not int
             or type(job["mtime_ns"]) is not int
@@ -750,7 +809,20 @@ def _dispatch(home, path, job):
         elif _definition(pipe) != fingerprint:
             status, reason = "failed", "steps changed"
         else:
-            status, reason = _run(home / "workflows", current, name, pipe["steps"], task=path.stem)
+            steps = pipe["steps"]
+            try:
+                targets = _archive_settings(steps)
+            except ConfigError as exc:
+                status, reason = "failed", f"configuration error: {exc}"
+            else:
+                inputs = dict(current, archives=targets)
+                if "obsidian" in targets:
+                    inputs.update(
+                        source=job.get("source", "local"), card_date=job.get("card_date", "")
+                    )
+                elif not any("run" in step for step in steps):
+                    inputs.update(title="", author="")
+                status, reason = _run(home / "workflows", inputs, name, steps, task=path.stem)
         statuses.add(status)
         if reason:
             reasons.append(f"{name}: {reason}")

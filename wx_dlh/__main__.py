@@ -16,8 +16,10 @@ from wx_dlh import (
     __version__,
     ca,
     downloader,
+    ds8t,
     frames,
     inject,
+    obsidian,
     pipeline,
     platforms,
     postprocess,
@@ -536,6 +538,14 @@ def build_parser(defaults: Settings | None = None) -> argparse.ArgumentParser:
     _add_ocr_options(summarize)
     _add_shot_options(summarize)
 
+    for name, help_text in (
+        ("obsidian", "write the existing summary to a private note"),
+        ("ds8t", "copy and verify a local MP4 over SSH"),
+    ):
+        archive = sub.add_parser(name, help=help_text)
+        archive.add_argument("video", metavar="VIDEO", type=Path)
+        archive.add_argument("--out", metavar="DIR", required=True, type=Path, help="artifact root")
+
     flow = sub.add_parser("workflow", help="run a configured pipeline on local MP4 files")
     flow.add_argument("name", metavar="NAME")
     flow.add_argument("targets", metavar="TARGET", type=Path, nargs="+")
@@ -841,6 +851,7 @@ def cmd_download(args: argparse.Namespace) -> int:
             result.path,
             media.description if media else "",
             media.nickname if media else "",
+            source="capture" if media else "download",
             download_dir=args.dir,
         )
     return 0
@@ -1160,6 +1171,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "shots": cmd_shots,
         "extract": cmd_extract,
         "summarize": cmd_summarize,
+        "obsidian": obsidian.command,
+        "ds8t": ds8t.command,
         "process": cmd_process,
         "workflow": workflow.command,
     }

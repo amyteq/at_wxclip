@@ -423,7 +423,14 @@ def save_result(args):
     if code == 0 and result["status"] == "saved" and result["kind"] == "video":
         from wx_dlh import workflow
 
-        workflow.notify_saved(result["path"], args.title, args.author, settings=args.settings)
+        workflow.notify_saved(
+            result["path"],
+            args.title,
+            args.author,
+            settings=args.settings,
+            source="Redroid",
+            card_date=args.card_date[:7] if args.command == "redroid-run" else args.card_date,
+        )
     return code, result
 
 

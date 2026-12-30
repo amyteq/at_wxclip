@@ -1,0 +1,251 @@
+"""Copy one saved video via SSH, verifying both staging and final names."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import secrets
+import shlex
+import stat
+import subprocess
+import sys
+from dataclasses import dataclass
+
+from wx_dlh import postprocess
+from wx_dlh.obsidian import video_digest
+
+REASONS = {
+    20: "host unreachable",
+    21: "authentication refused",
+    22: "target directory missing",
+    23: "disk full",
+    24: "connection lost",
+    25: "checksum mismatch",
+    26: "timeout",
+    27: "remote conflict",
+    28: "transfer failed",
+}
+SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=yes"]
+DIAGNOSTICS = {
+    20: (
+        b"could not resolve hostname",
+        b"name or service not known",
+        b"no route to host",
+        b"network is unreachable",
+        b"connection refused",
+    ),
+    21: (b"permission denied (publickey", b"authentication failed"),
+    23: (b"no space left on device",),
+    24: (
+        b"connection reset",
+        b"broken pipe",
+        b"connection closed",
+        b"connection unexpectedly closed",
+    ),
+}
+
+
+class TransferError(Exception):
+    def __init__(self, code):
+        self.code = code
+
+
+@dataclass(frozen=True)
+class RemoteFile:
+    size: int
+    links: int
+    identity: str
+    digest: str
+
+
+def settings():
+    host = os.getenv("WX_DLH_DS8T_HOST", "")
+    directory = os.getenv("WX_DLH_DS8T_DIR", "")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", host):
+        raise ValueError("WX_DLH_DS8T_HOST: invalid SSH alias")
+    if not re.fullmatch(r"(?:/[A-Za-z0-9_][A-Za-z0-9._-]*)+", directory):
+        raise ValueError("WX_DLH_DS8T_DIR: invalid absolute directory")
+    return host, directory
+
+
+def _run(argv):
+    result = subprocess.run(
+        argv,
+        shell=False,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE if argv[0] == "ssh" else subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    if result.returncode:
+        diagnostic = result.stderr.lower()
+        if re.search(rb"\b(?:timed out|timeout)\b", diagnostic) or (
+            argv[0] == "rsync" and result.returncode in (30, 35)
+        ):
+            raise TransferError(26)
+        for code, fragments in DIAGNOSTICS.items():
+            if any(fragment in diagnostic for fragment in fragments):
+                raise TransferError(code)
+        raise TransferError(28)
+    return result.stdout
+
+
+def _ssh(host, command):
+    return _run([*SSH, host, command])
+
+
+def _check_directory(host, directory):
+    path = shlex.quote(directory)
+    output = _ssh(
+        host,
+        f"if [ -L {path} ]; then echo unsafe; elif [ -d {path} ]; then echo ok; "
+        f"elif [ -e {path} ]; then echo unsafe; else echo missing; fi",
+    )
+    if output == b"missing\n":
+        raise TransferError(22)
+    if output != b"ok\n":
+        raise TransferError(27 if output == b"unsafe\n" else 28)
+
+
+def _probe(host, name, *, reserve=False):
+    path = shlex.quote(name)
+    inspect = f"stat -c '%s %h %d:%i' {path} && sha256sum < {path}"
+    if reserve:
+        # Shell noclobber reserves the random name before any client may append.
+        command = (
+            f"if [ -L {path} ] || [ -e {path} ]; then echo unsafe; "
+            f"else umask 077; set -C; : > {path} && {inspect}; fi"
+        )
+    else:
+        command = (
+            f"if [ -L {path} ]; then echo unsafe; elif [ -f {path} ]; then {inspect}; "
+            f"elif [ -e {path} ]; then echo unsafe; else echo absent; fi"
+        )
+    output = _ssh(host, command)
+    if output == b"absent\n" and not reserve:
+        return None
+    if output == b"unsafe\n":
+        raise TransferError(27)
+    match = re.fullmatch(rb"(\d+) (\d+) (\d+:\d+)\n([a-f0-9]{64})  -\n", output)
+    if not match:
+        raise TransferError(28)
+    return RemoteFile(int(match[1]), int(match[2]), match[3].decode(), match[4].decode())
+
+
+def _prefix(video, length):
+    digest = hashlib.sha256()
+    with video.open("rb") as stream:
+        while length:
+            chunk = stream.read(min(1024 * 1024, length))
+            if not chunk:
+                raise TransferError(28)
+            length -= len(chunk)
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _staging(host, directory, digest, record):
+    """Only an exclusive reservation made by this round authorizes a resume."""
+    if os.path.lexists(record):
+        info = record.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 100:
+            raise TransferError(27)
+        match = re.fullmatch(rb"([a-f0-9]{32}) (\d+:\d+)", record.read_bytes())
+        if not match:
+            raise TransferError(27)
+        token, identity = (group.decode() for group in match.groups())
+    else:
+        token, identity = secrets.token_hex(16), None
+    name = f"{directory}/.wx-dlh-{digest}-{token}.part"
+    part = _probe(host, name, reserve=identity is None)
+    if not part or part.links != 1 or (identity and identity != part.identity):
+        raise TransferError(27)
+    if not identity:
+        if part.size:
+            raise TransferError(27)
+        with record.open("x", encoding="ascii") as stream:
+            stream.write(f"{token} {part.identity}")
+    return name, part
+
+
+def _publish(host, name, final, digest):
+    # ln -T without force cannot overwrite a competing publication or enter a directory.
+    try:
+        _ssh(host, f"ln -T {shlex.quote(name)} {shlex.quote(final)}")
+        created = True
+    except TransferError as exc:
+        if exc.code != 28:
+            raise
+        created = False
+    result = _probe(host, final)
+    if not result:
+        raise TransferError(28)
+    if result.digest != digest:
+        raise TransferError(25 if created else 27)
+
+
+def _copy(host, directory, video, bundle):
+    digest = video_digest(video)
+    video = video.resolve(strict=True)
+    size = video.stat().st_size
+    _check_directory(host, directory)
+    final = f"{directory}/{digest}.mp4"
+    existing = _probe(host, final)
+    if existing:
+        if existing.digest != digest:
+            raise TransferError(27)
+        return
+
+    key = hashlib.sha256(f"{host}:{final}".encode()).hexdigest()
+    bundle.mkdir(parents=True, exist_ok=True)
+    record = bundle / f".ds8t-{key}"
+    name, part = _staging(host, directory, digest, record)
+    if part.size > size:
+        raise TransferError(27)
+    expected = digest if part.size == size else _prefix(video, part.size)
+    if part.digest != expected:
+        raise TransferError(27)
+    if part.size < size:
+        # Only the verified, private prefix can be appended to. Do not quote the
+        # literal destination argument: newer rsync versions escape it themselves.
+        _run(
+            [
+                "rsync",
+                "--partial",
+                "--timeout=60",
+                "--append",
+                "-e",
+                " ".join(SSH),
+                "--",
+                str(video),
+                f"{host}:{name}",
+            ]
+        )
+        complete = _probe(host, name)
+        if not complete or complete.links != 1 or complete.identity != part.identity:
+            raise TransferError(27)
+        if complete.digest != digest:
+            raise TransferError(25)
+    _publish(host, name, final, digest)
+    # Only remove our own verified staging name, even if another machine won.
+    duplicate = _probe(host, name)
+    if duplicate and duplicate.identity == part.identity and duplicate.digest == digest:
+        _ssh(host, f"rm {shlex.quote(name)}")
+        record.unlink()
+
+
+def command(args):
+    try:
+        host, directory = settings()
+    except ValueError as exc:
+        print(exc, file=sys.stderr)
+        return 2
+    try:
+        _copy(host, directory, args.video, postprocess.bundle_dir(args.out, args.video))
+        return 0
+    except TransferError as exc:
+        code = exc.code
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        code = 28
+    print(REASONS[code], file=sys.stderr)
+    return code
