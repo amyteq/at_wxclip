@@ -112,14 +112,15 @@ def build_input(provider: str, system: str, content: list[dict]) -> str:
 
 
 @contextmanager
-def _exit_signals():
+def _exit_signals(*, step=False):
     """Unwind the CLI and temporary directory on termination in the main thread."""
-    if (
-        os.name != "posix"
-        or sys.platform not in ("linux", "darwin")
-        or threading.current_thread() is not threading.main_thread()
-    ):
-        yield _run
+    runner = run_step if step else _run
+    posix = os.name == "posix" and sys.platform in ("linux", "darwin")
+    signals = (signal.SIGHUP, signal.SIGTERM) if posix else ()
+    if step:
+        signals += (signal.SIGINT,)
+    if not signals or threading.current_thread() is not threading.main_thread():
+        yield runner
         return
 
     waiting = False
@@ -149,14 +150,14 @@ def _exit_signals():
 
     def run(*args):
         check_exit()
-        return _run(*args, interruptible=interruptible)
+        return runner(*args, interruptible=interruptible)
 
     with ExitStack() as restore:
         # Run last so a signal during cleanup still cancels the summary.
         restore.callback(check_exit)
-        for sig in (signal.SIGHUP, signal.SIGTERM):
+        for sig in signals:
             previous = signal.getsignal(sig)
-            if previous is None or (sig == signal.SIGHUP and previous == signal.SIG_IGN):
+            if previous is None or (posix and sig == signal.SIGHUP and previous == signal.SIG_IGN):
                 continue
             restore.callback(signal.signal, sig, previous)
             signal.signal(sig, terminate)
@@ -207,7 +208,7 @@ class CleanupError(RuntimeError):
     """The scheduler must stop until the step's process tree can be checked."""
 
 
-def run_step(argv, cwd, env, timeout, started):
+def run_step(argv, cwd, env, timeout, started, *, interruptible=nullcontext):
     """Bound a whole foreground step, without ever capturing its private output."""
     taskkill, group = _isolation(argv)
     deadline = time.monotonic() + timeout
@@ -223,7 +224,8 @@ def run_step(argv, cwd, env, timeout, started):
     )
     try:
         started(child.pid)
-        return child.wait(timeout=max(0, deadline - time.monotonic()))
+        with interruptible():
+            return child.wait(timeout=max(0, deadline - time.monotonic()))
     except BaseException:
         if not taskkill:
             # Give a nested subscription's _exit_signals time to reap its own group.
