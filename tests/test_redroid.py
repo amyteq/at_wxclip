@@ -29,6 +29,7 @@ from wx_dlh.__main__ import main
 DATE = "2024-02-29"
 OPENED = 1_700_000_000_000_000_001
 FILTER = ("--opened-at-ns", str(OPENED))
+LINK = "https://weixin.qq.com/sph/OfflineTest"
 
 
 def test_redroid_arguments(monkeypatch, capsys):
@@ -38,6 +39,7 @@ def test_redroid_arguments(monkeypatch, capsys):
     assert exit_info.value.code == 0
     help_text = capsys.readouterr().out
     assert "--card-date" in help_text and "--opened-at-ns T" in help_text
+    assert "--share-link VALUE" in help_text
     for args in [
         [],
         ["--card-date", "2025-02-29"],
@@ -49,6 +51,7 @@ def test_redroid_arguments(monkeypatch, capsys):
         ["--card-date", DATE, "--serial", "x;echo"],
         ["--card-date", DATE, "--title", "\udcff"],
         ["--card-date", DATE, "--author", "\udcfe"],
+        ["--card-date", DATE, "--share-link", "--title"],
         *[["--card-date", DATE, "--opened-at-ns", t] for t in ("-1", "1.2", "nan", "1_000")],
     ]:
         with pytest.raises(SystemExit) as exit_info:
@@ -975,6 +978,34 @@ def test_already_saved(tablet, capsys):
     dest.unlink()
     assert invoke(capsys, 1)["reason"] == "conflict"
     assert logs() == [row]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [LINK, None, "secret", "--secret", LINK + "?", LINK + "x" * 54],
+    ids=["valid", "omitted", "invalid", "dash", "query", "long"],
+)
+def test_save_share_link(tablet, capsys, value):
+    tablet.add()
+    option = [] if value is None else [f"--share-link={value}"]
+    assert main(["redroid-save", "--card-date", DATE, *option]) == 0
+    out, err = capsys.readouterr()
+    assert len(out.splitlines()) == 1 and json.loads(out)["status"] == "saved"
+    assert "secret" not in out + err and "weixin" not in out + err
+    assert {"share_link", "share_reason"}.isdisjoint(json.loads(out))
+    [record] = logs()
+    if value is None:
+        assert "share_link" not in record and "share_reason" not in record and not err
+    elif value == LINK:
+        assert record["share_link"] == LINK and record["share_reason"] is None and not err
+    else:
+        assert record["share_link"] is None and record["share_reason"] == "format"
+        assert len(err.splitlines()) == 1 and value not in json.dumps(record)
+    assert main(["redroid-save", "--card-date", DATE, "--share-link", LINK + "2"]) == 0
+    out, err = capsys.readouterr()
+    assert len(out.splitlines()) == 1 and json.loads(out)["status"] == "already_saved"
+    assert "weixin" not in out + err and {"share_link", "share_reason"}.isdisjoint(json.loads(out))
+    assert len(err.splitlines()) == 1 and "not recorded" in err and logs() == [record]
 
 
 @pytest.mark.parametrize(
@@ -2501,6 +2532,9 @@ HOME_TITLES = {"home": "WeChat (1)", "home_plain": "WeChat", "home_badge": "WeCh
 ROUTE = ["tap 1107 74", "tap 150 368", "tap 584 429"]
 SWIPE = "swipe 584 1450 584 880 900"
 BACK = "keyevent BACK"
+SHARE = "tap 989 1676"
+COPY = "tap 866 1612"
+CLIPBOARD = "service call clipboard 4 s16 com.android.shell i32 0"
 BOOK = Path("capture/.redroid-run.jsonl")
 RUN = ["redroid-run", "--conversation", "Synthetic", "--until", "2030-01-02T12:00:00+00:00"]
 
@@ -2515,6 +2549,85 @@ def paint(data, *blocks):
 def chevron(data, color):
     for dx in range(13):
         paint(data, (26 + dx, 78 - dx, 2, 3, color), (26 + dx, 79 + dx, 2, 3, color))
+
+
+def player_icons(data, icon, shift):
+    share = [(0, 28), (2, 16), (6, 10), (14, 7), (14, 0), (16, 0), (28, 13)]
+    shapes = {
+        "share": share + [(16, 25), (14, 25), (14, 18), (7, 20), (0, 28)],
+        "like": [(0, 28), (0, 10), (8, 10), (15, 0), (18, 0), (18, 9), (28, 9), (24, 28), (0, 28)],
+        "heart": [(0, 7), (5, 0), (10, 0), (14, 4), (18, 0), (24, 0), (28, 7), (14, 28), (0, 7)],
+    }
+    for left, shape in [(907, "like"), (975, icon), (1042, "heart"), (1109, "heart")]:
+        paint(data, (left + 10, 1701 - shift, 10, 7, 205))  # Count below the icon.
+        if shape == "missing" or (icon == "no_like" and left == 907):
+            continue
+        points = shapes.get(shape, shapes["share"])
+        for (x, y), (u, v) in zip(points[:-1], points[1:], strict=True):
+            n = max(abs(u - x), abs(v - y))
+            for step in range(n + 1):
+                dx = round(x + (u - x) * step / n)
+                dy = round(y + (v - y) * step / n)
+                paint(data, (left + dx, 1662 - shift + dy, 1, 1, 205))
+    if icon == "merged":
+        paint(data, (935, 1676, 48, 1, 205))
+
+
+def parcel(
+    *strings,
+    stamp=1,
+    exception=0,
+    length_error=0,
+    terminator=0,
+    text_links=None,
+    links_terminator=0,
+):
+    data = struct.pack("<II", exception, int(bool(strings)))
+    classified = text_links is not None
+    if strings:
+        # ClipDescription: null label, one MIME type, null extras, timestamp and classification.
+        data += struct.pack("<4i", 1, -1, 1, 10) + "text/plain".encode("utf-16-le") + bytes(4)
+        data += struct.pack("<iQii", -1, stamp, 0, 3 if classified else 1)
+        if classified:
+            data += struct.pack("<i4sii", 24, b"BNDL", 1, 3)
+            data += "url\0".encode("utf-16-le") + struct.pack("<if", 7, 1.0)
+        else:
+            data += bytes(4)
+        data += struct.pack("<ii", 0, len(strings))
+    for text in strings:
+        raw = text.encode("utf-8")
+        data += struct.pack("<ii", 1, len(raw) + length_error) + raw + bytes([terminator])
+        data += bytes(-len(data) % 4)
+        data += struct.pack("<5i", -1, 0, 0, 0, classified)
+        if classified:
+            raw = text_links.encode("utf-16-le")
+            data += struct.pack("<I", len(raw) // 2) + raw + struct.pack("<H", links_terminator)
+            data += bytes(-len(data) % 4) + bytes(44)  # Opaque recognition metadata.
+    words = [f"{word:08x}" for (word,) in struct.iter_unpack("<I", data)]
+    lines = [
+        f"  0x{i * 4:08x}: {' '.join(words[i : i + 4]):39} '................'"
+        for i in range(0, len(words), 4)
+    ]
+    return ("Result: Parcel(\n" + "\n".join(lines) + ")\n").encode()
+
+
+def copy_labels(problem):
+    words = [(1, 120, 65, 30, "Save")]
+    if problem in ("moved", "two"):
+        words.extend([(1, 400, 65, 38, "Copy"), (1, 444, 65, 28, "LINK")])
+    if problem not in ("moved", "absent"):
+        words.extend([(2, 830, 215, 38, "cOPY"), (2, 874, 215, 28, "Link")])
+    if problem == "split":
+        words[-1] = (3, 874, 215, 28, "Link")
+    if problem == "far":
+        words[-1] = (2, 1000, 215, 28, "Link")
+    return (
+        "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n"
+        + "".join(
+            f"5\t1\t1\t1\t{line}\t{i}\t{x}\t{y}\t{w}\t15\t96.0\t{text}\n"
+            for i, (line, x, y, w, text) in enumerate(words, 1)
+        )
+    )
 
 
 def gallery(cards, labels=()):
@@ -2564,6 +2677,11 @@ class Replay:
         self.notice = ""
         self.background = 82
         self.icon_shift = 0
+        self.icon = ""
+        self.sheet = False
+        self.clips = [parcel("secret"), parcel(LINK)]
+        self.clip_reads = []
+        self.copy_times = []
         self.before = lambda command: None
         self.on_input = lambda action: None
         self.peak = self.active = 0
@@ -2623,8 +2741,17 @@ class Replay:
             else:
                 if len(self.t.frames) > 1:
                     data[1618 * 1168 : 1643 * 1168] = self.t.frames[0]
-                for x in (921, 988, 1057, 1125):
-                    paint(data, (x - 2, 1668 - self.icon_shift, 4, 25, 204 + shade // 5))
+                if self.icon:
+                    player_icons(data, self.icon, self.icon_shift)
+                else:
+                    for x in (921, 988, 1057, 1125):
+                        paint(data, (x - 2, 1668 - self.icon_shift, 4, 25, 204 + shade // 5))
+                if self.sheet:
+                    paint(data, (0, 0, 1168, 1258, 40), (0, 1258, 1168, 522, 247))
+                    x, y = (400, 1455) if p == "moved" else (830, 1605)
+                    paint(data, (530, 1722, 108, 25, 25), (x, y, 72, 15, 32))
+                    if p == "no_strip":
+                        paint(data, (0, 1275, 1168, 10, 0))
                 if p == "overlay":
                     paint(data, (0, 0, 1168, 120, 45), (0, 1480, 1168, 300, 255))
         return bytes(data)
@@ -2666,6 +2793,15 @@ class Replay:
                 170: self.month,
                 171: self.inline,
             }.get(width, "Synthetic label")
+        if size == b"288 60" and not self.sheet:
+            assert self.background == 247
+            return ""
+        if self.sheet:
+            if size == b"288 60":
+                assert pixels.count(25) == 108 * 25
+                return "Close" if p == "no_cancel" else "Cancel"
+            assert size == b"1168 260" and pixels.count(32) == 72 * 15
+            return copy_labels(p)
         assert self.page == PLAYER and self.notice
         return self.notice
 
@@ -2695,16 +2831,38 @@ class Replay:
                 action = command[6:]
                 self.inputs.append(action)
                 self.events.append(action)
-                if action.startswith("tap"):
+                if self.page == PLAYER and action.startswith("tap"):
+                    if self.sheet:
+                        self.copy_times.append(self.t.now)
+                        self.sheet = self.problem == "stuck"
+                        if self.problem == "after_copy":
+                            self.problem = "overlay"
+                    else:
+                        self.sheet = self.problem != "no_sheet"
+                        if self.problem == "other_activity":
+                            self.page = "SecurityUI"
+                elif action.startswith("tap"):
                     self.page = {CHAT: INFO, INFO: FILTERS, FILTERS: LIST, LIST: PLAYER}[self.page]
                 elif action == BACK:
                     assert self.page == PLAYER
-                    self.page = LIST
+                    if self.sheet:
+                        self.sheet = False
+                        self.background = 240  # The scene can change behind the sheet.
+                    else:
+                        self.page = LIST
                 else:
                     assert action == SWIPE and self.page == LIST
                     self.index = min(self.index + 1, len(self.pages) - 1)
                 self.on_input(action)
                 data = ""
+            elif command == CLIPBOARD:
+                self.clip_reads.append(self.t.now)
+                data = self.clips.pop(0) if len(self.clips) > 1 else self.clips[0]
+                if data == "timeout" or kw["timeout"] < 1:
+                    self.t.sleep(kw["timeout"])
+                    raise subprocess.TimeoutExpired(argv, kw["timeout"])
+                if data is None:
+                    return subprocess.CompletedProcess(argv, 1, b"secret", b"secret")
             elif command == "dumpsys activity activities":
                 data = f"mResumedActivity: ActivityRecord{{a u0 com.tencent.mm/.ui.{self.page} t1}}"
             elif command == "dumpsys package com.tencent.mm":
@@ -2724,6 +2882,9 @@ class Replay:
         elif name == "ffmpeg" and "format=gray" in argv:
             data = self.screen()
         elif name == "tesseract" and argv[1] == "stdin":
+            if self.sheet:
+                expected = ["6", "tsv"] if b"1168 260" in kw["input"][:20] else ["7"]
+                assert argv[argv.index("--psm") + 1 :] == expected
             data = self.read(kw["input"])
         elif name == "limactl" and "time.time_ns()" in argv[-1]:
             self.events.append("stamp")
@@ -2767,6 +2928,7 @@ def batch(ui, capsys, *options, code=0):
     assert main([*RUN, *options]) == code
     captured = capsys.readouterr()
     assert not captured.err and "Synthetic" not in captured.out and "secret" not in captured.out
+    assert "weixin" not in captured.out and "Parcel" not in captured.out
     report = json.loads(captured.out)
     assert report["seen"] == sum(report[k] for k in ("saved", "already_saved", "skipped", "failed"))
     assert all(c.done and c.joined for c in ui.children)
@@ -2776,6 +2938,254 @@ def batch(ui, capsys, *options, code=0):
 def rows():
     assert "Synthetic" not in BOOK.read_text()
     return [json.loads(line) for line in BOOK.read_text().splitlines()]
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["normal", "higher", "timestamp", "slow", "pictures", "moved", "text_links"]
+    + ["light_after", "white_strip", "light_first", "stale_screen", "late_close"],
+)
+def test_run_share(replay, capsys, case):
+    replay.icon, replay.problem = "share", case
+    if case == "pictures":
+        for page in picture_post(replay.t, order=(2, 3, 1) * 2):
+            stamp(page, OPENED + 100)
+    else:
+        replay.t.add()
+    if case == "higher":
+        replay.icon_shift = 18
+    if case == "timestamp":
+        replay.clips = [parcel(LINK), parcel(LINK), parcel(LINK, stamp=2)]
+    if case == "text_links":
+        replay.clips[-1] = parcel(LINK, text_links=LINK)
+    if case == "moved":
+        replay.clips = [b"Result: Parcel(00000000 00000000 '........')", parcel(LINK, LINK)]
+    retry = case in ("light_first", "stale_screen")
+    if retry:
+        replay.clips.insert(0, parcel())
+    if case == "light_first":
+        replay.background = 240
+
+    def change(command):
+        if case == "slow" and command == "limactl" and replay.page == PLAYER and not replay.scans:
+            replay.t.sleep(13)
+        if case == "light_first" and command == CLIPBOARD and replay.clip_reads:
+            replay.background = 160
+        if case == "stale_screen" and command == "pmset" and replay.clip_reads == [replay.t.now]:
+            replay.t.sleep(6)
+        if replay.copy_times:
+            if case in ("light_after", "white_strip"):
+                replay.background = 240 if case == "light_after" else 247
+            if case == "late_close":
+                replay.sheet = replay.t.now - replay.copy_times[0] < 4
+
+    replay.before = change
+    report = batch(replay, capsys)
+    tap = "tap 989 1658" if case == "higher" else SHARE
+    copy = "tap 436 1462" if case == "moved" else COPY
+    assert replay.inputs == ROUTE + ["tap 295 552", tap, copy, BACK] + [SWIPE] * 3
+    assert report["saved"] == 1 and report["links"] == {"copied": 1}
+    assert len(replay.clip_reads) == (3 if retry or case == "timestamp" else 2)
+    attempt = 1 if retry else 0
+    assert replay.clip_reads[: attempt + 1] == replay.scans[: attempt + 1]
+    assert replay.scans[attempt] <= replay.copy_times[0] < replay.scans[attempt + 1]
+    assert replay.save_times[0][0] >= replay.copy_times[0] + 10
+    if case == "normal":
+        assert replay.save_times[0][0] == replay.scans[0] + 20
+    for entry in [*rows(), *logs()]:
+        assert entry["share_link"] == LINK and entry["share_reason"] is None
+        assert "secret" not in json.dumps(entry)
+
+
+INVALID_CLIPS = {
+    "http": parcel(LINK.replace("https", "http")),
+    "host": parcel(LINK.replace("weixin.qq.com", "example.org")),
+    "no_code": parcel(LINK.rsplit("/", 1)[0] + "/"),
+    "extra": parcel(LINK + "/a"),
+    "query": parcel(LINK + "?x"),
+    "fragment": parcel(LINK + "#x"),
+    "text": parcel("secret " + LINK),
+    "space": parcel(LINK + " "),
+    "multiple": parcel(LINK, LINK + "2"),
+    "other_url": parcel(LINK, "http://example.org"),
+    "count": parcel(LINK, length_error=1),
+    "nul": parcel(LINK, terminator=1),
+    "copies_differ": parcel(LINK, text_links=LINK + "2"),
+    "text_links_nul": parcel(LINK, text_links=LINK, links_terminator=256),
+    "long": parcel(LINK + "x" * 54),
+    "not_url": parcel("secret text"),
+}
+
+
+@pytest.mark.parametrize(
+    "case,reason,actions",
+    [
+        *(
+            (case, "icon", [])
+            for case in ("heart", "like", "missing", "no_like", "merged", "bright")
+        ),
+        *((case, "denied", []) for case in ("error", "exception", "malformed")),
+        ("no_sheet", "menu", [SHARE]),
+        *((case, "menu", [SHARE, BACK]) for case in ("absent", "two", "split", "far")),
+        ("stale", "stale", [SHARE, COPY]),
+        ("stuck", "stale", [SHARE, COPY, BACK]),
+        ("empty", "empty", [SHARE, COPY]),
+        ("refused", "denied", [SHARE, COPY]),
+        *((case, "format", [SHARE, COPY]) for case in INVALID_CLIPS),
+    ],
+)
+def test_run_share_refusal(replay, capsys, case, reason, actions):
+    replay.t.add()
+    replay.problem = case
+    replay.icon = case if reason == "icon" else "share"
+    if case == "bright":
+        replay.background = 240
+    if reason == "denied" and not actions:
+        replay.clips = [
+            {"error": None, "exception": parcel(exception=1), "malformed": b"secret"}[case]
+        ]
+    elif case == "stale":
+        replay.clips = [parcel(LINK)]
+    elif case in ("empty", "refused"):
+        replay.clips[-1] = parcel() if case == "empty" else None
+    elif reason == "format":
+        replay.clips[-1] = INVALID_CLIPS[case]
+    report = batch(replay, capsys)
+    assert replay.inputs == ROUTE + ["tap 295 552", *actions, BACK] + [SWIPE] * 3
+    assert report["saved"] == 1 and report["links"] == {reason: 1}
+    assert next(Path("download").glob("*.mp4")).read_bytes() == clip()
+    if case == "stale":
+        assert 4 <= replay.clip_reads[-1] - replay.clip_reads[0] <= 7
+    else:
+        assert len(replay.clip_reads) == (2 if reason == "icon" or COPY in actions else 1)
+    for entry in [rows()[0], logs()[0]]:
+        assert entry["share_link"] is None and entry["share_reason"] == reason
+        assert "weixin" not in json.dumps(entry) and "secret" not in json.dumps(entry)
+
+
+@pytest.mark.parametrize("case", ["no_strip", "no_cancel", "other_activity", "after_copy"])
+def test_run_share_unknown(replay, capsys, case):
+    replay.icon, replay.problem = "share", case
+    replay.t.add()
+    stop = "foreground" if case == "other_activity" else "unexpected_page"
+    assert batch(replay, capsys, code=1)["stop"] == stop
+    assert replay.inputs == ROUTE + ["tap 295 552", SHARE] + (
+        [COPY] if case == "after_copy" else []
+    )
+    assert not replay.saves and not logs()
+
+
+@pytest.mark.parametrize("case", ["two", "reset", "denied", "timeout", "duplicate"])
+def test_run_share_cards(replay, capsys, case):
+    replay.pages = [gallery([(12, 270, 700, 60), (590, 270, 700, 140)])]
+    replay.icon = "share"
+    video = replay.t.add()
+    replay.clips = [parcel(), parcel(LINK), parcel(LINK), parcel(LINK + "2")]
+    if case == "denied":
+        replay.clips[0] = parcel(exception=1)
+    if case == "timeout":
+        replay.clips[1] = "timeout"
+
+    def switch(action):
+        if action == "tap 873 552":
+            if case != "duplicate":
+                video.write_bytes(clip(b"other"))
+            if case == "reset":
+                replay.icon = "heart"
+
+    replay.on_input = switch
+    report = batch(replay, capsys)
+    first = [] if case == "denied" else [SHARE, COPY]
+    second = [] if case == "reset" else first
+    assert (
+        replay.inputs
+        == ROUTE + ["tap 295 552", *first, BACK, "tap 873 552", *second, BACK] + [SWIPE] * 3
+    )
+    expected = {
+        "denied": [(None, "denied"), (None, "denied")],
+        "timeout": [(None, "denied"), (LINK + "2", None)],
+        "reset": [(LINK, None), (None, "icon")],
+    }.get(case, [(LINK, None), (LINK + "2", None)])
+    assert report["links"] == Counter(reason or "copied" for _, reason in expected)
+    cards = rows()
+    assert [(r["share_link"], r["share_reason"]) for r in cards] == expected
+    assert len(replay.clip_reads) == (1 if case == "denied" else 4)
+    stored = logs()
+    by_hash = {hashlib.sha256(clip()).hexdigest(): expected[0]}
+    if case != "duplicate":
+        by_hash[hashlib.sha256(clip(b"other")).hexdigest()] = expected[1]
+    assert {r["sha256"]: (r["share_link"], r["share_reason"]) for r in stored} == by_hash
+    assert report["saved"] == len(stored) and report["already_saved"] == (case == "duplicate")
+
+
+@pytest.mark.parametrize("case", ["link", "retry", "reopen", "notice"])
+def test_run_share_resume(replay, capsys, case):
+    replay.icon = "share"
+    taps = [SHARE, COPY]
+    if case == "notice":
+        replay.notice = "Expired"
+        assert batch(replay, capsys)["skipped"] == 1
+        assert not replay.clip_reads and rows()[0]["share_reason"] == "icon"
+        return
+    if case == "reopen":
+        replay.t.add()
+        replay.t.hole = len(clip()) - 2
+        replay.clips = [parcel(LINK)]
+
+        def finish(action):
+            if action == BACK:
+                replay.t.hole = None
+
+        replay.on_input = finish
+        assert batch(replay, capsys)["saved"] == 1
+        assert (
+            replay.inputs == ROUTE + ["tap 295 552", *taps, BACK, "tap 295 552", BACK] + [SWIPE] * 3
+        )
+        assert logs()[0]["share_reason"] == rows()[0]["share_reason"] == "stale"
+        return
+    if case == "retry":
+        replay.icon = "like"
+    assert batch(replay, capsys)["failed"] == 1
+    assert rows()[0]["share_link"] == (LINK if case == "link" else None)
+    replay.page, replay.icon = CHAT, "share"
+    replay.inputs.clear()
+    replay.clip_reads.clear()
+    replay.clips = [parcel(), parcel(LINK)]
+    replay.t.add()
+    assert batch(replay, capsys)["links"] == {"copied": 1}
+    assert len(replay.clip_reads) == (2 if case == "retry" else 0)
+    assert (
+        replay.inputs
+        == ROUTE + ["tap 295 552", *(taps if case == "retry" else []), BACK] + [SWIPE] * 3
+    )
+    assert rows()[0]["share_link"] == logs()[0]["share_link"] == LINK
+
+
+@pytest.mark.parametrize("target", ["row", "record"])
+def test_run_share_records(replay, capsys, target):
+    replay.t.add()
+    assert batch(replay, capsys)["saved"] == 1
+    log = next(BOOK.parent.glob("redroid-*.jsonl"))
+    for path in (BOOK, log):
+        old = json.loads(path.read_bytes())
+        del old["share_link"], old["share_reason"]
+        path.write_text(json.dumps(old) + "\n")
+    replay.page = CHAT
+    assert batch(replay, capsys)["already_saved"] == 1
+    replay.inputs.clear()
+    path = BOOK if target == "row" else log
+    old = json.loads(path.read_bytes())
+    for pair in [
+        {"share_link": LINK},
+        {"share_reason": "icon"},
+        {"share_link": None, "share_reason": None},
+        {"share_link": LINK, "share_reason": "stale"},
+        {"share_link": LINK + "/", "share_reason": None},
+        {"share_link": None, "share_reason": "secret"},
+        {"share_link": None, "share_reason": []},
+    ]:
+        path.write_text(json.dumps(old | pair) + "\n")
+        assert batch(replay, capsys, code=1)["stop"] == "conflict" and not replay.inputs
 
 
 def test_run_actions_and_resume(replay, capsys):
@@ -3243,8 +3653,8 @@ def preload_video(replay, preload):
 def test_run_player_bar(replay, capsys, state, check):
     preload_video(replay, "long" if state == "long" else "hole")
     strip = bar(4, 1) if state == "pictures" else unreadable_bar()
-    # The first player screen confirms arrival, then come three observations.
-    index, scans, saves = {"observe": (4, 2, 0), "before": (5, 3, 0), "after": (6, 5, 1)}[check]
+    # Arrival, three observations and two extra icon checks before the first save.
+    index, scans, saves = {"observe": (6, 2, 0), "before": (7, 3, 0), "after": (8, 5, 1)}[check]
     screen = replay.screen
     shown = []
 
@@ -3861,7 +4271,8 @@ def test_run_no_progress_timeout_idle_90(replay):
     progress = redroid_run.Progress()
     assert progress.budget == 300
     replay.t.sleep(60)
-    tablet = SimpleNamespace(args=None, wait=replay.t.sleep, player=lambda: (None, None, False))
+    args = SimpleNamespace(share=redroid.share(LINK))
+    tablet = SimpleNamespace(args=args, wait=replay.t.sleep, player=lambda: (None, None, False))
     with patch.object(redroid, "scan", return_value=None):
         result = redroid_run.playback(tablet, progress, False)
     assert result == redroid_run.outcome("failed", "timeout")

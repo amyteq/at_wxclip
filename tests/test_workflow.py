@@ -911,6 +911,7 @@ def test_redroid_run_trigger(config, replay, monkeypatch, capsys, mode):
         skipped=0,
         failed=0,
         reasons={"first_already_saved": 1},
+        links={"icon": 2},
         items=[dict(card=2, month="2024-02", reason="first_already_saved")],
     )
     assert len(attempts) == 3 and attempts[1] - attempts[0] == 115
