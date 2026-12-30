@@ -1188,7 +1188,7 @@ def choose_pages(pool, pictures, pages):
     return [chosen[number] for number in sorted(chosen) if chosen[number] is not None]
 
 
-def match_screens(pool, screens, pictures, videos, unread_bar, decode_error):
+def match_screens(pool, screens, pictures, videos, unread_bar, decode_error, *, batch=False):
     def compare(screen):
         moments = {}
         item = match(
@@ -1211,6 +1211,14 @@ def match_screens(pool, screens, pictures, videos, unread_bar, decode_error):
         matched += 1
         moments.update(observations)
     if decode_error and winner not in videos:
+        if (
+            batch
+            and winner in pictures
+            and isinstance(decode_error, Stop)
+            and decode_error.reason == "unsupported"
+        ):
+            # Keep the matched page as evidence even when another image cannot be decoded.
+            raise Stop("order_unconfirmed", "pictures")
         raise decode_error
     if winner in pictures and matched != len(screens):
         raise Stop("order_unconfirmed", "pictures")
@@ -1254,6 +1262,7 @@ def picture_rounds(args, items, stack, *, strict):
 
 def _save(args, temp):
     listing, screens, count, pages, unread_bar = observe(args, temp)
+    batch = hasattr(args, "before_publish")
     if unread_bar and len(set(pages.values())) < count:
         raise Stop("order_unconfirmed", "pictures")
     # Only whole screenshot comparisons overlap. Join workers before removing staged files.
@@ -1276,10 +1285,12 @@ def _save(args, temp):
         videos, partial = video_candidates(args, listing["videos"], stack)
         for pictures, error in rounds:
             try:
-                winner, moments = match_screens(pool, screens, pictures, videos, unread_bar, error)
+                winner, moments = match_screens(
+                    pool, screens, pictures, videos, unread_bar, error, batch=batch
+                )
             except Stop as exc:
                 # A run retries the listed video instead of blaming an unreadable picture.
-                if exc is not error or not listing["videos"] or not hasattr(args, "before_publish"):
+                if exc is not error or not listing["videos"] or not batch:
                     raise
                 winner = None
                 break
@@ -1300,5 +1311,8 @@ def _save(args, temp):
         if partial:
             raise Stop("multiple_candidates", "video")
         if unread_bar and not winner:
+            if batch:
+                # A suspect strip alone is too weak to disable video retries for this card.
+                raise Stop("no_match")
             raise Stop("order_unconfirmed", "pictures")
         raise Stop("no_match", "video" if videos else "pictures")
