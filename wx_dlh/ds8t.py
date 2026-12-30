@@ -29,7 +29,10 @@ REASONS = {
 SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=yes"]
 DIAGNOSTICS = {
     20: (
-        b"could not resolve hostname",
+        b"could not resolve host",
+        b"could not resolve name",
+        b": unknown host (",
+        b": unknown host. (",
         b"name or service not known",
         b"no route to host",
         b"network is unreachable",
@@ -44,6 +47,9 @@ DIAGNOSTICS = {
         b"broken pipe",
         b"connection closed",
         b"connection unexpectedly closed",
+        b"closed by remote host",
+        b"received disconnect from ",
+        b"disconnected from ",
     ),
 }
 
@@ -80,10 +86,10 @@ def _run(argv):
         stderr=subprocess.PIPE,
     )
     if result.returncode:
-        if argv[0] == "rsync" and result.returncode == 127:
+        if argv[0] == "rsync" and result.returncode in (126, 127):
             raise TransferError(28)
         diagnostic = result.stderr.lower()
-        if re.search(rb"permission denied \([a-z]", diagnostic):
+        if re.search(rb"permission denied(?: \([a-z]|, please try again\.)", diagnostic):
             raise TransferError(21)
         if re.search(rb"\b(?:timed out|timeout)\b", diagnostic) or (
             argv[0] == "rsync" and result.returncode in (30, 35)
@@ -113,7 +119,7 @@ def _check_directory(host, directory):
         raise TransferError(27 if output == b"unsafe\n" else 28)
 
 
-def _probe(host, name, *, reserve=False):
+def _probe(host, name, *, reserve=False, cleanup=False):
     path = shlex.quote(name)
     inspect = f"stat -c '%s %h %d:%i' {path} && sha256sum < {path}"
     if reserve:
@@ -131,6 +137,8 @@ def _probe(host, name, *, reserve=False):
     if output == b"absent\n" and not reserve:
         return None
     if output == b"unsafe\n":
+        if cleanup:
+            return None
         raise TransferError(27)
     match = re.fullmatch(rb"(\d+) (\d+) (\d+:\d+)\n([a-f0-9]{64})  -\n", output)
     if not match:
@@ -150,19 +158,21 @@ def _prefix(video, length):
     return digest.hexdigest()
 
 
-def _token(record):
+def _token(record, *, cleanup=False):
     if not os.path.lexists(record):
         return None
     info = record.lstat()
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size not in (0, 32):
-        raise TransferError(27)
-    if not info.st_size:
+    private = stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+    if private and not info.st_size and not cleanup:
         record.unlink()
         return None
-    token = record.read_bytes()
-    if not re.fullmatch(rb"[a-f0-9]{32}", token):
-        raise TransferError(27)
-    return token.decode()
+    if private and info.st_size == 32:
+        token = record.read_bytes()
+        if re.fullmatch(rb"[a-f0-9]{32}", token):
+            return token.decode()
+    if cleanup:
+        return None
+    raise TransferError(27)
 
 
 def _publish(host, name, final, digest):
@@ -182,7 +192,7 @@ def _publish(host, name, final, digest):
 
 
 def _cleanup(host, name, record, digest, identity=None):
-    duplicate = _probe(host, name)
+    duplicate = _probe(host, name, cleanup=True)
     if (
         duplicate
         and duplicate.digest == digest
@@ -204,7 +214,7 @@ def _copy(host, directory, video, bundle):
 
     key = hashlib.sha256(f"{host}:{final}".encode()).hexdigest()
     record = bundle / f".ds8t-{key}"
-    token = _token(record)
+    token = _token(record, cleanup=existing is not None)
     fresh = token is None
     if fresh:
         if existing:

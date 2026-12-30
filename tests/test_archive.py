@@ -639,6 +639,10 @@ if tool == "ssh":
         fail(mode[4:])
     assert args[-2] in ("fake-1", "fake.2")
     command = args[-1].replace("/archive", "./archive")
+    if mode == "closed-part" and (home / "bytes").exists() and ".part" in command:
+        fail("Connection to fake-1 closed by remote host.")
+    if mode == "closed-final" and (home / "published").exists() and ".mp4" in command:
+        fail("Connection to fake-1 closed by remote host.")
     if mode == "after" and any((home / "archive").glob("*/*.mp4")):
         fail("Broken pipe")
     os.chdir(home)
@@ -679,6 +683,10 @@ elif tool == "rsync":
         fail("timeout in data send/receive", 30)
     if mode == "no-rsync":
         fail("rsync: not found\nconnection unexpectedly closed", 127)
+    if mode == "not-executable":
+        fail("rsync: Permission denied\nconnection unexpectedly closed", 126)
+    if mode == "closed-transfer":
+        fail("Connection to fake-1 closed by remote host.")
     if mode == "unwritable":
         fail("rsync: open failed: Permission denied (13)", 23)
     if mode == "replaced":
@@ -918,6 +926,44 @@ def test_copy_existing_with_record(video, remote, monkeypatch, keep_video, conte
         assert part.read_bytes() == before and record.exists()
 
 
+@pytest.mark.parametrize(
+    "fault", ["damaged", "short", "empty", "hardlink", "record-link", "part-link", "part-dir"]
+)
+def test_copy_skip_cleanup(video, remote, monkeypatch, keep_video, fault):
+    monkeypatch.setenv("FAULT", "interrupt")
+    assert direct("ds8t", video) == 24
+    monkeypatch.delenv("FAULT")
+    [record] = (Path("out") / video.stem).iterdir()
+    [part] = remote.iterdir()
+    final = remote / f"{digest(video)}.mp4"
+    data = video.read_bytes()
+    part.write_bytes(data)
+    if fault in ("damaged", "short", "empty"):
+        record.write_bytes({"damaged": bytes(32), "short": b"bad", "empty": b""}[fault])
+        if fault != "empty":
+            assert direct("ds8t", video) == 27
+    elif fault == "hardlink":
+        Path("alias").hardlink_to(record)
+    elif fault == "record-link":
+        record.symlink_to(record.rename(Path.cwd() / "alias"))
+    else:
+        part.unlink()
+        if fault == "part-link":
+            part.symlink_to(final)
+        else:
+            part.mkdir()
+    final.write_bytes(data)
+    before = record.read_bytes()
+    for _ in range(2):
+        assert direct("ds8t", video) == 0
+        assert record.read_bytes() == before and final.read_bytes() == data
+        assert record.is_symlink() == (fault == "record-link")
+        assert record.lstat().st_nlink == (2 if fault == "hardlink" else 1)
+        assert part.is_symlink() == (fault == "part-link")
+        assert part.is_dir() if fault == "part-dir" else part.read_bytes() == data
+        assert len(trace("rsync.log")) == 1
+
+
 def test_copy_unsafe_target(video, remote, keep_video):
     original = remote.rename(remote.with_name("other"))
     remote.symlink_to(original, target_is_directory=True)
@@ -954,6 +1000,10 @@ def test_copy_overlap(video, remote, monkeypatch, mode, code):
 
 FAILURES = [
     ("ssh:Could not resolve hostname", 20, "host unreachable"),
+    ('ssh:Could not resolve host "fake-1"', 20, "host unreachable"),
+    ("ssh:Could not resolve name fake-1 as address: failure", 20, "host unreachable"),
+    ("ssh:connect_to fake-1: unknown host (failure)", 20, "host unreachable"),
+    ("ssh:fake-1: unknown host. (failure)", 20, "host unreachable"),
     ("ssh:No route to host", 20, "host unreachable"),
     ("ssh:Connection refused", 20, "host unreachable"),
     ("ssh:Host is down", 20, "host unreachable"),
@@ -962,9 +1012,16 @@ FAILURES = [
     ("ssh:Too many authentication failures", 21, "authentication refused"),
     ("ssh:Permission denied (password)", 21, "authentication refused"),
     ("ssh:Permission denied (keyboard-interactive)", 21, "authentication refused"),
+    ("ssh:Permission denied, please try again.", 21, "authentication refused"),
     ("missing", 22, "target directory missing"),
     ("full", 23, "disk full"),
     ("interrupt", 24, "connection lost"),
+    ("ssh:Connection to fake-1 closed by remote host.", 24, "connection lost"),
+    ("closed-transfer", 24, "connection lost"),
+    ("closed-part", 24, "connection lost"),
+    ("closed-final", 24, "connection lost"),
+    ("ssh:Received disconnect from fake-1 port 22:11: Bye", 24, "connection lost"),
+    ("ssh:Disconnected from fake-1 port 22", 24, "connection lost"),
     ("corrupt", 25, "checksum mismatch"),
     ("changed", 25, "checksum mismatch"),
     ("timeout", 26, "timeout"),
@@ -972,6 +1029,10 @@ FAILURES = [
     ("other", 27, "remote conflict"),
     ("ssh:Unknown failure", 28, "transfer failed"),
     ("no-rsync", 28, "transfer failed"),
+    ("not-executable", 28, "transfer failed"),
+    ("ssh:Host key verification failed.", 28, "transfer failed"),
+    ("ssh:Connection to fake-1 closed.", 28, "transfer failed"),
+    ("ssh:Connection corrupted", 28, "transfer failed"),
     ("unwritable", 28, "transfer failed"),
     ("ssh:Bad configuration option: ConnectTimeout", 28, "transfer failed"),
     ("unsupported", 28, "transfer failed"),
@@ -1011,8 +1072,13 @@ def test_copy_failures(config, video, remote, monkeypatch, capsys, keep_video, m
         assert private not in err + log.read_text() + state.read_text()
     if mode == "sleep":
         flow.until(lambda: not flow._running(int(Path("child").read_text())))
-    if mode not in ("changed", "other"):
+    if mode == "closed-final":
+        assert (remote / f"{digest(video)}.mp4").read_bytes() == video.read_bytes()
+    elif mode not in ("changed", "other"):
         assert not list(remote.glob("*.mp4"))
+    if mode == "closed-part":
+        [part] = remote.glob("*.part")
+        assert part.read_bytes() == video.read_bytes()
 
 
 def test_copy_retry(config, video, remote, wakes, monkeypatch, capsys, keep_video):
@@ -1160,6 +1226,8 @@ def test_archive_readme(config, video, vault, remote, monkeypatch, request, caps
     assert "笔记权限为 600" in archive and "远端视频权限为 600" in archive
     assert "note write failed" in archive and ".wx-dlh-*.tmp" in archive
     assert ".wx-dlh-*.part" in archive and ".ds8t-*" in archive
+    assert "校验值.mp4" in archive and "删除暂存件无效" in archive
+    assert "读不出标识" in archive and "只会让复制从头开始" in archive
     config.write_text(examples[2].split("```")[0], encoding="utf-8")
     workflow.notify_saved(video)
     with monkeypatch.context() as patch:
