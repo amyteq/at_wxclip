@@ -11,6 +11,14 @@
 
 `redroid-m5/` 只供新建独立环境，按 [M5 重建指南](../docs/redroid-m5.md)取原库、编译、构建和检查。仓库采用 MIT 许可，其中 [gralloc_abi.h](redroid-m5/gralloc_abi.h) 保留 AOSP 声明，采用 [Apache-2.0](redroid-m5/LICENSE-APACHE-2.0) 许可。
 
+`redroid-m5/night.sh` 用来过夜保存。它在后台运行 `wx-dlh redroid-run`，关掉终端也不会中断。正常结束后会停止指定的虚拟机。如果 Mac 已经 10 分钟没人用，再让它睡眠。提前中止时保留平板现场，不停机也不强制睡眠。先按[第 10 节](../docs/redroid-m5.md#10-在指定单聊中逐卡保存)做完准备，并由机主打开要保存的单聊。然后在仓库根目录运行：
+
+```bash
+scripts/redroid-m5/night.sh redroid-m5 2030-01-02T06:00:00+11:00 --count 50
+```
+
+第一个参数是要使用并在结束后停止的 Lima 虚拟机，第二个是截止时间，后面的参数原样传给 `redroid-run`。单聊标题在启动后输入。日志写在 `captures/redroid-night.log`，设置了 `WX_DLH_CAPTURE_DIR` 环境变量时写到那个目录。日志请留在本机。
+
 ## 单机网关试验
 
 只供 [`compose.gateway.yaml`](../compose.gateway.yaml) 使用。准备、机主操作、验证顺序和停止方法见[单机网关试验](../docs/docker.md#单机网关试验)。`gateway.sh` 在宿主机上运行，以下容器入口不要在宿主机直接运行。
