@@ -363,7 +363,7 @@ def test_night_closes_only_after_a_normal_end(tmp_path, code, idle, after):
     for name, extra in {
         "wx-dlh": f"exit {code}",
         "limactl": "",
-        "pmset": "",
+        "pmset": "exit 1",
         "ioreg": f"""echo '  | "HIDIdleTime" = {idle}'""",
     }.items():
         note = "" if name == "ioreg" else f'echo "{name} $*" >> "{calls}"'
@@ -383,3 +383,4 @@ def test_night_closes_only_after_a_normal_end(tmp_path, code, idle, after):
     log = tmp_path / "out/redroid-night.log"
     assert log.stat().st_mode & 0o777 == 0o600
     assert f"redroid-run exit {code}" in log.read_text() and "A chat" not in log.read_text()
+    assert ("SleepDisabled" in log.read_text()) == ("pmset sleepnow" in after)

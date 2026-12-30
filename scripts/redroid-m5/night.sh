@@ -25,7 +25,8 @@ run() {
   limactl stop "$vm"
   idle=$(ioreg -c IOHIDSystem -d 4 | awk '/HIDIdleTime/ && !n { n = $NF } END { print n }')
   if ((${idle:-0} > 600000000000)); then
-    pmset sleepnow
+    pmset sleepnow ||
+      echo "The Mac did not sleep. If pmset -g shows SleepDisabled 1: sudo pmset -a disablesleep 0"
   else
     echo "The Mac is in use, not forcing sleep"
   fi

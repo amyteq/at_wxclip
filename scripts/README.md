@@ -11,7 +11,7 @@
 
 `redroid-m5/` 只供新建独立环境，按 [M5 重建指南](../docs/redroid-m5.md)取原库、编译、构建和检查。仓库采用 MIT 许可，其中 [gralloc_abi.h](redroid-m5/gralloc_abi.h) 保留 AOSP 声明，采用 [Apache-2.0](redroid-m5/LICENSE-APACHE-2.0) 许可。
 
-`redroid-m5/night.sh` 用来过夜保存。它在后台运行 `wx-dlh redroid-run`，关掉终端也不会中断。正常结束后会停止指定的虚拟机。如果 Mac 已经 10 分钟没人用，再让它睡眠。提前中止时保留平板现场，不停机也不强制睡眠。先按[第 10 节](../docs/redroid-m5.md#10-在指定单聊中逐卡保存)做完准备，并由机主打开要保存的单聊。然后在仓库根目录运行：
+`redroid-m5/night.sh` 用来过夜保存。它在后台运行 `wx-dlh redroid-run`，关掉终端也不会中断。正常结束后会停止指定的虚拟机。如果 Mac 已经 10 分钟没人用，再让它睡眠。Mac 设了禁止睡眠（`pmset -g` 显示 `SleepDisabled 1`）时睡不了，日志会写明解除命令，由机主执行。提前中止时保留平板现场，不停机也不强制睡眠。先按[第 10 节](../docs/redroid-m5.md#10-在指定单聊中逐卡保存)做完准备，并由机主打开要保存的单聊。然后在仓库根目录运行：
 
 ```bash
 scripts/redroid-m5/night.sh redroid-m5 2030-01-02T06:00:00+11:00 --count 50
