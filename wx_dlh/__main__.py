@@ -267,6 +267,9 @@ def build_parser(defaults: Settings | None = None) -> argparse.ArgumentParser:
     )
     save.add_argument("--title", type=redroid.utf8, default="")
     save.add_argument("--author", type=redroid.utf8, default="")
+    save.add_argument(
+        "--share-link", metavar="VALUE", help="record a private Channels link with a new item"
+    )
     save.add_argument("--vm", type=redroid.target, default="redroid-m5-rebuild")
     save.add_argument("--tablet", type=redroid.target, default="redroid-wechat-galaxy")
     save.add_argument("--serial", type=redroid.serial, default="127.0.0.1:15557")

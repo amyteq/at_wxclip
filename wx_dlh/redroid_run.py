@@ -124,7 +124,8 @@ def add_parser(sub, defaults, save):
     run = sub.add_parser(
         "redroid-run",
         help="save Channels cards from one owner-opened conversation",
-        description="English WeChat 8.0.79 (3200), 1168x1866 at 227 dpi. Local use only.",
+        description="English WeChat 8.0.79 (3200), 1168x1866 at 227 dpi. Local use only. "
+        "Copying Channels links replaces the tablet clipboard.",
         allow_abbrev=False,
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
@@ -206,7 +207,11 @@ FIELDS = {
 
 
 def validate(row):
-    if not isinstance(row, dict) or row.keys() != FIELDS:
+    if (
+        not isinstance(row, dict)
+        or row.keys() - redroid.SHARE_FIELDS != FIELDS
+        or not redroid.valid_share(row)
+    ):
         raise ValueError
     for key in ("conversation", "text"):
         if not redroid.is_digest(row[key]):
@@ -388,16 +393,21 @@ BG = bytes(int(abs(v - 237) <= 2) for v in range(256))
 PAGE = bytes(int(v == 237) for v in range(256))
 WHITE = bytes(int(v >= 248) for v in range(256))
 ICON = bytes(int(v >= 200) for v in range(256))
+INK = bytes(int(v >= 190) for v in range(256))
+SHEET = bytes(int(abs(v - 247) <= 2) for v in range(256))
 
 
-def arrow(gray):
-    """Contrast of the back arrow, a 14x28 chevron. A panel or a dimmed page hides it."""
+def undimmed_arrow(gray):
+    """Reject a dimmed player and return the contrast of the 14x28 back arrow."""
     ink = off = 0
     for i in range(26):
         x = 38 - i if i < 13 else 12 + i
         ink += gray[(67 + i) * WIDTH + x]
         off += gray[(67 + i) * WIDTH + x - 12] + gray[(67 + i) * WIDTH + x + 12]
-    return (ink - off / 2) / 26
+    ink, beside = ink / 26, off / 52
+    # The undimmed arrow is white at 45% opacity.
+    require(ink - 0.55 * beside >= 100)
+    return ink - beside
 
 
 def fraction(gray, mask, *box):
@@ -423,6 +433,48 @@ def dots(gray):
         and abs(sum(blobs[1]) / 2 - 30) <= 4
         and not any(area[: 12 * 60] + area[33 * 60 :])
     )
+
+
+def icon_row(gray, top):
+    """Project the whole row so a bridge, extra span or missing gap invalidates it."""
+    left, width, height = 895, 260, 38
+    ink = crop(gray, left, top, width, height).translate(INK)
+    boxes = {}
+    for a, b in spans(any(ink[i::width]) for i in range(width)):
+        x, w = left + a, b - a
+        center = x + w // 2
+        column = min((921, 989, 1057, 1125), key=lambda c: abs(center - c))
+        if abs(center - column) > 4 or not 26 <= w <= (38 if column == 1125 else 33):
+            return {}
+        rows = list(spans(any(ink[i + a : i + b]) for i in range(0, len(ink), width)))
+        if len(rows) != 1:
+            return {}
+        y, end = rows[0]
+        if not 24 <= end - y <= 34 or abs((y + end) // 2 - 19) > 4:
+            return {}
+        boxes[column] = x, top + y, w, end - y
+    return boxes
+
+
+def share_icon(gray):
+    # With no comments the same four controls move up together.
+    for top in (1658, 1640):
+        boxes = icon_row(gray, top)
+        if len(boxes) != 4:
+            continue
+        x, y, w, h = boxes[989]
+        ink = crop(gray, x, y, w, h).translate(INK)
+        # The arrow starts near the middle, ends at the lower left and points right.
+        first, last, right = ink[:w], ink[-w:], ink[w - 1 :: w]
+        if (
+            26 <= h <= 33
+            and not any(first[:11] + first[20:])
+            and not any(last[4:])
+            and not any(right[:9] + right[18:])
+            and ink.count(1) < w * h // 2
+        ):
+            return x + w // 2, y + h // 2
+    return None
 
 
 @dataclass
@@ -636,13 +688,16 @@ class Screen:
     def fresh(self, limit=5):
         require(time.monotonic() - self.start <= limit, "stale_screen")
 
-    def read(self, x, y, w, h, *, languages="eng", mode="7"):
+    def read(self, x, y, w, h, *, languages="eng", mode="7", tsv=False):
         self.fresh()
         pgm = f"P5\n{w} {h}\n255\n".encode() + crop(self.gray, x, y, w, h)
         tool = media.find_tool("tesseract")
+        command = [tool, "stdin", "stdout", "-l", languages, "--psm", mode]
+        if tsv:
+            command.append("tsv")
         try:
             result = subprocess.run(
-                [tool, "stdin", "stdout", "-l", languages, "--psm", mode],
+                command,
                 input=pgm,
                 capture_output=True,
                 timeout=max(0.01, self.start + 5 - time.monotonic()),
@@ -716,7 +771,7 @@ class Screen:
 
     def player(self):
         g = self.gray
-        require(arrow(g) >= 20)
+        require(undimmed_arrow(g) >= 20)
         if (
             sum(g[100 * WIDTH : 1700 * WIDTH]) <= 3 * 1600 * WIDTH
             and fraction(g, DARK, 539, 276, 90, 91) > 0.65
@@ -743,6 +798,44 @@ class Screen:
         except redroid.Stop:
             pictures = False
         return None, pictures
+
+    def share_sheet(self):
+        if (
+            fraction(self.gray, SHEET, 20, 1262, 1128, 40) == 1
+            and self.read(440, 1705, 288, 60) == "Cancel"
+        ):
+            return True
+        require(self.player()[0] is None)
+        return False
+
+    def copy_target(self):
+        words = self.read(0, 1390, WIDTH, 260, mode="6", tsv=True)
+        targets = []
+        previous = None
+        for line in words.splitlines():
+            fields = line.split("\t", 11)
+            if fields[0] != "5":
+                continue
+            if len(fields) != 12 or not all(v.isdecimal() for v in fields[6:10]):
+                return None
+            x, y, w, h = map(int, fields[6:10])
+            if previous and fields[11].lower() == "link" and previous[1:5] == fields[1:5]:
+                left, top, width, height = map(int, previous[6:10])
+                if (
+                    0 <= x - left - width <= 14
+                    and abs(top - y) <= 5
+                    and 0 < w <= 60
+                    and 0 < width <= 60
+                    and 0 < h <= 30
+                    and 0 < height <= 30
+                    and x + w <= WIDTH
+                    and max(y + h, top + height) <= 260
+                ):
+                    targets.append(
+                        ((left + x + w) // 2, 1390 + (min(y, top) + max(y + h, top + height)) // 2)
+                    )
+            previous = fields if fields[11].lower() == "copy" else None
+        return targets[0] if len(targets) == 1 else None
 
 
 @contextmanager
@@ -773,6 +866,54 @@ def check_battery():
     require(source[1] == "AC Power" or int(value[1]) >= 20, "low_battery")
 
 
+def parcel(dump):
+    """Reassemble only the hex words, ignoring the printable gutter."""
+    result = re.fullmatch(rb"Result: Parcel\((.*)\)", dump.strip(), re.S)
+    if not result:
+        return None
+    data = bytearray()
+    lines = result[1].strip().splitlines()
+    for line in lines:
+        match = re.fullmatch(
+            rb"(?:0x([0-9a-fA-F]{1,8}):\s*)?((?:[0-9a-fA-F]{8}\s+){1,4})'.*'", line.strip()
+        )
+        if not match:
+            return None
+        # Short replies, including an empty clipboard, can fit on one unnumbered line.
+        if match[1] is None:
+            if len(lines) != 1:
+                return None
+        elif int(match[1], 16) != len(data):
+            return None
+        for word in match[2].split():
+            data.extend(int(word, 16).to_bytes(4, "little"))
+    if len(data) < 8 or any(data[:4]):
+        return None
+    return bytes(data)
+
+
+def copied(data):
+    if not any(data[4:8]):
+        return redroid.share(reason="empty")
+    # Android writes the clip text as UTF-8. TextLinks may add a UTF-16LE copy later.
+    # Every marker must belong to the same complete, word-aligned HTTPS string.
+    link = None
+    for marker in re.finditer(rb"://|:\0/\0/\0", data):
+        unit, encoding = (1, "utf-8") if marker[0] == b"://" else (2, "utf-16-le")
+        start = marker.start() - 5 * unit
+        if start < 12 or start % 4:
+            return redroid.share(reason="format")
+        length = int.from_bytes(data[start - 4 : start], "little")
+        end = start + unit * length
+        if data[end : end + unit] != bytes(unit):
+            return redroid.share(reason="format")
+        value = data[start:end].decode(encoding, errors="replace")
+        if not redroid.SHARE_LINK.fullmatch(value) or link is not None and link != value:
+            return redroid.share(reason="format")
+        link = value
+    return redroid.share(link)
+
+
 class Tablet:
     def __init__(self, args, child):
         self.args = args
@@ -780,6 +921,7 @@ class Tablet:
         self.waited = set()
         self.last_month = ""
         self.entered = False
+        self.clipboard_denied = False
 
     def shell(self, *args):
         return redroid.binary("adb", ["-s", self.args.serial, "shell", *args]).decode().strip()
@@ -845,7 +987,7 @@ class Tablet:
         self.expect(page)
         return Screen(self.args)
 
-    def arrive(self, page, look, limit=10):
+    def arrive(self, page, look, *, retry=SETTLING):
         """Read only. Give a page time to open before calling it unknown."""
         start = time.monotonic()
         while True:
@@ -853,7 +995,7 @@ class Tablet:
                 screen = self.screen(page)
                 return screen, look(screen)
             except Stop as exc:
-                if str(exc) not in SETTLING or time.monotonic() - start > limit:
+                if str(exc) not in retry or time.monotonic() - start > 10:
                     raise
             self.wait(1)
 
@@ -976,6 +1118,78 @@ class Tablet:
         screen.fresh()
         return screen, notice, pictures
 
+    def clipboard(self):
+        if self.clipboard_denied:
+            return None
+        self.time_left()
+        command = ["service", "call", "clipboard", "4", "s16", "com.android.shell", "i32", "0"]
+        try:
+            data = parcel(redroid.binary("adb", ["-s", self.args.serial, "shell", *command]))
+        except (redroid.Stop, OSError, media.MediaError, subprocess.SubprocessError):
+            return None
+        if data is None:
+            self.clipboard_denied = True
+        return data
+
+    def poll_clipboard(self, before):
+        deadline = time.monotonic() + 5
+        old_link = copied(before)["share_link"]
+        while time.monotonic() < deadline:
+            data = self.clipboard()
+            if data is None:
+                return redroid.share(reason="denied")
+            if data != before:
+                result = copied(data)
+                if not old_link or result["share_link"] != old_link:
+                    return result
+            self.wait(0.5)
+        return redroid.share(reason="stale")
+
+    def copy_link(self, progress):
+        before = self.clipboard()
+        if before is None:
+            return redroid.share(reason="denied")
+        screen, notice, _ = self.player()
+        if notice or not (target := share_icon(screen.gray)):
+            return redroid.share(reason="icon")
+        try:
+            self.send(PLAYER, screen, "tap", *target)
+        except Stop as exc:
+            if str(exc) == "stale_screen":
+                return redroid.share(reason="icon")
+            raise
+
+        deadline = time.monotonic() + 10
+        result = redroid.share(reason="menu")
+        for opening in (True, False):
+            while True:
+                screen, sheet = self.arrive(PLAYER, Screen.share_sheet)
+                if sheet == opening or time.monotonic() >= deadline:
+                    break
+                self.wait(1)
+            if not sheet:
+                return result
+            for attempt in range(2):
+                try:
+                    target = screen.copy_target() if opening else None
+                    action = ("tap", *target) if target else ("keyevent", "BACK")
+                    self.send(PLAYER, screen, *action)
+                    break
+                except Stop as exc:
+                    if attempt or str(exc) != "stale_screen":
+                        raise
+                    screen, sheet = self.arrive(
+                        PLAYER, Screen.share_sheet, retry=SETTLING - {"stale_screen"}
+                    )
+                    if not sheet:
+                        return result
+            if not target:
+                break
+            deadline = progress.save_after = time.monotonic() + 10
+            result = self.poll_clipboard(before)
+        self.arrive(PLAYER, lambda s: require(not s.share_sheet()))
+        return redroid.share(reason="menu" if opening else "stale")
+
     def before_publish(self):
         self.check()
         _, notice, _ = self.player()
@@ -983,7 +1197,8 @@ class Tablet:
         self.time_left()
 
     def back(self):
-        self.send(PLAYER, self.screen(PLAYER), "keyevent", "BACK")
+        screen, _ = self.arrive(PLAYER, lambda s: undimmed_arrow(s.gray))
+        self.send(PLAYER, screen, "keyevent", "BACK")
 
 
 class Progress:
@@ -991,6 +1206,7 @@ class Progress:
 
     def __init__(self):
         self.start = self.idle = time.monotonic()
+        self.save_after = self.start
         self.budget = 300
         self.pages = 0
         self.high = {}
@@ -1101,10 +1317,13 @@ def playback(tablet, progress, reopened):
     start = time.monotonic()
     args = tablet.args
     for offset in (10, 20, 30):
-        tablet.wait(max(0, min(progress.left(), start + offset - time.monotonic())))
+        due = start + offset
+        tablet.wait(max(0, min(progress.left(), due - time.monotonic())))
         if progress.left() <= 0:
             return outcome("failed", "timeout")
-        progress.observe(tablet)
+        notice = progress.observe(tablet)
+        if offset < 30 and not reopened and not notice and args.share["share_reason"] == "icon":
+            args.share = tablet.copy_link(progress)
 
     def long(seconds):
         if seconds and seconds > args.max_seconds:
@@ -1112,8 +1331,9 @@ def playback(tablet, progress, reopened):
                 "skipped", "possible_long", kind="video", duration_s=seconds, review="possible_long"
             )
 
-    if result := long(progress.growing()):
-        return result
+    delay = min(progress.left(), progress.save_after - time.monotonic())
+    if delay > 0:
+        tablet.wait(delay)
     limited = Counter()
     args.recent_only = True
     tries = 0
@@ -1123,6 +1343,9 @@ def playback(tablet, progress, reopened):
         tablet.check()
         _, before, pictures = tablet.player()
         progress.pictures |= pictures
+        # The clipboard overlay can hide the picture bar during the third scan.
+        if not tries and (skipped := long(progress.growing())):
+            return skipped
         tablet.time_left()
         began = time.monotonic()
         code, result = redroid.save_result(args)
@@ -1181,10 +1404,13 @@ class Run:
     def report(self, stop):
         counts = Counter()
         reasons = Counter()
+        links = Counter()
         items = []
         for index, (row, result) in enumerate(self.results.values(), 1):
             status = result["status"]
             counts[status] += 1
+            if "share_reason" in row:
+                links[row["share_reason"] or "copied"] += 1
             for reason in dict.fromkeys((result["reason"], row.get("review"), result["review"])):
                 if not reason:
                     continue
@@ -1201,6 +1427,7 @@ class Run:
             skipped=counts["skipped"],
             failed=counts["failed"],
             reasons=reasons,
+            links=links,
             items=items,
         )
 
@@ -1273,6 +1500,7 @@ class Run:
                     if self.completed(row):
                         return row, layout
                 fresh = not row.get("attempts")
+                args.share = redroid.share(row.get("share_link"), reason="icon")
             row["date_precision"] = target.precision
             args.card_date = row["card_date"]
             args.title = screen.read(
@@ -1306,7 +1534,7 @@ class Run:
                 if fresh and result["status"] == "already_saved":
                     result["review"] = "first_already_saved"
                 self.results[id(row)] = (row, result)
-                self.book.write(row, **result)
+                self.book.write(row, **result, **args.share)
                 if result["status"] == "failed":
                     self.failures += 1
                 elif result["status"] in SUCCESS:

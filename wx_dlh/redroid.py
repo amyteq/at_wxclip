@@ -12,6 +12,7 @@ import os
 import re
 import struct
 import subprocess
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
@@ -24,6 +25,27 @@ from tempfile import TemporaryDirectory
 
 from wx_dlh import downloader, extract, frames, media, pipeline, postprocess
 from wx_dlh.capture import CaptureLog
+
+SHARE_FIELDS = {"share_link", "share_reason"}
+SHARE_REASONS = ("icon", "denied", "menu", "stale", "empty", "format")
+SHARE_LINK = re.compile(r"https://weixin\.qq\.com/sph/[A-Za-z0-9]{1,64}")
+
+
+def share(link=None, reason="format"):
+    if link is not None and SHARE_LINK.fullmatch(link):
+        return dict(share_link=link, share_reason=None)
+    return dict(share_link=None, share_reason=reason)
+
+
+def valid_share(row):
+    if SHARE_FIELDS.isdisjoint(row):
+        return True
+    if not SHARE_FIELDS.issubset(row):
+        return False
+    link, reason = row["share_link"], row["share_reason"]
+    if link is None:
+        return reason in SHARE_REASONS
+    return reason is None and isinstance(link, str) and SHARE_LINK.fullmatch(link) is not None
 
 
 def card_date(value: str) -> str:
@@ -435,7 +457,14 @@ def save_result(args):
 
 
 def command(args):
+    if args.share_link is not None:
+        args.share = share(args.share_link)
     code, result = save_result(args)
+    if args.share_link is not None:
+        if result["status"] == "already_saved":
+            print("Already saved. Share link was not recorded.", file=sys.stderr)
+        elif args.share["share_reason"]:
+            print("Invalid share link. Ignoring the supplied value.", file=sys.stderr)
     print(json.dumps(result, allow_nan=False))
     return code
 
@@ -650,7 +679,7 @@ def filename(record):
 
 
 def valid_record(record):
-    if not isinstance(record, dict) or record.get("source") != "Redroid":
+    if not isinstance(record, dict) or record.get("source") != "Redroid" or not valid_share(record):
         return False
     if not all(
         isinstance(record.get(k), str)
@@ -806,6 +835,7 @@ def publish(args, selected, *, video):
     if os.path.lexists(path):
         raise Stop("conflict")
     staged = selected[0].info.path if video else build_bundle(selected, path, row)
+    row.update(getattr(args, "share", {}))
     row["saved_at"] = datetime.now(UTC).isoformat()
     log = CaptureLog(settings.capture_dir, name="redroid")
     if log.path.is_symlink():
