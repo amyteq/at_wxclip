@@ -23,6 +23,8 @@ from wx_dlh.__main__ import main
 ROOT = Path(__file__).parents[1]
 WHICH = shutil.which
 LOCAL_PAIR = setup.local_pair
+READ_DOTENV = config.read_dotenv
+DETECT_OS = trust.detect_os
 
 
 def unexpected(*args, **kwargs):
@@ -139,6 +141,7 @@ def test_language(monkeypatch, raw, expected):
         ("ARM64", "arm64"),
         ("i686", "other"),
         ("armv7l", "other"),
+        ("x86_32", "other"),
         ("", "unknown"),
         ("secret-host", "unknown"),
     ],
@@ -206,12 +209,19 @@ def test_minimums_and_precedence():
             (0, "free"),
             (errno.EADDRINUSE, "busy"),
             (10048, "busy"),
+            ("winerror", "busy"),
             (errno.EACCES, "unknown"),
             (errno.EINVAL, "unknown"),
         ]
     ],
 )
 def test_port(monkeypatch, number, code, expected):
+    events = fake_ports(monkeypatch, {number: code})
+    assert setup.port(number) == expected
+    assert events == [False, ("127.0.0.1", number), "closed"]
+
+
+def fake_ports(monkeypatch, errors):
     events = []
 
     class Socket:
@@ -223,6 +233,12 @@ def test_port(monkeypatch, number, code, expected):
 
         def bind(self, target):
             events.append(target)
+            assert target[0] == "127.0.0.1"
+            code = errors.pop(target[1])
+            if code == "winerror":
+                error = OSError(PRIVATE)
+                error.winerror = 10048
+                raise error
             if code:
                 raise OSError(code, "secret-host")
 
@@ -230,8 +246,7 @@ def test_port(monkeypatch, number, code, expected):
             events.append("closed")
 
     monkeypatch.setattr(socket, "socket", Socket)
-    assert setup.port(number) == expected
-    assert events == [False, ("127.0.0.1", number), "closed"]
+    return events
 
 
 @pytest.mark.parametrize(
@@ -262,15 +277,22 @@ FLATPAK = "flatpak list --app --columns=application,version"
 
 
 def fake_commands(monkeypatch, commands):
+    calls = []
+
     def run(argv, *, timeout, stdin):
         assert timeout == 2 and stdin == subprocess.DEVNULL
-        value = commands[" ".join(argv)]
+        key = tuple(argv) if tuple(argv) in commands else " ".join(argv)
+        if isinstance(key, str):
+            assert argv == key.split()
+        calls.append(key)
+        value = commands[key]
         if isinstance(value, BaseException):
             raise value
         code, text = value if isinstance(value, tuple) else (0, value)
         return subprocess.CompletedProcess(argv, code, text, PRIVATE)
 
     monkeypatch.setattr(trust, "run_default", run)
+    return calls
 
 
 @pytest.fixture
@@ -280,29 +302,29 @@ def machine(monkeypatch):
         "docker --version": "Docker version 29.1.0, build " + PRIVATE,
         "docker compose version --short": "v2.34.1-desktop.1",
         "bash --version": "GNU bash, version 5.1.0(1)-release",
-        FLATPAK: "com.tencent.WeChat\t4.0.1.11\nother\t" + PRIVATE,
+        FLATPAK: "other\t" + PRIVATE + "\n\ncom.tencent.WeChat\t4.0.1.11",
     }
     fake_commands(monkeypatch, commands)
-    monkeypatch.setattr(trust, "detect_os", lambda: "linux")
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(trust, "detect_os", lambda: DETECT_OS(sys.platform))
+    monkeypatch.delenv("WSL_DISTRO_NAME", raising=False)
+    monkeypatch.delenv("WSL_INTEROP", raising=False)
+
+    def release(path):
+        assert sys.platform == "linux" and path == Path("/proc/sys/kernel/osrelease")
+        return "6.9.4"
+
+    monkeypatch.setattr(Path, "read_text", release)
+
+    tools = {
+        "darwin": "security openssl",
+        "win32": "certutil",
+        "linux": "make cc openssl certutil flatpak bash xauth mcookie setsid timeout sha256sum",
+        "freebsd": "",
+    }
 
     def which(key):
-        assert key in [
-            "uv",
-            "docker",
-            "bash",
-            "git",
-            "make",
-            "cc",
-            "openssl",
-            "certutil",
-            "security",
-            "flatpak",
-            "xauth",
-            "mcookie",
-            "setsid",
-            "timeout",
-            "sha256sum",
-        ]
+        assert key in ("uv docker git " + tools[sys.platform]).split()
         return key
 
     monkeypatch.setattr(shutil, "which", which)
@@ -316,14 +338,15 @@ def machine(monkeypatch):
     monkeypatch.setenv("LANGUAGE", "zh-Hant-TW:en")
     monkeypatch.delenv("DISPLAY", raising=False)
     monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
-    monkeypatch.setattr(setup, "port", lambda n: {8899: "free", 8080: "busy"}[n])
+    fake_ports(monkeypatch, {8899: 0, 8080: errno.EADDRINUSE})
     return commands
 
 
-def registry(monkeypatch, app):
+def registry(monkeypatch, app, name="微信"):
     seen = []
 
     def open_key(root, key, reserved, mask):
+        assert root in (1, 2)
         assert key in [
             r"Software\Microsoft\Windows\CurrentVersion\Uninstall" + "\\" + name
             for name in ("Weixin", "WeChat")
@@ -337,9 +360,10 @@ def registry(monkeypatch, app):
         if isinstance(app, Exception):
             raise app
         if key == "DisplayName":
-            return "微信", 1
-        if app == "conflict":
-            return f"4.{root}", 1
+            return name, 1
+        assert name in ("微信", "Weixin", "WeChat")
+        if isinstance(app, dict):
+            return app[root], 7 if isinstance(app[root], list) else 1
         if app is None:
             raise FileNotFoundError
         return app, 1
@@ -360,6 +384,38 @@ def registry(monkeypatch, app):
     return seen
 
 
+@pytest.mark.parametrize("name,expected", [("Other", "missing"), ("WeChat", "found")])
+def test_registry_names(monkeypatch, name, expected):
+    registry(monkeypatch, {1: ["4.1", "4.2"], 2: ""}, name)
+    assert setup.wechat("windows") == expected
+
+
+def mac_info(patch, value):
+    def open_info(path, mode):
+        assert path == MAC_INFO and mode == "rb"
+        if isinstance(value, Exception):
+            raise value
+        data = {"CFBundleShortVersionString": value} if value else {}
+        return io.BytesIO(plistlib.dumps(data))
+
+    patch.setattr(Path, "open", open_info)
+
+
+def windows_api(patch, display_language, major=10, build=26100, kind=1):
+    patch.setattr(sys, "platform", "win32")
+    patch.setattr(os, "uname", unexpected)
+    patch.setattr(
+        sys,
+        "getwindowsversion",
+        lambda: SimpleNamespace(major=major, minor=0, build=build, product_type=kind),
+        raising=False,
+    )
+    api = SimpleNamespace(GetUserDefaultUILanguage=display_language)
+    patch.setattr(setup.ctypes, "windll", SimpleNamespace(kernel32=api), raising=False)
+    patch.delenv("PROCESSOR_ARCHITEW6432", raising=False)
+    patch.setenv("PROCESSOR_ARCHITECTURE", "AMD64")
+
+
 @pytest.mark.parametrize(
     ("system", "value", "want"),
     [
@@ -374,13 +430,6 @@ def registry(monkeypatch, app):
     ],
 )
 def test_app_sources(monkeypatch, system, value, want):
-    def open_info(path, mode):
-        assert path == MAC_INFO and mode == "rb"
-        if isinstance(value, Exception):
-            raise value
-        data = {"CFBundleShortVersionString": value} if value else {}
-        return io.BytesIO(plistlib.dumps(data))
-
     seen = registry(monkeypatch, value)
     output = "com.tencent.WeChat.fake\t4.1\n"
     if isinstance(value, PermissionError):
@@ -389,7 +438,7 @@ def test_app_sources(monkeypatch, system, value, want):
         output += "com.tencent.WeChat\t" + (value or "")
     fake_commands(monkeypatch, {FLATPAK: output})
     with monkeypatch.context() as patch:
-        patch.setattr(Path, "open", open_info)
+        mac_info(patch, value)
         assert setup.read(setup.wechat, system) == want
     if system == "windows" and not isinstance(value, PermissionError):
         assert len(set(seen)) == 8
@@ -397,27 +446,36 @@ def test_app_sources(monkeypatch, system, value, want):
 
 @pytest.mark.parametrize(
     ("major", "build", "kind", "win11"),
-    [(10, 22000, 1, True), (10, 21999, 1, False), (10, 26100, 3, False), (6, 22000, 1, False)],
+    [
+        (10, 22000, 1, True),
+        (10, 21999, 1, False),
+        (10, 26100, 3, False),
+        (6, 22000, 1, False),
+        (10, 123456, 1, None),
+    ],
 )
 def test_windows(machine, monkeypatch, major, build, kind, win11):
-    monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.setattr(trust, "detect_os", lambda: "windows")
-    monkeypatch.setattr(
-        sys,
-        "getwindowsversion",
-        lambda: SimpleNamespace(major=major, minor=0, build=build, product_type=kind),
-        raising=False,
-    )
+    windows_api(monkeypatch, lambda: 0x7C04, major, build, kind)
     monkeypatch.setenv("PROCESSOR_ARCHITEW6432", "ARM64")
     monkeypatch.setenv("PROCESSOR_ARCHITECTURE", "x86")
-    api = SimpleNamespace(GetUserDefaultUILanguage=lambda: 0x7C04)
-    monkeypatch.setattr(setup.ctypes, "windll", SimpleNamespace(kernel32=api), raising=False)
     registry(monkeypatch, "4.1.15.12")
     h = setup.probe()
-    assert h.windows11 is win11 and h.cpu == "arm64" and h.language.startswith("zh")
-    assert h.release == f"{major}.0.{build}" and h.items["wechat"] == "4.1.15"
-    registry(monkeypatch, "conflict")
+    assert h.windows11 is win11 and h.cpu == "arm64" and h.language == "zh"
+    assert h.release == (f"{major}.0.{build}" if win11 is not None else "unknown")
+    assert h.items["wechat"] == "4.1.15"
+    registry(monkeypatch, {1: "4.1", 2: "4.2"})
     assert setup.wechat("windows") == "unknown"
+
+
+@pytest.mark.parametrize("number,language", [(0x04, "zh"), (0x7804, "zh"), (0xFFFF, "unknown")])
+def test_windows_missing_sources(machine, monkeypatch, number, language):
+    windows_api(monkeypatch, lambda: number)
+    monkeypatch.delattr(sys, "getwindowsversion")
+    monkeypatch.setitem(sys.modules, "winreg", None)
+    monkeypatch.delenv("PROCESSOR_ARCHITECTURE")
+    h = setup.probe()
+    assert (h.release, h.windows11, h.language) == ("unknown", None, language)
+    assert h.cpu == h.items["wechat"] == "unknown"
 
 
 @pytest.mark.parametrize(
@@ -438,12 +496,13 @@ def test_mac(machine, monkeypatch, model, cpu, group):
             "sysctl -n machdep.cpu.brand_string": model,
         }
     )
-    monkeypatch.setattr(trust, "detect_os", lambda: "macos")
+    monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setattr(setup.platform, "mac_ver", lambda: ("26.4.1", (), PRIVATE))
     if group == "needs":
         monkeypatch.setattr(os, "uname", lambda: SimpleNamespace(machine="arm64"))
-    monkeypatch.setattr(setup, "wechat", lambda system: "4.2.1")
-    h = setup.probe()
+    with monkeypatch.context() as patch:
+        mac_info(patch, "4.2.1")
+        h = setup.probe()
     assert (h.release, h.language, h.cpu) == ("26.4.1", "zh-Hans-CN", cpu)
     assert setup.assess(h, 6, setup.EN)[0] == group
 
@@ -452,6 +511,8 @@ def test_mac(machine, monkeypatch, model, cpu, group):
     "bad",
     [
         (2, PRIVATE),
+        "xx 9.8.7",
+        b"uv 9.8.7",
         PRIVATE,
         PermissionError(PRIVATE),
         subprocess.TimeoutExpired("uv", 2),
@@ -472,8 +533,6 @@ def test_probe_failures(machine, bad):
 )
 def test_language_failure(machine, monkeypatch, capsys, failure):
     system = "windows" if failure == "win" else "macos"
-    monkeypatch.setattr(trust, "detect_os", lambda: system)
-    monkeypatch.setattr(setup, "wechat", lambda system: "4.2.1")
     calls = []
 
     def broken_language():
@@ -481,14 +540,16 @@ def test_language_failure(machine, monkeypatch, capsys, failure):
         raise OSError(PRIVATE)
 
     if system == "windows":
-        monkeypatch.setattr(sys, "platform", "win32")
-        monkeypatch.setattr(setup, "windows_version", lambda: ("10.0.26100", True))
-        api = SimpleNamespace(GetUserDefaultUILanguage=broken_language)
-        monkeypatch.setattr(setup.ctypes, "windll", SimpleNamespace(kernel32=api), raising=False)
+        windows_api(monkeypatch, broken_language)
+        registry(monkeypatch, "4.2.1")
     else:
+        monkeypatch.setattr(sys, "platform", "darwin")
+        mac_info(monkeypatch, "4.2.1")
         monkeypatch.setattr(setup.platform, "mac_ver", lambda: ("26.4", (), ""))
         machine["defaults read -g AppleLanguages"] = failure
         machine["sysctl -n machdep.cpu.brand_string"] = "Apple M5"
+        if failure == PRIVATE:
+            assert setup.ui_language("macos") == "unknown"
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
     monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
 
@@ -506,9 +567,14 @@ def test_language_failure(machine, monkeypatch, capsys, failure):
 
 
 def test_missing_and_late(machine, monkeypatch):
+    def unavailable():
+        raise OSError(PRIVATE)
+
+    monkeypatch.setattr(os, "uname", unavailable)
     monkeypatch.setattr(shutil, "which", lambda k: None)
     machine.clear()
     h = setup.probe()
+    assert h.release == h.cpu == "unknown"
     for key in ("uv", "docker", "compose", "bash", "flatpak"):
         assert h.items[key] == "missing"
     assert h.items["wechat"] == "unknown"
@@ -661,8 +727,8 @@ def check_cases():
     )
     linux_app = ("微信（Flatpak） 4.1.15", "WeChat (Flatpak) 4.1.15")
 
-    def heading(system, cpu):
-        return join_text(system, "· CPU", cpu, ("· 界面语言 en", "· UI language en"))
+    def heading(system, cpu, language="en"):
+        return join_text(system, "· CPU", cpu, ("· 界面语言", "· UI language"), language)
 
     def tools(app):
         return join_text(
@@ -671,24 +737,50 @@ def check_cases():
             ("· 8899 空闲 · 8080 空闲", "· 8899 free · 8080 free"),
         )
 
+    language = ("zh-CN", "en-US")
     yield pytest.param(
-        host("macos", "arm64", "26.4", wechat="4.1.15"),
-        [heading(mac, "arm64"), "Mac Apple M5", tools(mac_app)],
+        "mac-m5",
+        [heading(mac, "arm64", language), "Mac Apple M5", tools(mac_app)],
         (ready, wrong_os, wrong_os, ready, wrong_os, ready),
         id="mac-m5",
     )
     yield pytest.param(
-        host("windows", "x64", "10.0.26100", wechat="4.1.15"),
-        [heading(windows, "x64"), tools(win_app)],
+        "windows",
+        [heading(windows, "x64", language), tools(win_app)],
         (wrong_os, ready, wrong_os, ready, wrong_os, wrong_os),
         id="windows-11",
     )
-    yield pytest.param(
-        host("linux", "x64", "6.9.4", wechat="4.1.15"),
-        [heading(linux, "x64"), tools(linux_app)],
-        (wrong_os, wrong_os, ready, (LINUX_DOCKER, ""), ready, wrong_os),
-        id="linux-x64",
+    runtime = (
+        NEEDS,
+        ("私有可写运行目录 (0700) 缺失", "private writable runtime directory (0700) missing"),
     )
+    for case, gateway in (
+        ("LANG", ready),
+        ("LC_MESSAGES", ready),
+        ("LC_ALL", ready),
+        ("root", (NEEDS, ("非 root 桌面用户 缺失", "non-root desktop user missing"))),
+        ("no desktop", (NEEDS, ("本地 X 桌面 缺失", "local X desktop missing"))),
+        ("no runtime", runtime),
+        ("regular file", runtime),
+        ("wrong mode", runtime),
+        (
+            "unknown uid",
+            (
+                NEEDS,
+                (
+                    "非 root 桌面用户 未知, 私有可写运行目录 (0700) 未知",
+                    "non-root desktop user unknown, private writable runtime directory "
+                    "(0700) unknown",
+                ),
+            ),
+        ),
+    ):
+        yield pytest.param(
+            case,
+            [heading(linux, "x64", language), tools(linux_app)],
+            (wrong_os, wrong_os, ready, (LINUX_DOCKER, ""), gateway, wrong_os),
+            id=f"linux-{case}",
+        )
     yield pytest.param(
         setup.Host("unknown"),
         [
@@ -829,8 +921,8 @@ def check_cases():
         id="windows-no-wechat",
     )
     yield pytest.param(
-        host("macos", "x64", "26.4", model="intel", wechat="4.1.15"),
-        [heading(mac, "x64"), "Mac Intel", tools(mac_app)],
+        "mac-intel",
+        [heading(mac, "x64", language), "Mac Intel", tools(mac_app)],
         (untested, wrong_os, wrong_os, untested, wrong_os, wrong_model),
         id="mac-intel",
     )
@@ -865,9 +957,7 @@ def check_cases():
     )
 
 
-@pytest.mark.parametrize("lang", ["zh", "en"])
-@pytest.mark.parametrize("h,header,groups", list(check_cases()))
-def test_check_screen(monkeypatch, capsys, h, header, groups, lang):
+def check_screen(header, groups):
     expected = list(header)
     expected.append(
         (
@@ -887,21 +977,109 @@ def test_check_screen(monkeypatch, capsys, h, header, groups, lang):
                 join_text("  ", guide_link(number)),
             ]
         )
-    args = ["setup", "--check"]
-    if h == "wsl":
-        monkeypatch.setattr(trust, "is_wsl", lambda: True)
-        detect = trust.detect_os
-        monkeypatch.setattr(trust, "detect_os", lambda: detect("linux"))
-        monkeypatch.setattr(sys, "platform", "linux")
-        monkeypatch.setattr(sys, "version_info", (3, 11, 0))
-        monkeypatch.setenv("LANGUAGE", "zh_CN" if lang == "zh" else "en_US")
+    return expected
+
+
+def linux_session(patch, case, language):
+    patch.delenv("LANGUAGE")
+    for key in ("LC_ALL", "LC_MESSAGES"):
+        patch.delenv(key, raising=False)
+    patch.setenv("LANG", language + ".UTF-8")
+    if case in ("LC_ALL", "LC_MESSAGES"):
+        patch.setenv("LANG", "de_DE")
+        patch.setenv("LC_MESSAGES", "fr_FR")
+        patch.setenv(case, language)
+    patch.setenv("DISPLAY", ":12.0")
+    patch.setenv("XDG_RUNTIME_DIR", "/private/session")
+    uid = 0 if case == "root" else 1000
+
+    def user():
+        if case == "unknown uid":
+            raise OSError(PRIVATE)
+        return uid
+
+    def inspect(path):
+        if path == Path("/tmp/.X11-unix/X12"):
+            if case == "no desktop":
+                raise FileNotFoundError
+            return SimpleNamespace(st_mode=stat.S_IFSOCK)
+        assert path == Path("/private/session") and case != "unknown uid"
+        if case == "no runtime":
+            raise FileNotFoundError
+        kind = stat.S_IFREG if case == "regular file" else stat.S_IFDIR
+        return SimpleNamespace(
+            st_mode=kind | (0o755 if case == "wrong mode" else 0o700), st_uid=uid
+        )
+
+    def access(path, mode, *, effective_ids):
+        assert path == "/private/session" and mode == os.W_OK | os.X_OK and effective_ids
+        return True
+
+    patch.setattr(os, "geteuid", user)
+    patch.setattr(Path, "lstat", inspect)
+    patch.setattr(os, "access", access)
+
+
+def check_machine(machine, patch, case, lang):
+    language = "zh_CN" if lang == "zh" else "en_US"
+    patch.setattr(sys, "version_info", (3, 11, 0, "final", 0))
+    patch.setattr(Path, "open", unexpected)
+    patch.setattr(Path, "lstat", unexpected)
+    patch.setattr(os, "geteuid", unexpected)
+    patch.setattr(setup.platform, "mac_ver", unexpected)
+    patch.setattr(sys, "getwindowsversion", unexpected, raising=False)
+    if case == "wsl":
+        machine.clear()
+        patch.setattr(os, "uname", unexpected)
+        patch.setenv("WSL_DISTRO_NAME", "test")
+        patch.setenv("LANGUAGE", language)
+        patch.setattr(shutil, "which", unexpected)
+        patch.setattr(socket, "socket", unexpected)
+        return
+    fake_ports(patch, {8899: 0, 8080: 0})
+    machine.update(
+        {
+            "uv --version": "uv 0.8.1",
+            "docker --version": "Docker version 28.0",
+            "docker compose version --short": "v2.0",
+        }
+    )
+    if case == "windows":
+        windows_api(patch, lambda: 0x804 if lang == "zh" else 0x409)
+        if lang == "zh":
+            patch.setenv("PROCESSOR_ARCHITECTURE", "x86")
+            patch.setenv("PROCESSOR_ARCHITEW6432", "AMD64")
+        registry(patch, "4.1.15.12", "Weixin")
+    elif case in ("mac-m5", "mac-intel"):
+        patch.setattr(sys, "platform", "darwin")
+        machine["defaults read -g AppleLanguages"] = f'("{language}", "de-DE")'
+        machine["sysctl -n machdep.cpu.brand_string"] = (
+            "Apple M5" if case == "mac-m5" else "Intel(R) Core"
+        )
+        patch.setattr(setup.platform, "mac_ver", lambda: ("26.4", (), PRIVATE))
+        mac_info(patch, "4.1.15.12")
+    else:
+        machine[FLATPAK] = "com.tencent.WeChat\t4.1.15.12"
+        linux_session(patch, case, language)
+        return
+    del machine[FLATPAK], machine["bash --version"]
+
+
+@pytest.mark.parametrize("lang", ["zh", "en"])
+@pytest.mark.parametrize("h,header,groups", list(check_cases()))
+def test_check_screen(machine, monkeypatch, capsys, h, header, groups, lang):
+    if isinstance(h, str):
+        with monkeypatch.context() as patch:
+            check_machine(machine, patch, h, lang)
+            calls = fake_commands(patch, machine)
+            assert main(["setup", "--check"]) == 0
+            assert sorted(calls) == sorted(machine)
     else:
         monkeypatch.setattr(setup, "probe", lambda: h)
-        args.extend(["--lang", lang])
-    assert main(args) == 0
+        assert main(["setup", "--check", "--lang", lang]) == 0
     out, err = capsys.readouterr()
     assert not err
-    assert_screen(out, lang, expected)
+    assert_screen(out, lang, check_screen(header, groups))
 
 
 @pytest.mark.parametrize("side", ["stdin", "stdout", "exception", "gone"])
@@ -924,7 +1102,6 @@ def test_no_tty(machine, monkeypatch, capsys, side, lang):
 def terminal(monkeypatch, capsys):
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
     monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
-    monkeypatch.setattr(setup, "certificate", unexpected)
     monkeypatch.setattr(shutil, "which", lambda name: {"wx-dlh": name}[name])
     monkeypatch.delenv("WX_DLH_BOOTSTRAP", raising=False)
 
@@ -941,7 +1118,7 @@ def terminal(monkeypatch, capsys):
             value = pending.pop(0)
             if isinstance(value, BaseException):
                 raise value
-            return value
+            return value() if callable(value) else value
 
         monkeypatch.setattr("builtins.input", answer)
         monkeypatch.setattr(setup, "probe", lambda: h)
@@ -963,6 +1140,8 @@ def terminal(monkeypatch, capsys):
         ("2; run", 2),
         ("7", 2),
         (EOFError(), 1),
+        (OSError(PRIVATE), 1),
+        (ValueError(PRIVATE), 1),
         (KeyboardInterrupt(), 130),
     ],
 )
@@ -1243,7 +1422,7 @@ def summary(verified, pending, uncertain, manual, link):
 
 
 def screen_case(h, number, answers, reads, lines, code=1, result=None, bootstrap=False):
-    events = [h.system, str(number)]
+    events = [h.system, h.cpu, str(number)]
     events.extend(
         "interrupt" if isinstance(r, KeyboardInterrupt) else "-".join(filter(None, r))
         for r in reads
@@ -1256,7 +1435,7 @@ def screen_case(h, number, answers, reads, lines, code=1, result=None, bootstrap
     if result is not None:
         events.append(type(result).__name__ if isinstance(result, BaseException) else str(result))
     if bootstrap:
-        events.append("bootstrap")
+        events.append("from-script")
     if result in (-2, 130) or any(
         isinstance(item, KeyboardInterrupt) for item in (*answers, *reads, result)
     ):
@@ -1288,6 +1467,9 @@ def ca_cases(system, number, target, later, prior, intro, effect, command, finis
         return screen_case(h, number, answers, reads, screen, result=result)
 
     yield done(prefix, [trusted], [TRUSTED])
+    unverified = host(system, "x64", model="intel") if system == "macos" else host(system, "arm64")
+    steps = [join_text(UNTESTED, ""), link, MANUAL, *intro, TRUSTED, *finish]
+    yield screen_case(unverified, number, prefix, [trusted], steps, 0)
     if number in (1, 2):
         yield done(prefix, [trusted], [TRUSTED], bootstrap=True)
     if number == 3:
@@ -1346,7 +1528,14 @@ def ca_cases(system, number, target, later, prior, intro, effect, command, finis
             answers = [" Y ", "yes"] if first == new else ["yes"]
             reads = [first, first]
             result = 0
-            for failure in (3, -2, 130, KeyboardInterrupt()):
+            for failure in (
+                3,
+                -2,
+                130,
+                KeyboardInterrupt(),
+                subprocess.SubprocessError(PRIVATE),
+                trust.TrustError(PRIVATE),
+            ):
                 reason = [FAILED] if failure == 3 else []
                 yield stop(
                     answers, reads, [*dialogue, *reason], pair, (), changes, command, failure
@@ -1519,25 +1708,26 @@ def stop_cases():
         [WINDOWS_CA],
         [*windows, *down, turn_off(QUIT_WIN)],
     )
-    yield screen_case(
-        host(),
-        4,
-        [],
-        [],
-        [
-            join_text(LINUX_DOCKER, ""),
-            guide_link(4),
-            MANUAL,
-            *CHECKOUT,
-            "mkdir -p ~/.config/wx-dlh/ca captures downloads processed",
-            *DOCKER_START,
-            "scripts/trust-ca.sh",
-            *linux,
-            *down,
-            *LINUX_OFF,
-        ],
-        0,
-    )
+    for cpu, group in (("x64", LINUX_DOCKER), ("arm64", UNTESTED)):
+        yield screen_case(
+            host("linux", cpu),
+            4,
+            [],
+            [],
+            [
+                join_text(group, ""),
+                guide_link(4),
+                MANUAL,
+                *CHECKOUT,
+                "mkdir -p ~/.config/wx-dlh/ca captures downloads processed",
+                *DOCKER_START,
+                "scripts/trust-ca.sh",
+                *linux,
+                *down,
+                *LINUX_OFF,
+            ],
+            0,
+        )
     yield screen_case(host(), 5, [], [], [join_text(READY, ""), guide_link(5), MANUAL, *GATEWAY], 0)
     m5 = host("macos", "arm64")
     m5.items.clear()
@@ -1553,24 +1743,29 @@ def stop_cases():
     desktop = "https://docs.docker.com/desktop/"
     no_git = ("git 缺失", "git missing")
     no_git_xauth = ("git 缺失, xauth 缺失", "git missing, xauth missing")
-    for number, system, keys, reason, advice in (
-        (1, "macos", "uv", ("uv 缺失", "uv missing"), [solve, WECHAT, uv, "https://brew.sh/"]),
-        (1, "macos", "wechat", MAC_MISSING, [solve, WECHAT, uv]),
-        (2, "windows", "certutil", ("certutil 缺失", "certutil missing"), [solve, WECHAT, uv]),
-        (2, "windows", "wechat", WINDOWS_MISSING, [solve, WECHAT, uv]),
-        (3, "linux", "make", ("make 缺失", "make missing"), [solve, LINUX_WECHAT, uv]),
-        (3, "linux", "wechat", join_text(LINUX_MISSING, FLATPAK_ONLY), [solve, LINUX_WECHAT, uv]),
-        (4, "linux", "git", no_git, [solve, LINUX_WECHAT, engine]),
-        (4, "macos", "git", no_git, [solve, WECHAT, desktop]),
-        (4, "windows", "git", no_git, [solve, WECHAT, desktop]),
-        (5, "linux", "git xauth", no_git_xauth, [solve, engine]),
-        (6, "macos", None, ("Apple M5 未知", "Apple M5 unknown"), []),
+    brew = [solve, WECHAT, uv, "https://brew.sh/"]
+    no_app = {"wechat": "missing"}
+    for number, system, items, reason, advice in (
+        (1, "macos", {"uv": "missing"}, ("uv 缺失", "uv missing"), brew),
+        (1, "macos", {"uv": "unknown"}, ("uv 未知", "uv unknown"), brew),
+        (1, "macos", no_app, MAC_MISSING, [solve, WECHAT, uv]),
+        (
+            2,
+            "windows",
+            {"certutil": "missing"},
+            ("certutil 缺失", "certutil missing"),
+            [solve, WECHAT, uv],
+        ),
+        (2, "windows", no_app, WINDOWS_MISSING, [solve, WECHAT, uv]),
+        (3, "linux", {"make": "missing"}, ("make 缺失", "make missing"), [solve, LINUX_WECHAT, uv]),
+        (3, "linux", no_app, join_text(LINUX_MISSING, FLATPAK_ONLY), [solve, LINUX_WECHAT, uv]),
+        (4, "linux", {"git": "missing"}, no_git, [solve, LINUX_WECHAT, engine]),
+        (4, "macos", {"git": "missing", "uv": "unknown"}, no_git, [solve, WECHAT, desktop]),
+        (4, "windows", {"git": "missing"}, no_git, [solve, WECHAT, desktop]),
+        (5, "linux", {"git": "missing", "xauth": "missing"}, no_git_xauth, [solve, engine]),
+        (6, "macos", {"model": "unknown"}, ("Apple M5 未知", "Apple M5 unknown"), []),
     ):
-        h = host(system, "arm64" if system == "macos" else "x64")
-        if keys:
-            h.items.update(dict.fromkeys(keys.split(), "missing"))
-        else:
-            h.model = "unknown"
+        h = host(system, "arm64" if system == "macos" else "x64", **items)
         link = guide_link(number)
         tail = summary((), (NAMES[number - 1],), (), [], link)
         yield screen_case(h, number, [], [], [join_text(NEEDS, reason), link, *advice, *tail])
@@ -1659,138 +1854,244 @@ def test_mac_rerun(terminal, monkeypatch):
     assert writes == [["wx-dlh", "ca", "--install"]]
 
 
-@pytest.mark.parametrize("lang", ["en", "zh"])
-@pytest.mark.parametrize("generated", [False, True])
-def test_linux_first_install(files, monkeypatch, terminal, lang, generated):
-    ca.cert_path(files).unlink()
-    ca.key_path(files).unlink()
-    anchors = files.parent / "anchors"
-    anchors.mkdir()
-    monkeypatch.setattr(trust, "ANCHOR_DIRS", [(str(anchors), "update-ca-trust")])
-    monkeypatch.setattr(shutil, "which", lambda name: {"update-ca-trust": name}[name])
-    monkeypatch.setattr(trust, "load_cert", lambda path: b"valid")
-    anchor = anchors / "wx-dlh-ca.crt"
-    monkeypatch.setattr(trust, "fingerprint", lambda path: {anchor: ca.digest(b"valid")}[path])
-    monkeypatch.setattr(trust.Trust, "apply", unexpected)
-    reads = []
+@pytest.fixture(scope="module")
+def certificates():
+    from mitmproxy.certs import Cert, create_ca
 
-    def check(system, docker):
-        if reads and generated:
-            ca.cert_path(files).touch()
-            ca.key_path(files).touch()
-            anchor.touch()
-        state = setup.certificate_state(system, docker)
-        reads.append(state[0])
-        return state
-
-    monkeypatch.setattr(setup, "certificate", check)
-    code, _ = terminal(host(), "3", "yes", "y", lang=lang)
-    assert reads == ["new", "match" if generated else "new"]
-    assert code == (0 if generated else 1)
+    return [Cert(create_ca("test", "mitmproxy", ca.KEY_SIZE)[1]).to_pem() for _ in range(2)]
 
 
 @pytest.fixture
-def files(tmp_path, monkeypatch):
+def files(tmp_path, monkeypatch, certificates):
     monkeypatch.setattr(setup, "local_pair", LOCAL_PAIR)
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
-    # Pin metadata on the simulated Mac, including when the suite runs as root.
-    file_info = setup.file_info
-
-    def owned(path):
-        info = file_info(path)
-        if info is None:
-            return None
-        return SimpleNamespace(st_uid=os.geteuid(), st_mode=info.st_mode & ~0o022)
-
-    monkeypatch.setattr(setup, "file_info", owned)
     monkeypatch.setattr(os, "geteuid", lambda: 1000, raising=False)
-    monkeypatch.setattr(config, "read_dotenv", lambda p: {})
     for key in ("XDG_CONFIG_HOME", "WX_DLH_CA_DIR", "WX_DLH_CA_HOST_DIR"):
         monkeypatch.delenv(key, raising=False)
     directory = tmp_path / ".config/wx-dlh/ca"
     directory.mkdir(parents=True)
-    ca.cert_path(directory).write_text("synthetic")
+    ca.cert_path(directory).write_bytes(certificates[0])
     ca.key_path(directory).touch()
+
+    # Pin metadata on the simulated Mac, including when the suite runs as root.
+    lstat = Path.lstat
+
+    def owned(path):
+        info = lstat(path)
+        return SimpleNamespace(st_uid=1000, st_mode=info.st_mode & ~0o022)
+
+    monkeypatch.setattr(Path, "lstat", owned)
     return directory
 
 
+@pytest.fixture
+def anchors(files, monkeypatch):
+    directory = files.parent / "anchors"
+    directory.mkdir()
+    monkeypatch.setattr(trust, "ANCHOR_DIRS", [(str(directory), "update-ca-trust")])
+    monkeypatch.setattr(shutil, "which", lambda name: {"update-ca-trust": name}[name])
+    return directory
+
+
+@pytest.mark.parametrize("lang", ["en", "zh"])
+@pytest.mark.parametrize("generated", [False, True])
+def test_linux_first_install(files, terminal, anchors, lang, generated):
+    public = ca.cert_path(files)
+    pem, fingerprint = public.read_bytes(), ca.fingerprint(public)
+    public.unlink()
+    ca.key_path(files).unlink()
+
+    def complete():
+        if generated:
+            public.write_bytes(pem)
+            ca.key_path(files).touch()
+            (anchors / "wx-dlh-ca.crt").write_bytes(pem)
+        return "y"
+
+    assert setup.certificate("linux", False) == ("new", "")
+    code, out = terminal(host(), "3", "yes", complete, lang=lang)
+    expected = ("match", fingerprint) if generated else ("new", "")
+    assert setup.certificate("linux", False) == expected
+    assert code == (0 if generated else 1)
+    assert localized(TRUSTED if generated else NOT_CREATED, lang) in out.splitlines()
+
+
 @pytest.mark.parametrize(
-    "kind", ["legacy", "no key", "no cert", "env", "dotenv", "invalid", "symlink"]
+    "kind",
+    [
+        "legacy",
+        "legacy link",
+        "extra file",
+        "no key",
+        "no cert",
+        "env",
+        "dotenv",
+        "dotenv directory",
+        "key link",
+        "key directory",
+        "public directory",
+        "file for folder",
+    ],
 )
 def test_untrusted_source(files, monkeypatch, kind):
-    if kind != "invalid":
-        monkeypatch.setattr(trust, "load_cert", unexpected)
-    if kind == "legacy":
-        files.parent.rename(files.parent.with_name("wxclip"))
-    elif kind == "no key":
-        ca.key_path(files).unlink()
-    elif kind == "no cert":
-        ca.cert_path(files).unlink()
+    key, public = ca.key_path(files), ca.cert_path(files)
+    legacy = files.parent.parent / "wxclip"
+    if kind in ("legacy", "legacy link", "extra file"):
+        key.unlink()
+        public.unlink()
+        if kind == "legacy":
+            (legacy / "ca").mkdir(parents=True)
+        elif kind == "legacy link":
+            legacy.symlink_to(files, target_is_directory=True)
+        else:
+            (files / "leftover").touch()
     elif kind == "env":
         monkeypatch.setenv("WX_DLH_CA_DIR", PRIVATE)
     elif kind == "dotenv":
-        Path(".env").touch()
-        monkeypatch.setattr(config, "read_dotenv", lambda p: {"XDG_CONFIG_HOME": PRIVATE})
-    elif kind == "symlink":
-        ca.key_path(files).unlink()
-        ca.key_path(files).symlink_to(ca.cert_path(files))
-    assert setup.certificate("macos", False)[0] == "unknown"
+        Path(".env").write_text(f"XDG_CONFIG_HOME={PRIVATE}")
+        monkeypatch.setattr(config, "read_dotenv", READ_DOTENV)
+    elif kind == "dotenv directory":
+        Path(".env").mkdir()
+    elif kind == "file for folder":
+        files.rename(files.with_name("old"))
+        files.touch()
+        files.chmod(0o700)
+    elif kind in ("no cert", "public directory"):
+        public.unlink()
+        if kind == "public directory":
+            public.mkdir()
+    else:
+        key.unlink()
+        if kind == "key directory":
+            key.mkdir()
+        elif kind == "key link":
+            key.symlink_to(public)
+    if kind in ("no key", "no cert"):
+        monkeypatch.setattr(Path, "iterdir", unexpected)
+    with pytest.raises(trust.TrustError):
+        setup.local_pair("macos", False)
+    assert setup.certificate("macos", False) == ("unknown", "")
 
 
+@pytest.mark.parametrize("docker", [False, True])
 @pytest.mark.parametrize("system", ["macos", "windows", "linux"])
 @pytest.mark.parametrize("state", ["match", "missing", "mismatch", "unknown"])
-def test_store_read_only(files, monkeypatch, system, state):
-    anchor = files / "anchors"
-    anchor.mkdir()
-    if state != "missing":
-        (anchor / "wx-dlh-ca.crt").touch()
-    monkeypatch.setattr(trust, "ANCHOR_DIRS", [(str(anchor), "update-ca-trust")])
+def test_store_read_only(files, anchors, certificates, monkeypatch, system, docker, state):
+    cert = ca.cert_path(files)
+    fingerprint = ca.fingerprint(cert)
+    assert fingerprint
+    if system == "linux":
+        if state != "missing":
+            contents = {"match": certificates[0], "mismatch": certificates[1], "unknown": b""}
+            (anchors / "wx-dlh-ca.crt").write_bytes(contents[state])
+    else:
+        sha = ca.fingerprint(cert, "sha1", sep="")
+        if system == "windows":
+            absent = (trust.CRYPT_E_NOT_FOUND, "")
+            lookup = f"certutil -store Root {sha}"
+            name = "certutil -store Root mitmproxy"
+            commands = {}
+            tool = "certutil"
+        else:
+            absent = (trust.MACOS_NOT_FOUND, "")
+            lookup = "security find-certificate -a -Z login"
+            name = "security find-certificate -Z -c mitmproxy login"
+            commands = {"security login-keychain": '"login"'}
+            tool = "security"
+        monkeypatch.setattr(shutil, "which", lambda k: {tool: k}[k])
+        commands[lookup] = {
+            "missing": absent,
+            "unknown": (1, PRIVATE),
+            "match": f"SHA-1 hash: {sha}",
+            "mismatch": absent,
+        }[state]
+        if state in ("missing", "mismatch"):
+            commands[name] = "another" if state == "mismatch" else absent
+        if system == "macos" and state == "match":
+            commands[("security", "verify-cert", "-c", str(cert))] = ""
+        calls = fake_commands(monkeypatch, commands)
+        if state == "unknown":
+            fingerprint = ""
+    assert setup.certificate(system, docker) == (state, fingerprint)
+    if system != "linux":
+        assert calls == list(commands)
 
-    def load(path):
-        assert path == ca.cert_path(files)
-        return b"fake"
 
-    monkeypatch.setattr(trust, "load_cert", load)
-    monkeypatch.setattr(
-        trust,
-        "fingerprint",
-        lambda p: {"match": ca.digest(b"fake"), "unknown": "", "mismatch": ca.digest(b"other")}[
-            state
+@pytest.mark.parametrize("docker", [False, True])
+@pytest.mark.parametrize("present", [True, False])
+def test_legacy_anchor(files, anchors, certificates, docker, present):
+    (anchors / "wxclip-ca.crt").write_bytes(certificates[0])
+    if present:
+        (anchors / "wx-dlh-ca.crt").write_bytes(certificates[0])
+    fingerprint = ca.fingerprint(ca.cert_path(files))
+    assert setup.certificate("linux", docker) == ("match", fingerprint)
+    (anchors / "wxclip-ca.crt").write_bytes(certificates[1])
+    assert setup.certificate("linux", docker) == ("mismatch", fingerprint)
+
+
+def interrupt_output(monkeypatch, line):
+    write = sys.stdout.write
+
+    def interrupt(text):
+        if text == line:
+            raise KeyboardInterrupt
+        return write(text)
+
+    monkeypatch.setattr(sys.stdout, "write", interrupt)
+
+
+def test_interrupt_before_manual_steps(terminal, monkeypatch):
+    interrupt_output(monkeypatch, MANUAL[1])
+    code, out = terminal(host(), "5")
+    assert code == 130
+    link = guide_link(5)
+    assert_screen(out, "en", [CHOOSE, join_text(READY, ""), link, *summary((), (), (), [], link)])
+
+
+@pytest.mark.parametrize("lang", ["zh", "en"])
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_mac_certificate_replaced_before_install(
+    files, certificates, terminal, monkeypatch, lang, interrupt
+):
+    absent = (trust.MACOS_NOT_FOUND, "")
+    commands = {
+        "security login-keychain": '"login"',
+        "security find-certificate -a -Z login": absent,
+        "security find-certificate -Z -c mitmproxy login": absent,
+    }
+    calls = fake_commands(monkeypatch, commands)
+    monkeypatch.setattr(shutil, "which", lambda k: {"security": k, "wx-dlh": k}[k])
+
+    def replace():
+        assert calls == list(commands)
+        ca.cert_path(files).write_bytes(certificates[1])
+        if interrupt:
+            interrupt_output(monkeypatch, localized(MISMATCH, lang))
+        return "yes"
+
+    code, out = terminal(host("macos", "arm64"), "1", replace, lang=lang)
+    assert code == (130 if interrupt else 1) and calls == list(commands) * 2
+    link = guide_link(1)
+    assert_screen(
+        out,
+        lang,
+        [
+            CHOOSE,
+            join_text(READY, ""),
+            link,
+            MANUAL,
+            join_text(INSTALL, ""),
+            TOOL_INSTALL,
+            "wx-dlh --version",
+            EXISTING,
+            AUTHORIZE,
+            MAC_CA,
+            join_text(LOGIN, CONFIRM),
+            *([] if interrupt else [MISMATCH]),
+            *summary((), (LOGIN, NATIVE), (STATE,), [MAC_CA], link),
         ],
     )
-    sha = ca.digest(b"fake", "sha1", sep="")
-    monkeypatch.setattr(shutil, "which", lambda k: k)
-    not_found = (trust.NTE_NOT_FOUND, "") if system == "windows" else (trust.MACOS_NOT_FOUND, "")
-    result = {
-        "missing": not_found,
-        "unknown": (1, PRIVATE),
-        "match": f"SHA-1 hash: {sha}",
-        "mismatch": not_found,
-    }[state]
-    named = "another" if state == "mismatch" else not_found
-    fake_commands(
-        monkeypatch,
-        {
-            "security login-keychain": "login",
-            "security find-certificate -a -Z login": result,
-            "security find-certificate -Z -c mitmproxy login": named,
-            f"security verify-cert -c {ca.cert_path(files)}": "",
-            f"certutil -store Root {sha}": result,
-            "certutil -store Root mitmproxy": named,
-        },
-    )
-    assert setup.certificate(system, False)[0] == state
-    if system == "macos" and state == "match":
-        fake_commands(
-            monkeypatch,
-            {
-                "security login-keychain": "login",
-                "security find-certificate -a -Z login": result,
-                f"security verify-cert -c {ca.cert_path(files)}": (1, PRIVATE),
-            },
-        )
-        assert setup.certificate(system, False)[0] == "untrusted"
 
 
 @pytest.fixture
@@ -1953,6 +2254,13 @@ def path_hint(uv):
         "可手动运行下行命令修改启动文件。Run this yourself to edit your shell profile.\n"
         f'"{uv}" tool update-shell\n{RESTART}\n'
     )
+
+
+def test_bootstrap_without_curl(bootstrap, tmp_path):
+    (tmp_path / "bin/curl").unlink()
+    code, out, log = bootstrap("")
+    assert code == 1 and log == ["python"]
+    assert out == CHECKING + PYTHON_OK + BOOT_STOP + UV_HELP + "\n"
 
 
 def test_bootstrap_rerun(bootstrap, tmp_path):
@@ -2177,10 +2485,10 @@ def test_bootstrap_conflict(tmp_path, bootstrap):
 
 
 def test_unknown_system(machine, monkeypatch, capsys):
-    def exotic():
-        raise trust.TrustError(PRIVATE)
-
-    monkeypatch.setattr(trust, "detect_os", exotic)
+    monkeypatch.setattr(sys, "platform", "freebsd")
+    monkeypatch.setattr(os, "uname", unexpected)
+    api = SimpleNamespace(GetUserDefaultUILanguage=unexpected)
+    monkeypatch.setattr(setup.ctypes, "windll", SimpleNamespace(kernel32=api), raising=False)
     assert main(["setup", "--check"]) == 0
     out, err = capsys.readouterr()
     assert out.count(f"[{UNSUPPORTED[1]}]") == 6
@@ -2219,15 +2527,23 @@ def test_runtime_directory(monkeypatch, mode, owner, writable, result):
         assert setup.runtime(1000) == result
 
 
-def test_new_or_container_ca(files, monkeypatch):
+@pytest.mark.parametrize("layout", ["empty", "no folder", "unrelated legacy folder"])
+def test_new_or_container_ca(files, monkeypatch, layout):
     ca.cert_path(files).unlink()
     ca.key_path(files).unlink()
-    assert setup.certificate("windows", True) == ("no_cert", "")
+    if layout == "no folder":
+        files.rmdir()
+        files.parent.rmdir()
+        files.parent.parent.rmdir()
+    elif layout == "unrelated legacy folder":
+        (files.parent.parent / "wxclip").mkdir()
+    for system in ("macos", "windows", "linux"):
+        assert setup.certificate(system, True) == ("no_cert", "")
     fake_commands(
         monkeypatch,
         {
-            "security login-keychain": "login",
-            "security find-certificate -Z -c mitmproxy login": (trust.MACOS_NOT_FOUND, ""),
+            "security login-keychain": '"login~"',
+            "security find-certificate -Z -c mitmproxy login~": (trust.MACOS_NOT_FOUND, ""),
             "certutil -store Root mitmproxy": (trust.NTE_NOT_FOUND, ""),
         },
     )
@@ -2235,28 +2551,94 @@ def test_new_or_container_ca(files, monkeypatch):
         assert setup.certificate(system, False) == ("new", "")
 
 
-def test_windows_store_wrong_hash(files, monkeypatch):
-    monkeypatch.setattr(trust, "load_cert", lambda path: b"valid")
-    monkeypatch.setattr(shutil, "which", lambda name: name)
-    sha = ca.digest(b"valid", "sha1", sep="")
-    other = ca.digest(b"wrong", "sha1", sep="")
-    fake_commands(monkeypatch, {f"certutil -store Root {sha}": f"Cert Hash(sha1): {other}"})
-    assert setup.certificate("windows", False)[0] == "mismatch"
+@pytest.mark.parametrize("system", ["macos", "windows"])
+@pytest.mark.parametrize("with_pair", [True, False])
+@pytest.mark.parametrize("result,state", [("another", "mismatch"), ((1, PRIVATE), "unknown")])
+def test_store_name_conflict(files, monkeypatch, system, with_pair, result, state):
+    cert = ca.cert_path(files)
+    fingerprint = ca.fingerprint(cert) if with_pair else ""
+    if system == "macos":
+        commands = {"security login-keychain": '"login"'}
+        if with_pair:
+            commands["security find-certificate -a -Z login"] = (trust.MACOS_NOT_FOUND, "")
+        commands["security find-certificate -Z -c mitmproxy login"] = result
+    else:
+        commands = {}
+        if with_pair:
+            sha = ca.fingerprint(cert, "sha1", sep="")
+            commands[f"certutil -store Root {sha}"] = (trust.NTE_NOT_FOUND, "")
+        commands["certutil -store Root mitmproxy"] = result
+    if not with_pair:
+        cert.unlink()
+        ca.key_path(files).unlink()
+    tool = "security" if system == "macos" else "certutil"
+    monkeypatch.setattr(shutil, "which", lambda k: {tool: k}[k])
+    for docker in (False, True) if with_pair else (False,):
+        calls = fake_commands(monkeypatch, commands)
+        assert setup.certificate(system, docker) == (state, fingerprint)
+        assert calls == list(commands)
+
+
+@pytest.mark.parametrize("docker", [True, False])
+@pytest.mark.parametrize(
+    "output,code,state",
+    [
+        ("Cert Hash(sha1): {other}", 0, "mismatch"),
+        ("SHA-1: {other}", 1, "unknown"),
+        ("Serial: {other}\nSHA-1: unfinished", 0, "match"),
+    ],
+)
+def test_windows_store_hash(files, monkeypatch, docker, output, code, state):
+    cert = ca.cert_path(files)
+    monkeypatch.setattr(shutil, "which", lambda k: {"certutil": k}[k])
+    sha = ca.fingerprint(cert, "sha1", sep="")
+    other = ca.digest(b"wrong", "sha1")
+    result = (code, output.format(other=other))
+    fake_commands(monkeypatch, {f"certutil -store Root {sha}": result})
+    assert setup.certificate("windows", docker) == (state, "" if code else ca.fingerprint(cert))
 
 
 @pytest.mark.parametrize("lang", ["zh", "en"])
-def test_missing_output_is_check_only(machine, monkeypatch, capsys, lang):
+@pytest.mark.parametrize("output", ["closed", "gone", "write-only"])
+@pytest.mark.parametrize("check", [True, False])
+def test_missing_output_is_check_only(machine, monkeypatch, capsys, lang, output, check):
+    case, header, groups = next(row.values for row in check_cases() if row.id == "linux-LANG")
+    stream = io.StringIO()
+    if output == "closed":
+        stream.close()
+    elif output == "gone":
+        stream = None
+    else:
+        stream = SimpleNamespace(write=sys.stdout.write, isatty=lambda: False)
     with monkeypatch.context() as p:
-        p.setattr(sys, "stdout", None)
-        assert main(["setup", "--lang", lang]) == 0
-    error = capsys.readouterr().err
-    assert error.splitlines()[-1] == localized(AGAIN, lang) and "secret" not in error
+        check_machine(machine, p, case, lang)
+        p.setattr(sys, "stdout", stream)
+        assert main(["setup", "--check"] if check else ["setup"]) == 0
+    out, error = capsys.readouterr()
+    expected = check_screen(header, groups)
+    if not check:
+        expected.append(AGAIN)
+    if output == "write-only":
+        assert not error
+        assert_screen(out, lang, expected)
+    else:
+        assert not out
+        assert_screen(error, lang, expected)
 
 
-def test_invalid_mac_plist_still_found(monkeypatch):
+@pytest.mark.parametrize(
+    "data",
+    [
+        b"<?xml version='1.0'?><plist>",
+        b"invalid",
+        b"<?xml version='1.0'?><plist><integer>bad</integer></plist>",
+        plistlib.dumps([]),
+    ],
+)
+def test_invalid_mac_plist_still_found(monkeypatch, data):
     def broken(path, mode):
         assert path == MAC_INFO
-        return io.BytesIO(b"<?xml version='1.0'?><plist>")
+        return io.BytesIO(data)
 
     with monkeypatch.context() as p:
         p.setattr(Path, "open", broken)
@@ -2271,37 +2653,31 @@ def test_runtime_rejects_invalid_location(monkeypatch, bad):
         assert setup.runtime(1000) == "missing"
 
 
-def test_slow_or_unreadable_ca(files, monkeypatch):
-    monkeypatch.setattr(trust, "load_cert", lambda path: b"valid")
-    monkeypatch.setattr(shutil, "which", lambda name: name)
-    fake_commands(
-        monkeypatch, {"security login-keychain": subprocess.TimeoutExpired("security", 2)}
-    )
-    assert setup.certificate("macos", False)[0] == "unknown"
-    monkeypatch.setattr(os, "access", lambda *args, **kwargs: False)
-    monkeypatch.setattr(trust, "run_default", unexpected)
-    assert setup.certificate("macos", False)[0] == "unknown"
-
-
-@pytest.mark.parametrize("broken", ["directory", "link"])
-def test_system_anchor_must_be_regular(files, monkeypatch, broken):
-    anchors = files / "anchors"
-    anchors.mkdir()
+@pytest.mark.parametrize("broken", ["directory", "link", "unsupported"])
+@pytest.mark.parametrize("docker", [True, False])
+def test_system_anchor_must_be_regular(files, anchors, monkeypatch, broken, docker):
     anchor = anchors / "wx-dlh-ca.crt"
     if broken == "directory":
         anchor.mkdir()
+    elif broken == "link":
+        anchor.symlink_to(ca.cert_path(files))
     else:
-        anchor.symlink_to(anchors / "absent")
-    monkeypatch.setattr(trust, "ANCHOR_DIRS", [(str(anchors), "update-ca-trust")])
-    monkeypatch.setattr(trust, "load_cert", lambda path: b"valid")
-    monkeypatch.setattr(shutil, "which", lambda name: name)
-    assert setup.certificate("linux", False)[0] == "unknown"
+        anchors.rmdir()
+    read = Path.read_bytes
+
+    def read_public(path):
+        assert path == ca.cert_path(files)
+        return read(path)
+
+    monkeypatch.setattr(Path, "read_bytes", read_public)
+    fingerprint = "" if broken == "link" else ca.fingerprint(ca.cert_path(files))
+    assert setup.certificate("linux", docker) == ("unknown", fingerprint)
 
 
 def test_explicit_user_only_store_cannot_pass(files, monkeypatch):
-    monkeypatch.setattr(trust, "load_cert", lambda path: b"valid")
-    monkeypatch.setattr(shutil, "which", lambda name: name)
-    sha = ca.digest(b"valid", "sha1", sep="")
+    cert = ca.cert_path(files)
+    monkeypatch.setattr(shutil, "which", lambda k: {"certutil": k}[k])
+    sha = ca.fingerprint(cert, "sha1", sep="")
     absent = (trust.NTE_NOT_FOUND, "")
     fake_commands(
         monkeypatch,
@@ -2311,26 +2687,47 @@ def test_explicit_user_only_store_cannot_pass(files, monkeypatch):
             "certutil -store Root mitmproxy": absent,
         },
     )
-    assert setup.certificate("windows", False)[0] == "missing"
+    assert setup.certificate("windows", False) == ("missing", ca.fingerprint(cert))
 
 
-def test_cannot_use_another_container_ca(files, monkeypatch):
+@pytest.mark.parametrize("system", ["windows", "linux", "macos"])
+@pytest.mark.parametrize("docker", [True, False])
+def test_invalid_certificate(files, system, docker):
+    ca.cert_path(files).write_text("invalid")
+    assert setup.certificate(system, docker) == ("unknown", "")
+
+
+@pytest.mark.parametrize("system", ["windows", "linux", "macos"])
+def test_cannot_use_another_container_ca(files, monkeypatch, system):
     monkeypatch.setenv("WX_DLH_CA_HOST_DIR", "alternate")
-    monkeypatch.setattr(trust, "load_cert", unexpected)
-    assert setup.certificate("windows", True)[0] == "unknown"
+    assert setup.certificate(system, True) == ("unknown", "")
+    assert setup.local_pair(system, False) == ca.cert_path(files)
 
 
 @pytest.mark.parametrize(
-    "problem", ["root", "dir owner", "file owner", "dir mode", "file mode", "no write"]
+    "problem",
+    [
+        "root",
+        "dir owner",
+        "file owner",
+        "dir mode",
+        "file mode",
+        "no write",
+        "config",
+        "parent",
+    ],
 )
 def test_mac_permissions(files, monkeypatch, problem):
     if problem == "root":
         monkeypatch.setattr(os, "geteuid", lambda: 0)
-    owned = setup.file_info
+    owned = Path.lstat
     target = ca.cert_path(files) if problem.startswith("file") else files
+    blocked = {"no write": files, "config": files.parent.parent, "parent": files.parent}
 
     def metadata(path):
         info = owned(path)
+        if problem == "root":
+            info.st_uid = 0
         if path == target:
             if problem.endswith("owner"):
                 info.st_uid += 1
@@ -2339,36 +2736,78 @@ def test_mac_permissions(files, monkeypatch, problem):
         return info
 
     def access(path, mode):
-        return not (problem == "no write" and path == files and mode & os.W_OK)
+        assert mode == os.W_OK | os.X_OK
+        return path != blocked.get(problem)
 
-    monkeypatch.setattr(setup, "file_info", metadata)
+    monkeypatch.setattr(Path, "lstat", metadata)
     monkeypatch.setattr(os, "access", access)
-    monkeypatch.setattr(trust, "load_cert", lambda path: b"valid")
-    monkeypatch.setattr(shutil, "which", lambda name: name)
-    fake_commands(
-        monkeypatch,
-        {
-            "security login-keychain": "login",
-            "security find-certificate -a -Z login": (trust.MACOS_NOT_FOUND, ""),
-            "security find-certificate -Z -c mitmproxy login": (trust.MACOS_NOT_FOUND, ""),
-        },
-    )
-    assert setup.certificate("macos", False)[0] == "unknown"
+    with pytest.raises(trust.TrustError):
+        setup.local_pair("macos", False)
+    assert setup.certificate("macos", False) == ("unknown", "")
 
 
-@pytest.mark.parametrize("result", [(1, "login"), (0, ' ""\n')])
-def test_login_keychain_required(files, monkeypatch, result):
-    monkeypatch.setattr(trust, "load_cert", lambda path: b"valid")
-    monkeypatch.setattr(shutil, "which", lambda name: name)
-    fallback = Path.home() / "Library/Keychains/login.keychain-db"
-    fake_commands(
-        monkeypatch,
-        {
-            "security login-keychain": result,
-            "security find-certificate -a -Z login": (trust.MACOS_NOT_FOUND, ""),
-            f"security find-certificate -a -Z {fallback}": (trust.MACOS_NOT_FOUND, ""),
-            "security find-certificate -Z -c mitmproxy login": (trust.MACOS_NOT_FOUND, ""),
-            f"security find-certificate -Z -c mitmproxy {fallback}": (trust.MACOS_NOT_FOUND, ""),
-        },
-    )
-    assert setup.certificate("macos", False)[0] == "unknown"
+def test_non_mac_pair_needs_no_mac_permissions(files, monkeypatch):
+    monkeypatch.setattr(os, "geteuid", unexpected)
+    monkeypatch.setattr(os, "access", unexpected)
+    for system in ("linux", "windows"):
+        assert setup.local_pair(system, False) == ca.cert_path(files)
+
+
+def test_mac_accepts_unrelated_dotenv_and_read_only_public_access(files, monkeypatch):
+    Path(".env").write_text("WX_DLH_PROXY_PORT=8899")
+    monkeypatch.setattr(config, "read_dotenv", READ_DOTENV)
+    owned = Path.lstat
+    cert = ca.cert_path(files)
+
+    def metadata(path):
+        info = owned(path)
+        if path == cert:
+            info.st_mode |= 0o005
+        return info
+
+    monkeypatch.setattr(Path, "lstat", metadata)
+    assert setup.local_pair("macos", False) == cert
+
+
+@pytest.mark.parametrize("with_pair", [True, False])
+@pytest.mark.parametrize(
+    "result",
+    [
+        (1, "login"),
+        (0, ' ""\n'),
+        PermissionError(PRIVATE),
+        subprocess.TimeoutExpired("security", 2),
+    ],
+)
+def test_login_keychain_required(files, monkeypatch, result, with_pair):
+    if not with_pair:
+        ca.cert_path(files).unlink()
+        ca.key_path(files).unlink()
+    monkeypatch.setattr(shutil, "which", lambda k: {"security": k}[k])
+    calls = fake_commands(monkeypatch, {"security login-keychain": result})
+    assert setup.certificate("macos", False) == ("unknown", "")
+    assert calls == ["security login-keychain"]
+
+
+@pytest.mark.parametrize("docker", [True, False])
+@pytest.mark.parametrize(
+    "login,found,state",
+    [
+        ("~", True, "untrusted"),
+        ("login\n[keychain] duplicate", True, "unknown"),
+        ("login\n[keychain] duplicate", False, "unknown"),
+    ],
+)
+def test_mac_trust_readback(files, monkeypatch, docker, login, found, state):
+    cert = ca.cert_path(files)
+    sha = ca.fingerprint(cert, "sha1", sep="")
+    monkeypatch.setattr(shutil, "which", lambda k: {"security": k}[k])
+    commands = {
+        "security login-keychain": login,
+        ("security", "find-certificate", "-a", "-Z", login): f"SHA-1 hash: {sha}" if found else "",
+    }
+    if state == "untrusted":
+        commands[("security", "verify-cert", "-c", str(cert))] = (1, PRIVATE)
+    calls = fake_commands(monkeypatch, commands)
+    assert setup.certificate("macos", docker) == (state, ca.fingerprint(cert))
+    assert calls == list(commands)

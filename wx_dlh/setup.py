@@ -416,7 +416,6 @@ def read(probe, *args, default=UNKNOWN):
         ImportError,
         subprocess.SubprocessError,
         trust.TrustError,
-        plistlib.InvalidFileException,
     ):
         return default
     return value if time.monotonic() - start <= BUDGET else default
@@ -642,7 +641,7 @@ def wechat(system):
             with Path("/Applications/WeChat.app/Contents/Info.plist").open("rb") as stream:
                 try:
                     info = plistlib.load(stream)
-                except (plistlib.InvalidFileException, ValueError, ExpatError):
+                except (ValueError, ExpatError):
                     return FOUND
         except FileNotFoundError:
             return MISSING
