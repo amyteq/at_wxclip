@@ -60,7 +60,7 @@ def test_cli_isolated(args, status, capsys):
         assert "--check" in stdout and "--lang" in stdout
 
 
-def host(system="linux", cpu="x64"):
+def host(system="linux", cpu="x64", release="unknown", *, model="m5", windows11=True, **items):
     tools = dict.fromkeys(
         [
             "git",
@@ -90,7 +90,10 @@ def host(system="linux", cpu="x64"):
         wechat="found",
         **{"8899": "free", "8080": "free"},
     )
-    return setup.Host(system, cpu=cpu, windows11=True, language="en", items=tools, model="m5")
+    tools.update(items)
+    return setup.Host(
+        system, cpu, release, language="en", windows11=windows11, items=tools, model=model
+    )
 
 
 def test_languages():
@@ -145,26 +148,6 @@ def test_cpu(cpu, expected):
 
 
 @pytest.mark.parametrize(
-    ("system", "cpu", "groups"),
-    [
-        ("macos", "arm64", "ready unsupported unsupported ready unsupported ready"),
-        ("macos", "x64", "untested unsupported unsupported untested unsupported unsupported"),
-        ("windows", "x64", "unsupported ready unsupported ready unsupported unsupported"),
-        ("windows", "arm64", "unsupported untested unsupported untested unsupported unsupported"),
-        ("linux", "x64", "unsupported unsupported ready linux_untested ready unsupported"),
-        ("linux", "arm64", "unsupported unsupported untested untested unsupported unsupported"),
-        ("linux", "unknown", "unsupported unsupported needs needs needs unsupported"),
-        ("wsl", "unknown", "unsupported needs unsupported needs unsupported unsupported"),
-        ("unknown", "unknown", "unsupported " * 6),
-        ("linux", "other", "unsupported " * 6),
-    ],
-)
-def test_groups(system, cpu, groups):
-    h = host(system, cpu)
-    assert [setup.assess(h, i, setup.EN)[0] for i in range(1, 7)] == groups.split()
-
-
-@pytest.mark.parametrize(
     ("system", "number", "needs"),
     [
         ("macos", 1, "python uv wechat security 8899"),
@@ -196,6 +179,9 @@ def test_individual_requirements(system, number, needs):
 
 
 def test_minimums_and_precedence():
+    h = host("linux", "unknown")
+    assert all(setup.assess(h, i, setup.EN)[0] == "needs" for i in (3, 4, 5))
+    assert setup.assess(host("macos", "x64", model="unknown"), 6, setup.EN)[0] == "unsupported"
     h = host()
     h.items.update(python="3.10", compose="1.9", bash="5.0")
     assert setup.assess(h, 3, setup.EN)[0] == "ready"
@@ -615,6 +601,18 @@ READY = ("可以用", "Ready")
 NEEDS = ("缺条件", "Missing requirements")
 UNSUPPORTED = ("本向导不支持", "Unsupported by this wizard")
 WRONG_OS = ("系统不符", "OS mismatch")
+WRONG_MODEL = (
+    "本指南只覆盖 Apple M5，此芯片未验证",
+    "This guide covers Apple M5 only. This chip is unverified.",
+)
+POWERSHELL = ("请在 Windows PowerShell 中重查。", "Recheck in Windows PowerShell.")
+MAC_MISSING = ("微信（标准位置） 未发现", "WeChat (standard location) not found")
+WINDOWS_MISSING = ("微信（注册项） 未发现", "WeChat (registry entry) not found")
+LINUX_MISSING = ("微信（Flatpak） 未发现", "WeChat (Flatpak) not found")
+FLATPAK_ONLY = (
+    "(仅限 com.tencent.WeChat，不包括 deb、rpm 和 AppImage)",
+    "(Only com.tencent.WeChat qualifies. deb, rpm and AppImage do not count)",
+)
 LINUX_DOCKER = (
     "可以用，但 Linux 上未用真实微信验证",
     "Ready, but not verified with real WeChat on Linux",
@@ -643,84 +641,224 @@ def guide_link(number):
     return tuple(f"{path} {PROJECT}/blob/main/{path}" for path in paths)
 
 
-@pytest.mark.parametrize("lang", ["zh", "en"])
-@pytest.mark.parametrize(
-    "system,cpu,release,heading,app,groups",
-    [
-        (
-            "macos",
-            "arm64",
-            "26.4",
-            (
-                "系统 macOS · 版本 26.4 · CPU arm64 · 界面语言 en",
-                "System macOS · version 26.4 · CPU arm64 · UI language en",
-            ),
-            ("微信（标准位置）", "WeChat (standard location)"),
-            (READY, None, None, READY, None, READY),
-        ),
-        (
-            "windows",
-            "x64",
-            "10.0.26100",
-            (
-                "系统 Windows 11 · 版本 10.0.26100 · CPU x64 · 界面语言 en",
-                "System Windows 11 · version 10.0.26100 · CPU x64 · UI language en",
-            ),
-            ("微信（注册项）", "WeChat (registry entry)"),
-            (None, READY, None, READY, None, None),
-        ),
-        (
-            "linux",
-            "x64",
-            "6.9.4",
-            (
-                "系统 Linux · 内核 6.9.4 · CPU x64 · 界面语言 en",
-                "System Linux · kernel 6.9.4 · CPU x64 · UI language en",
-            ),
-            ("微信（Flatpak）", "WeChat (Flatpak)"),
-            (None, None, READY, LINUX_DOCKER, READY, None),
-        ),
-        (
-            "unknown",
-            "unknown",
-            "unknown",
+def check_cases():
+    ready = (READY, "")
+    untested = (UNTESTED, "")
+    wrong_os = (UNSUPPORTED, WRONG_OS)
+    wrong_cpu = (UNSUPPORTED, ("CPU 架构不符", "CPU architecture mismatch"))
+    wrong_win = (UNSUPPORTED, ("需要原生 Windows 11", "Requires native Windows 11"))
+    wrong_model = (UNSUPPORTED, WRONG_MODEL)
+    recheck = (NEEDS, POWERSHELL)
+
+    mac = ("系统 macOS · 版本 26.4", "System macOS · version 26.4")
+    windows = ("系统 Windows 11 · 版本 10.0.26100", "System Windows 11 · version 10.0.26100")
+    linux = ("系统 Linux · 内核 6.9.4", "System Linux · kernel 6.9.4")
+    mac_app = ("微信（标准位置） 4.1.15", "WeChat (standard location) 4.1.15")
+    win_app = ("微信（注册项） 4.1.15", "WeChat (registry entry) 4.1.15")
+    win_present = (
+        "微信（注册项） 已发现，版本未知",
+        "WeChat (registry entry) found, version unknown",
+    )
+    linux_app = ("微信（Flatpak） 4.1.15", "WeChat (Flatpak) 4.1.15")
+
+    def heading(system, cpu):
+        return join_text(system, "· CPU", cpu, ("· 界面语言 en", "· UI language en"))
+
+    def tools(app):
+        return join_text(
+            "Python 3.11.0 · uv 0.8.1 · Docker CLI 28.0 · Compose v2 2.0 ·",
+            app,
+            ("· 8899 空闲 · 8080 空闲", "· 8899 free · 8080 free"),
+        )
+
+    yield pytest.param(
+        host("macos", "arm64", "26.4", wechat="4.1.15"),
+        [heading(mac, "arm64"), "Mac Apple M5", tools(mac_app)],
+        (ready, wrong_os, wrong_os, ready, wrong_os, ready),
+        id="mac-m5",
+    )
+    yield pytest.param(
+        host("windows", "x64", "10.0.26100", wechat="4.1.15"),
+        [heading(windows, "x64"), tools(win_app)],
+        (wrong_os, ready, wrong_os, ready, wrong_os, wrong_os),
+        id="windows-11",
+    )
+    yield pytest.param(
+        host("linux", "x64", "6.9.4", wechat="4.1.15"),
+        [heading(linux, "x64"), tools(linux_app)],
+        (wrong_os, wrong_os, ready, (LINUX_DOCKER, ""), ready, wrong_os),
+        id="linux-x64",
+    )
+    yield pytest.param(
+        setup.Host("unknown"),
+        [
             (
                 "系统 未知 · 版本 未知 · CPU 未知 · 界面语言 未知",
                 "System unknown · version unknown · CPU unknown · UI language unknown",
             ),
-            None,
-            (None,) * 6,
+            FALLBACK,
+            (
+                "Python 未知 · uv 未知 · Docker CLI 未知 · Compose v2 未知 · 微信 未知 · "
+                "8899 未知 · 8080 未知",
+                "Python unknown · uv unknown · Docker CLI unknown · Compose v2 unknown · "
+                "WeChat unknown · 8899 unknown · 8080 unknown",
+            ),
+        ],
+        (wrong_os,) * 6,
+        id="unknown",
+    )
+
+    missing = host("linux", "x64", "6.9.4")
+    missing.items = dict.fromkeys(missing.items, "missing")
+    missing.items.update(
+        python="3.10",
+        docker="unknown",
+        compose="1.9",
+        bash="5.0",
+        flatpak="found",
+        **{"8899": "busy", "8080": "unknown"},
+    )
+    no_app = join_text(LINUX_MISSING, FLATPAK_ONLY)
+    native = join_text(
+        (
+            "Python ≥ 3.11 (版本过低) 或 uv 缺失, git 缺失, make 缺失, cc 缺失, "
+            "openssl 缺失, certutil 缺失",
+            "Python ≥ 3.11 (too old) or uv missing, git missing, make missing, cc missing, "
+            "openssl missing, certutil missing",
         ),
-    ],
-)
-def test_check_screen(monkeypatch, capsys, system, cpu, release, heading, app, groups, lang):
-    expected = [heading]
-    if app is None:
-        h = setup.Host("unknown")
-        expected.extend(
-            [
-                FALLBACK,
-                (
-                    "Python 未知 · uv 未知 · Docker CLI 未知 · Compose v2 未知 · 微信 未知 · "
-                    "8899 未知 · 8080 未知",
-                    "Python unknown · uv unknown · Docker CLI unknown · Compose v2 unknown · "
-                    "WeChat unknown · 8899 unknown · 8080 unknown",
-                ),
-            ]
-        )
-    else:
-        h = host(system, cpu)
-        h.release = release
-        h.items["wechat"] = "4.1.15"
-        if system == "macos":
-            expected.append("Mac Apple M5")
-        expected.append(
-            join_text(
-                "Python 3.11.0 · uv 0.8.1 · Docker CLI 28.0 · Compose v2 2.0 ·",
-                app,
-                ("4.1.15 · 8899 空闲 · 8080 空闲", "4.1.15 · 8899 free · 8080 free"),
-            )
-        )
+        no_app,
+        ("8899 占用", "8899 busy"),
+        sep=", ",
+    )
+    docker = (
+        "git 缺失, Docker CLI 未知, Compose v2 ≥ 2.0 (版本过低), 8899 占用, 8080 未知",
+        "git missing, Docker CLI unknown, Compose v2 ≥ 2.0 (too old), 8899 busy, 8080 unknown",
+    )
+    proxy = join_text(
+        docker,
+        no_app,
+        ("cc 缺失, openssl 缺失, certutil 缺失", "cc missing, openssl missing, certutil missing"),
+        sep=", ",
+    )
+    gateway = join_text(
+        docker,
+        (
+            "Bash ≥ 5.1 (版本过低), xauth 缺失, mcookie 缺失, setsid 缺失, timeout 缺失, "
+            "sha256sum 缺失, 非 root 桌面用户 缺失, 本地 X 桌面 缺失, 私有可写运行目录 (0700) 缺失",
+            "Bash ≥ 5.1 (too old), xauth missing, mcookie missing, setsid missing, timeout "
+            "missing, sha256sum missing, non-root desktop user missing, local X desktop missing, "
+            "private writable runtime directory (0700) missing",
+        ),
+        sep=", ",
+    )
+    yield pytest.param(
+        missing,
+        [
+            heading(linux, "x64"),
+            (
+                "Python 3.10 · uv 缺失 · Docker CLI 未知 · Compose v2 1.9 · "
+                "微信（Flatpak） 未发现 · 8899 占用 · 8080 未知",
+                "Python 3.10 · uv missing · Docker CLI unknown · Compose v2 1.9 · "
+                "WeChat (Flatpak) not found · 8899 busy · 8080 unknown",
+            ),
+        ],
+        (wrong_os, wrong_os, (NEEDS, native), (NEEDS, proxy), (NEEDS, gateway), wrong_os),
+        id="linux-missing",
+    )
+    yield pytest.param(
+        host("linux", "arm64", "6.9.4", wechat="4.1.15"),
+        [heading(linux, "arm64"), tools(linux_app)],
+        (wrong_os, wrong_os, untested, untested, wrong_cpu, wrong_os),
+        id="linux-arm",
+    )
+    yield pytest.param(
+        host("linux", "other", "6.9.4", wechat="4.1.15"),
+        [heading(linux, ("其他架构", "other architecture")), tools(linux_app)],
+        (wrong_os, wrong_os, wrong_cpu, wrong_cpu, wrong_cpu, wrong_os),
+        id="linux-other",
+    )
+    cpu = ("CPU 未知", "CPU unknown")
+    flatpak = ("flatpak 缺失", "flatpak missing")
+    app = ("微信（Flatpak） 未知", "WeChat (Flatpak) unknown")
+    unknown_app = join_text(app, FLATPAK_ONLY)
+    yield pytest.param(
+        host("linux", "unknown", "6.9.4", flatpak="missing", wechat="unknown"),
+        [heading(linux, ("未知", "unknown")), tools(app)],
+        (
+            wrong_os,
+            wrong_os,
+            (NEEDS, join_text(cpu, flatpak, unknown_app, sep=", ")),
+            (NEEDS, join_text(cpu, unknown_app, flatpak, sep=", ")),
+            (NEEDS, cpu),
+            wrong_os,
+        ),
+        id="linux-no-flatpak",
+    )
+    yield pytest.param(
+        host("windows", "x64", "10.0.19045", windows11=False),
+        [
+            heading(
+                ("系统 Windows · 版本 10.0.19045", "System Windows · version 10.0.19045"), "x64"
+            ),
+            tools(win_present),
+        ],
+        (wrong_os, wrong_win, wrong_os, wrong_win, wrong_os, wrong_os),
+        id="windows-10",
+    )
+    yield pytest.param(
+        host("windows", "arm64", "10.0.26100"),
+        [heading(windows, "arm64"), tools(win_present)],
+        (wrong_os, untested, wrong_os, untested, wrong_os, wrong_os),
+        id="windows-arm",
+    )
+    no_windows_app = (NEEDS, WINDOWS_MISSING)
+    yield pytest.param(
+        host("windows", "x64", "10.0.26100", wechat="missing"),
+        [heading(windows, "x64"), tools(WINDOWS_MISSING)],
+        (wrong_os, no_windows_app, wrong_os, no_windows_app, wrong_os, wrong_os),
+        id="windows-no-wechat",
+    )
+    yield pytest.param(
+        host("macos", "x64", "26.4", model="intel", wechat="4.1.15"),
+        [heading(mac, "x64"), "Mac Intel", tools(mac_app)],
+        (untested, wrong_os, wrong_os, untested, wrong_os, wrong_model),
+        id="mac-intel",
+    )
+    no_mac_app = (NEEDS, MAC_MISSING)
+    yield pytest.param(
+        host("macos", "arm64", "26.4", model="apple", wechat="missing"),
+        [
+            heading(mac, "arm64"),
+            ("Mac 其他 Apple 芯片", "Mac Other Apple silicon"),
+            tools(MAC_MISSING),
+        ],
+        (no_mac_app, wrong_os, wrong_os, no_mac_app, wrong_os, wrong_model),
+        id="mac-other-apple",
+    )
+    yield pytest.param(
+        "wsl",
+        [
+            (
+                "系统 Windows 宿主（从 WSL 运行），未验证 · 版本 未知 · CPU 未知 · 界面语言 未知",
+                "System Windows host (from WSL), unverified · version unknown · CPU unknown · "
+                "UI language unknown",
+            ),
+            (
+                "WSL Python 3.11.0 · uv 未知 · Docker CLI 未知 · Compose v2 未知 · 微信 未知 · "
+                "8899 未知 · 8080 未知",
+                "WSL Python 3.11.0 · uv unknown · Docker CLI unknown · Compose v2 unknown · "
+                "WeChat unknown · 8899 unknown · 8080 unknown",
+            ),
+        ],
+        (wrong_os, recheck, wrong_os, recheck, wrong_os, wrong_os),
+        id="wsl",
+    )
+
+
+@pytest.mark.parametrize("lang", ["zh", "en"])
+@pytest.mark.parametrize("h,header,groups", list(check_cases()))
+def test_check_screen(monkeypatch, capsys, h, header, groups, lang):
+    expected = list(header)
     expected.append(
         (
             "“可以用”仅表示检查条件齐备。启动、登录、网络、管理员授权、"
@@ -729,40 +867,31 @@ def test_check_screen(monkeypatch, capsys, system, cpu, release, heading, app, g
             "administrator approval, Docker engine and packages yourself.",
         )
     )
-    for number, group in enumerate(groups, 1):
-        label = join_text("[", group or UNSUPPORTED, "]", sep="")
+    for number, (group, reason) in enumerate(groups, 1):
+        label = join_text("[", group, "]", sep="")
         expected.extend(
             [
-                join_text(f"{number}.", NAMES[number - 1], label, "" if group else WRONG_OS),
+                join_text(f"{number}.", NAMES[number - 1], label, reason),
                 join_text(("   原有验证记录", "   Previous results"), RECORDS[number - 1]),
                 join_text(("   验证范围", "   Scope"), SCOPES[number - 1]),
                 join_text("  ", guide_link(number)),
             ]
         )
-    monkeypatch.setattr(setup, "probe", lambda: h)
-    assert main(["setup", "--check", "--lang", lang]) == 0
+    args = ["setup", "--check"]
+    if h == "wsl":
+        monkeypatch.setattr(trust, "is_wsl", lambda: True)
+        detect = trust.detect_os
+        monkeypatch.setattr(trust, "detect_os", lambda: detect("linux"))
+        monkeypatch.setattr(sys, "platform", "linux")
+        monkeypatch.setattr(sys, "version_info", (3, 11, 0))
+        monkeypatch.setenv("LANGUAGE", "zh_CN" if lang == "zh" else "en_US")
+    else:
+        monkeypatch.setattr(setup, "probe", lambda: h)
+        args.extend(["--lang", lang])
+    assert main(args) == 0
     out, err = capsys.readouterr()
     assert not err
     assert_screen(out, lang, expected)
-
-
-@pytest.mark.parametrize("lang", ["zh", "en"])
-def test_linux_arm_report(capsys, lang):
-    setup.report(host("linux", "arm64"), setup.ZH if lang == "zh" else setup.EN)
-    assert capsys.readouterr().out.count(localized(UNTESTED, lang)) == 2
-
-
-def test_wsl_no_host_guesses(monkeypatch, capsys):
-    monkeypatch.setattr(trust, "is_wsl", lambda: True)
-    detect = trust.detect_os
-    monkeypatch.setattr(trust, "detect_os", lambda: detect("linux"))
-    monkeypatch.setattr(sys, "platform", "linux")
-    monkeypatch.setenv("LANGUAGE", "zh_CN")
-    assert main(["setup", "--check"]) == 0
-    out = capsys.readouterr().out
-    assert "Windows 宿主（从 WSL 运行），未验证" in out and "PowerShell" in out
-    assert "WSL Python" in out and "zh-CN" not in out
-    assert "8899 未知" in out and "8080 未知" in out
 
 
 @pytest.mark.parametrize("side", ["stdin", "stdout", "exception", "gone"])
@@ -813,33 +942,6 @@ def terminal(monkeypatch, capsys):
         return code, out
 
     return session
-
-
-@pytest.mark.parametrize(
-    ("system", "choice", "zh", "en"),
-    [
-        ("macos", "1", "微信（标准位置） 未发现", "WeChat (standard location) not found"),
-        ("windows", "2", "微信（注册项） 未发现", "WeChat (registry entry) not found"),
-        ("linux", "3", "微信（Flatpak） 未发现", "WeChat (Flatpak) not found"),
-    ],
-)
-def test_missing_wechat(terminal, capsys, monkeypatch, system, choice, zh, en):
-    h = host(system)
-    h.items["wechat"] = "missing"
-    monkeypatch.setattr(setup, "probe", lambda: h)
-    for lang, message in (("zh", zh), ("en", en)):
-        assert main(["setup", "--check", "--lang", lang]) == 0
-        report = capsys.readouterr().out
-        assert message in report.split("1. ")[0] and report.count(message) == 3
-        code, out = terminal(h, choice, lang=lang)
-        assert code == 1 and message in out
-        if system == "linux":
-            assert LINUX_WECHAT in out and "com.tencent.WeChat" in out
-            assert (
-                "不包括 deb、rpm 和 AppImage"
-                if lang == "zh"
-                else "deb, rpm and AppImage do not count"
-            ) in out
 
 
 @pytest.mark.parametrize(
@@ -1442,8 +1544,11 @@ def stop_cases():
     no_git = ("git 缺失", "git missing")
     for number, system, key, reason, advice in (
         (1, "macos", "uv", ("uv 缺失", "uv missing"), [solve, WECHAT, uv, "https://brew.sh/"]),
+        (1, "macos", "wechat", MAC_MISSING, [solve, WECHAT, uv]),
         (2, "windows", "certutil", ("certutil 缺失", "certutil missing"), [solve, WECHAT, uv]),
+        (2, "windows", "wechat", WINDOWS_MISSING, [solve, WECHAT, uv]),
         (3, "linux", "make", ("make 缺失", "make missing"), [solve, LINUX_WECHAT, uv]),
+        (3, "linux", "wechat", join_text(LINUX_MISSING, FLATPAK_ONLY), [solve, LINUX_WECHAT, uv]),
         (4, "linux", "git", no_git, [solve, LINUX_WECHAT, engine]),
         (4, "macos", "git", no_git, [solve, WECHAT, desktop]),
         (4, "windows", "git", no_git, [solve, WECHAT, desktop]),
@@ -1471,25 +1576,17 @@ def stop_cases():
         tail = summary((), (name,), (), [], link)
         for system in ("unknown", "wsl", *wrong_systems[number]):
             if system == "wsl" and number in (2, 4):
-                status = join_text(
-                    NEEDS, ("请在 Windows PowerShell 中重查。", "Recheck in Windows PowerShell.")
-                )
+                status = join_text(NEEDS, POWERSHELL)
             else:
                 status = join_text(UNSUPPORTED, WRONG_OS)
             yield screen_case(setup.Host(system), number, [], [], [status, link, *tail])
-    m4 = host("macos", "arm64")
-    m4.model = "apple"
-    reason = (
-        "本指南只覆盖 Apple M5，此芯片未验证",
-        "This guide covers Apple M5 only. This chip is unverified.",
-    )
     yield screen_case(
-        m4,
+        host("macos", "arm64", model="apple"),
         6,
         [],
         [],
         [
-            join_text(UNSUPPORTED, reason),
+            join_text(UNSUPPORTED, WRONG_MODEL),
             guide_link(6),
             *summary((), (NAMES[5],), (), [], guide_link(6)),
         ],
