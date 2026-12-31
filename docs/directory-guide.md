@@ -6,7 +6,8 @@
 |------------|----------------------------------------------------------------------|
 | `wx_dlh/`  | Python 包，可 `python -m wx_dlh` 运行；模块按职责拆：proxy / capture / keystream / decrypt / downloader / pipeline / server，CA 与信任库是 ca / trust，平台边界（哪个平台实测过、路由与信任各要做什么）是 platforms，后处理是 media / frames / extract / summarize / postprocess |
 | `web/`     | 注入页面的 hook 脚本、前端页面；构建产物不进 Git（keystream 自 M1 起在 Python 侧） |
-| `docs/`    | 背景、计划、规格、协议发现记录                                         |
+| `docs/`    | 安装指南（`docs/install/`，中英文各一份）、用法、背景、计划、规格、协议发现记录 |
+| `i18n/`    | README 的译文 `README.<语言>.md`。中文 README 是原文，译文开头注明译自哪个提交，改了原文要一起更新 |
 | `tests/`   | pytest 测试，文件名对应被测模块（`test_<module>.py`）                  |
 | `scripts/` | 给人手动执行的入口（环境准备、抓包会话、批量处理）                      |
 | `tools/`   | 辅助小工具，不属于交付包，允许糙一点                                    |

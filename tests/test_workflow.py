@@ -1387,8 +1387,9 @@ def test_handoff_empty_scan(config, tmp_path, video, wakes, monkeypatch):
     assert len(list(config.with_suffix("").glob("batches/*.log"))) == 3
 
 
-def test_readme_example(config, video, capsys, monkeypatch):
-    example = (ROOT / "README.md").read_text(encoding="utf-8").split("### 可配置的后处理流水线")[1]
+def test_guide_example(config, video, capsys, monkeypatch):
+    guide = (ROOT / "docs/post-processing.md").read_text(encoding="utf-8")
+    example = guide.split("## 可配置的后处理流水线")[1]
     source = example.split("```toml\n")[1].split("```")[0]
     config.write_text(source, encoding="utf-8")
     monkeypatch.setattr(subprocess, "Popen", forbid)

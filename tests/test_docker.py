@@ -130,6 +130,8 @@ def test_sdist_includes_build_and_test_inputs():
         "/web/dashboard.js",
         "/tools/check-inject.mjs",
         "/README.md",
+        "/docs/dashboard.md",
+        "/docs/post-processing.md",
         "/LICENSE",
         "/Dockerfile",
         "/.dockerignore",

@@ -1,6 +1,6 @@
 # 把 wx-dlh 发布成 pip 包
 
-目标：任何人 `pip install wx-dlh` 就能用，和 `pip install yt-dlp` 一样。这份文档写给**发布的人**；用户怎么装见 `README.md` 的「快速开始」。
+目标：任何人 `pip install wx-dlh` 就能用，和 `pip install yt-dlp` 一样。这份文档写给**发布的人**；用户怎么装见 `README.md` 的「快速开始」和 `docs/install/` 下的指南。
 
 对应 issue [#11](https://github.com/amyteq/at_wxclip/issues/11) 里[这条评论](https://github.com/amyteq/at_wxclip/issues/11#issuecomment-6115642225)。
 
@@ -127,7 +127,7 @@ unzip -l dist/*.whl                             # 必须有 wx_dlh/_web/ 下的 
 uvx twine check dist/*
 ```
 
-核对 sdist 中有上表的五个根文件，以及 `wx_dlh/`、`tests/`、`scripts/`（含 `.dockerignore` 和两个网关 Dockerfile）、`tools/check-inject.mjs`、`README.md` 和 `LICENSE`。核对 `web/` 下的四个文件 `inject.js`、`worker-hook.js`、`dashboard.html` 和 `dashboard.js`，以及根目录的 `pyproject.toml`、`PKG-INFO` 和构建工具附带的 `.gitignore`。确认归档中没有本机配置、抓取记录、下载的媒体、证书或私钥。
+核对 sdist 中有上表的五个根文件，以及 `wx_dlh/`、`tests/`、`scripts/`（含 `.dockerignore` 和两个网关 Dockerfile）、`tools/check-inject.mjs`、`README.md`、`LICENSE`，以及 `docs/` 下的 `dashboard.md` 和 `post-processing.md`。核对 `web/` 下的四个文件 `inject.js`、`worker-hook.js`、`dashboard.html` 和 `dashboard.js`，以及根目录的 `pyproject.toml`、`PKG-INFO` 和构建工具附带的 `.gitignore`。确认归档中没有本机配置、抓取记录、下载的媒体、证书或私钥。
 
 把这份 sdist 解到仓库外的独立空目录。进入解包后的项目根目录，运行 `python -c "import wx_dlh; print(wx_dlh.__file__)"` 确认加载的是解包的源码，再运行 `python -m pytest -ra`。不要从仓库补文件、初始化 Git 或筛选用例。检查退出码为 0、没有失败或报错，并记录通过数和跳过原因。
 

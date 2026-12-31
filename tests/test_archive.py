@@ -1327,17 +1327,17 @@ raise SystemExit(main(["workflow", "local", sys.argv[1]]))
     assert properties(note)["title"] == "queued" and b"complete" in note.read_bytes()
 
 
-def test_archive_destinations_readme():
-    text = (flow.ROOT / "README.md").read_text(encoding="utf-8")
-    archive = text.split("#### 将摘要写入 Obsidian")[1].split("## 目录")[0]
+def test_archive_destinations_guide():
+    text = (flow.ROOT / "docs/post-processing.md").read_text(encoding="utf-8")
+    archive = text.split("### 将摘要写入 Obsidian")[1]
     vault_row = next(line for line in archive.splitlines() if VAULT in line).replace("`", "")
     assert "末尾不要加 /" in vault_row
     assert "受阻" in archive and "workflows/batches/blocked.log" in archive
 
 
-def test_archive_readme(config, video, vault, remote, monkeypatch, request, capsys):
-    text = (flow.ROOT / "README.md").read_text(encoding="utf-8")
-    examples = text.split("### 可配置的后处理流水线")[1].split("## 目录")[0].split("```toml\n")
+def test_archive_guide(config, video, vault, remote, monkeypatch, request, capsys):
+    text = (flow.ROOT / "docs/post-processing.md").read_text(encoding="utf-8")
+    examples = text.split("## 可配置的后处理流水线")[1].split("```toml\n")
     assert len(examples) == 3
     archive = examples[2]
     assert "笔记权限为 600" in archive and "远端视频权限为 600" in archive

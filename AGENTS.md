@@ -19,7 +19,8 @@ Flat and slim by intent — see `docs/directory-guide.md`:
 |------------|--------------------------------------------------------------|
 | `wx_dlh/`  | Python package: proxy, keystream bridge, downloader, web server |
 | `web/`     | Injected hook script and the JavaScript keystream module      |
-| `docs/`    | Background, plans, specs, directory notes                     |
+| `docs/`    | Install guides (`docs/install/`, Chinese and English), usage, background, plans, specs, directory notes |
+| `i18n/`    | Translated READMEs. The Chinese `README.md` is the source; update the translation with it |
 | `tests/`   | Pytest suite (mirrors `wx_dlh/` module names)                 |
 | `scripts/` | Developer entry points meant to be run by a human             |
 | `tools/`   | One-off or auxiliary utilities, not part of the shipped package |
