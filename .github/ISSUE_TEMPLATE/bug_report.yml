@@ -1,0 +1,49 @@
+name: 问题报告 / Bug report
+description: 安装、抓取、下载或后处理出了问题 / Something went wrong
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **issue 是公开的。** 不要贴 `decode_key`、视频链接、`captures/` 里的文件、二维码、聊天截图或好友名字。
+        **Issues are public.** Do not paste a `decode_key`, video links, files from `captures/`, QR codes, chat screenshots or friends' names.
+  - type: dropdown
+    id: setup
+    attributes:
+      label: 使用的方案 / Setup
+      options:
+        - macOS 原生 / macOS, native
+        - Windows 原生 / Windows, native
+        - Linux 原生 / Linux, native
+        - 代理在 Docker，微信在本机 / Proxy in Docker
+        - 代理和 Linux 微信都在 Docker / Proxy and WeChat in Docker
+        - Redroid 平板微信 / Tablet WeChat in Redroid
+        - 其他或不确定 / Other or not sure
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: 版本 / Versions
+      description: 系统和芯片、微信版本、wx-dlh 版本或提交 / OS and chip, WeChat version, wx-dlh version or commit
+      placeholder: macOS 26.4.1 arm64, WeChat 4.2.1, wx-dlh 1.0.0
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 做了什么，看到了什么 / What you did and what happened
+      description: 写出运行的命令和报错，先删掉私人信息 / Include the commands and errors, with private details removed
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 本来应该怎样 / What you expected
+  - type: checkboxes
+    id: scope
+    attributes:
+      label: 确认 / Confirm
+      options:
+        - label: 这条视频在我自己的微信里能正常播放，上面没有私人信息 / The video plays normally in my own WeChat, and this report contains no private details
+          required: true

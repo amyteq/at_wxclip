@@ -1,0 +1,21 @@
+name: 功能建议 / Feature request
+description: 想要的新功能或改进 / A new feature or an improvement
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 想解决什么问题 / What problem would it solve
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: 你希望它怎么工作 / How should it work
+  - type: checkboxes
+    id: scope
+    attributes:
+      label: 确认 / Confirm
+      options:
+        - label: 它不涉及破解付费或受限内容、批量抓取他人账号或再分发媒体 / It does not involve breaking paid or restricted content, bulk scraping other accounts or redistributing media
+          required: true
