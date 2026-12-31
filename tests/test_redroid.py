@@ -2871,7 +2871,10 @@ class Replay:
                 if data is None:
                     return subprocess.CompletedProcess(argv, 1, b"secret", b"secret")
             elif command == "dumpsys activity activities":
-                data = f"mResumedActivity: ActivityRecord{{a u0 com.tencent.mm/.ui.{self.page} t1}}"
+                target = f"com.tencent.mm/.ui.{self.page}"
+                if self.page == "other_app":
+                    target = "org.example/.Main"
+                data = f"mResumedActivity: ActivityRecord{{a u0 {target} t1}}" if self.page else ""
             elif command == "dumpsys package com.tencent.mm":
                 data = "versionCode=3200 minSdk=24\nversionName=8.0.79\n"
             elif command == "wm size":
@@ -3358,7 +3361,7 @@ def check_bright_pair(replay, capsys):
     assert report["saved"] == len(replay.saves) == len(logs()) == 1
 
 
-def bright_opening(replay, shade, case):
+def bright_opening(replay, shade, case, second=PLAYER):
     looks = 0
     stale = {"first_stale": 1, "later_stale": 5, "last_stale": 12}.get(case)
     notice = {"read": 1, "last_read": 12}.get(case)
@@ -3367,11 +3370,13 @@ def bright_opening(replay, shade, case):
         nonlocal looks
         if replay.inputs[-1:] != ["tap 295 552"]:
             return
+        if second != PLAYER:
+            assert not command.startswith("input ")
         if command == "dumpsys activity activities":
             looks += 1
             replay.page = LIST if case == "list" and looks == 1 else PLAYER
-            if looks == 2 and case in ("away", "takeover", "stale_takeover"):
-                replay.page = "SecurityUI" if case == "away" else CHAT
+            if looks == 2:
+                replay.page = second
             replay.problem = "loading" if case == "loading" and looks == 1 else ""
             replay.notice = "Expired" if looks == notice else ""
             replay.arrow_shade = None if replay.notice else shade
@@ -3406,18 +3411,22 @@ def test_run_bright_split(replay, capsys, split):
 
 
 @pytest.mark.parametrize(
-    "case,stop",
+    "case,second,stop",
     [
-        ("away", "unexpected_page"),
-        ("stale_takeover", "unexpected_page"),
-        ("last_stale", "stale_screen"),
-        ("last_read", "stale_screen"),
-        ("takeover", "count"),
+        ("away", "SecurityUI", "unexpected_page"),
+        ("away", "other_app", "unexpected_page"),
+        ("away", None, "unexpected_page"),
+        ("first_stale", "SecurityUI", "unexpected_page"),
+        ("first_stale", "other_app", "unexpected_page"),
+        ("stale_takeover", CHAT, "unexpected_page"),
+        ("last_stale", PLAYER, "stale_screen"),
+        ("last_read", PLAYER, "stale_screen"),
+        ("takeover", CHAT, "count"),
     ],
 )
-def test_run_bright_interrupted(replay, capsys, case, stop):
+def test_run_bright_interrupted(replay, capsys, case, second, stop):
     replay.icon = "share"
-    bright_opening(replay, 230, case)
+    bright_opening(replay, 230, case, second)
     report = batch(replay, capsys, "--count", "1", code=int(case != "takeover"))
     assert report["stop"] == stop and report["reasons"] == {"interrupted": 1}
     assert replay.inputs == ROUTE + ["tap 295 552"]
@@ -4511,14 +4520,21 @@ def test_run_static_short_match(replay, monkeypatch, capsys, amounts, reason, no
     assert next(Path("download").glob("*.mp4")).read_bytes() == short
 
 
-@pytest.mark.parametrize("contrast,moving", [(7, False), (8, True)])
-def test_run_growth_small_motion(replay, contrast, moving):
+@pytest.mark.parametrize(
+    "contrast,positions,moving",
+    [
+        (7, (454, 484, 514), False),
+        (8, (454, 484, 514), True),
+        pytest.param(8, (454, 514, 454), True, id="middle-only"),
+    ],
+)
+def test_run_growth_small_motion(replay, contrast, positions, moving):
     replay.page = PLAYER
     progress = redroid_run.Progress()
     screen = SimpleNamespace()
     tablet = SimpleNamespace(args=None, player=lambda: (screen, None, False))
     with patch.object(redroid, "scan", return_value=None):
-        for x in (454, 484, 514):
+        for x in positions:
             screen.gray = bytearray(replay.screen())
             paint(screen.gray, (x, 710, 60, 60, replay.background + contrast))
             progress.observe(tablet)
@@ -5499,6 +5515,12 @@ def test_run_gallery_guards(replay, capsys, change):
     assert replay.inputs == ROUTE + (["tap 295 552", BACK] if change == "failed_swipe" else [])
 
 
+def test_run_missing_initial_activity(replay, capsys):
+    replay.page = None
+    assert batch(replay, capsys, code=1)["stop"] == "foreground"
+    assert not replay.inputs
+
+
 def test_run_limits_default(replay, capsys):
     replay.t.add()
     assert batch(replay, capsys)["saved"] == 1
@@ -6210,7 +6232,8 @@ def test_run_timeout_guide(run_guide):
         ("中央画面", "40×40", "平均灰度", "至少 8", "静止", "15 秒", "比对"),
         ("bright_player", "10 秒", "返回", "重试", "失败"),
         ("重开", "过亮", "unexpected_page", "opening", "interrupted"),
-        ("压暗", "分享菜单", "返回箭头", "四个控件", "画面中央", "无法识别"),
+        ("压暗", "分享菜单", "返回箭头", "四个控件", "深色或中灰色", "持续过亮", "unexpected_page"),
+        ("返回箭头清楚时", "浅色弹层", "仍可能继续处理", "画面中央", "无法识别"),
     ):
         assert any(all(term in line for term in terms) for line in run_guide.splitlines()), terms
 

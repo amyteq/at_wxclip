@@ -928,6 +928,7 @@ class Tablet:
         self.args = args
         self.child = child
         self.waited = set()
+        self.last_activity = None
         self.last_month = ""
         self.entered = False
         self.clipboard_denied = False
@@ -1004,11 +1005,11 @@ class Tablet:
             screen = None
             try:
                 screen = self.screen(page)
-                reached = True
                 return screen, look(screen)
             except Stop as exc:
                 if str(exc) not in retry:
                     raise
+                reached |= self.last_activity == page
                 # Takeover OCR can time out after we have already seen a different activity.
                 if reached and (str(exc) == "foreground" or self.last_activity != page):
                     on_timeout = None
