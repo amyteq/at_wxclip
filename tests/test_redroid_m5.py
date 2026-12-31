@@ -20,7 +20,12 @@ LIBRARIES = [f"{WRAPPER} gralloc.redroid.so", f"{STOCK} gralloc.redroid.stock.so
 
 @pytest.mark.parametrize(
     "shell,script",
-    [("sh", "build-native.sh"), ("bash", "build-image.sh"), ("bash", "create-galaxy-tablet.sh")],
+    [
+        ("sh", "build-native.sh"),
+        ("bash", "build-image.sh"),
+        ("bash", "create-galaxy-tablet.sh"),
+        ("bash", "night.sh"),
+    ],
 )
 def test_shell_syntax(shell, script):
     subprocess.run([shell, "-n", RECIPE / script], check=True)
@@ -343,3 +348,39 @@ def test_yuv_layout(tmp_path):
         check=True,
     )
     subprocess.run([exe], cwd=tmp_path, check=True)
+
+
+@pytest.mark.parametrize(
+    "code,idle,after",
+    [
+        (0, 600_000_000_001, ["limactl stop vm-a", "pmset sleepnow"]),
+        (0, 5, ["limactl stop vm-a"]),
+        (1, 600_000_000_001, []),
+    ],
+)
+def test_night_closes_only_after_a_normal_end(tmp_path, code, idle, after):
+    calls = tmp_path / "calls"
+    for name, extra in {
+        "wx-dlh": f"exit {code}",
+        "limactl": "",
+        "pmset": "exit 1",
+        "ioreg": f"""echo '  | "HIDIdleTime" = {idle}'""",
+    }.items():
+        note = "" if name == "ioreg" else f'echo "{name} $*" >> "{calls}"'
+        (tmp_path / name).write_text(f"#!/bin/sh\n{note}\n{extra}\n")
+        (tmp_path / name).chmod(0o755)
+    script = RECIPE / "night.sh"
+    subprocess.run(
+        ["bash", "-c", '. "$0" "$@"; wait', script, "vm-a", "UNTIL", "--count", "2"],
+        input="A chat\n",
+        text=True,
+        check=True,
+        timeout=20,
+        env={"PATH": f"{tmp_path}:/usr/bin:/bin", "WX_DLH_CAPTURE_DIR": str(tmp_path / "out")},
+    )
+    run = "wx-dlh redroid-run --conversation A chat --until UNTIL --vm vm-a --count 2"
+    assert calls.read_text().splitlines() == [run, *after]
+    log = tmp_path / "out/redroid-night.log"
+    assert log.stat().st_mode & 0o777 == 0o600
+    assert f"redroid-run exit {code}" in log.read_text() and "A chat" not in log.read_text()
+    assert ("SleepDisabled" in log.read_text()) == ("pmset sleepnow" in after)
