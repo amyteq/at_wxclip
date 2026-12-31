@@ -151,7 +151,7 @@ def test_cpu(cpu, expected):
         ("macos", "x64", "untested unsupported unsupported untested unsupported unsupported"),
         ("windows", "x64", "unsupported ready unsupported ready unsupported unsupported"),
         ("windows", "arm64", "unsupported untested unsupported untested unsupported unsupported"),
-        ("linux", "x64", "unsupported unsupported ready untested ready unsupported"),
+        ("linux", "x64", "unsupported unsupported ready linux_untested ready unsupported"),
         ("linux", "arm64", "unsupported unsupported untested untested unsupported unsupported"),
         ("linux", "unknown", "unsupported unsupported needs needs needs unsupported"),
         ("wsl", "unknown", "unsupported needs unsupported needs unsupported unsupported"),
@@ -192,7 +192,7 @@ def test_individual_requirements(system, number, needs):
     h = host(system)
     for key in h.items.keys() - set(needs.split()) - {"python"}:
         h.items[key] = "missing"
-    assert setup.assess(h, number, setup.EN)[0] in ("ready", "untested")
+    assert setup.assess(h, number, setup.EN)[0] in ("ready", "untested", "linux_untested")
 
 
 def test_minimums_and_precedence():
@@ -480,6 +480,45 @@ def test_probe_failures(machine, bad):
     assert h.items["wechat"] == "4.0.1" and h.cpu == "x64"
 
 
+@pytest.mark.parametrize(
+    "failure",
+    [FileNotFoundError(), (1, "(zh)"), subprocess.TimeoutExpired("defaults", 2), PRIVATE, "win"],
+)
+def test_language_failure(machine, monkeypatch, capsys, failure):
+    system = "windows" if failure == "win" else "macos"
+    monkeypatch.setattr(trust, "detect_os", lambda: system)
+    monkeypatch.setattr(setup, "wechat", lambda system: "4.2.1")
+    calls = []
+
+    def broken_language():
+        calls.append("win")
+        raise OSError(PRIVATE)
+
+    if system == "windows":
+        monkeypatch.setattr(sys, "platform", "win32")
+        monkeypatch.setattr(setup, "windows_version", lambda: ("10.0.26100", True))
+        api = SimpleNamespace(GetUserDefaultUILanguage=broken_language)
+        monkeypatch.setattr(setup.ctypes, "windll", SimpleNamespace(kernel32=api), raising=False)
+    else:
+        monkeypatch.setattr(setup.platform, "mac_ver", lambda: ("26.4", (), ""))
+        machine["defaults read -g AppleLanguages"] = failure
+        machine["sysctl -n machdep.cpu.brand_string"] = "Apple M5"
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+
+    def choose(prompt):
+        assert prompt == "Choose one setup (1–6) "
+        return "6"
+
+    monkeypatch.setattr("builtins.input", choose)
+    assert main(["setup"]) == (1 if system == "windows" else 0)
+    out, err = capsys.readouterr()
+    assert calls == (["win"] if system == "windows" else [])
+    assert "UI language unknown\nUI language unknown. Defaulting to English." in out
+    assert "8080 busy" in out and "6. Tablet WeChat in Redroid" in out
+    assert not err and "secret-host" not in out
+
+
 def test_missing_and_late(machine, monkeypatch):
     monkeypatch.setattr(shutil, "which", lambda k: None)
     machine.clear()
@@ -515,6 +554,37 @@ def test_report(machine, monkeypatch, capsys, language, option, heading):
     assert language in out if language != "C" else "Defaulting to English" in out
 
 
+@pytest.mark.parametrize(
+    ("t", "history", "scope", "linux", "arm"),
+    [
+        (
+            setup.ZH,
+            "原有验证记录",
+            "验证范围",
+            "可以用，但 Linux 上未用真实微信验证",
+            "可以用，但这款 CPU 未验证",
+        ),
+        (
+            setup.EN,
+            "Previous results",
+            "Scope",
+            "Ready, but not verified with real WeChat on Linux",
+            "Ready, but this CPU is unverified",
+        ),
+    ],
+)
+def test_report_scope_and_linux_cpu(capsys, t, history, scope, linux, arm):
+    for cpu, expected in (("x64", linux), ("arm64", arm)):
+        setup.report(host("linux", cpu), t)
+        lines = [line.strip() for line in capsys.readouterr().out.splitlines()]
+        for number, guide, name, record in setup.plan_rows(t):
+            row = next(i + 1 for i, line in enumerate(lines) if line.startswith(f"{number}. "))
+            assert lines[row] == f"{history} {record}"
+            assert lines[row + 1] == f"{scope} {t[guide + '_scope']}"
+            if number == 4:
+                assert lines[row - 1] == f"4. {name} [{expected}]"
+
+
 def test_wsl_no_host_guesses(monkeypatch, capsys):
     monkeypatch.setattr(trust, "is_wsl", lambda: True)
     detect = trust.detect_os
@@ -548,6 +618,7 @@ def terminal(monkeypatch, capsys):
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
     monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
     monkeypatch.setattr(setup, "certificate", unexpected)
+    monkeypatch.setattr(shutil, "which", lambda name: {"wx-dlh": name}[name])
     monkeypatch.delenv("WX_DLH_BOOTSTRAP", raising=False)
 
     def session(h, *answers, lang="en"):
@@ -571,6 +642,31 @@ def terminal(monkeypatch, capsys):
         return code, out
 
     return session
+
+
+@pytest.mark.parametrize(
+    ("system", "choice", "zh", "en"),
+    [
+        ("macos", "1", "微信（标准位置） 未发现", "WeChat (standard location) not found"),
+        ("windows", "2", "微信（注册项） 未发现", "WeChat (registry entry) not found"),
+        ("linux", "3", "微信（Flatpak） 未发现", "WeChat (Flatpak) not found"),
+    ],
+)
+def test_missing_wechat(terminal, system, choice, zh, en):
+    h = host(system)
+    h.items["wechat"] = "missing"
+    for lang, message in (("zh", zh), ("en", en)):
+        code, out = terminal(h, choice, lang=lang)
+        assert code == 1
+        assert message in out.split("1. ")[0] and out.count(message) == 4
+        if system == "linux":
+            advice = out.split("docs/install/redroid")[-1]
+            assert "https://linux.weixin.qq.com/" in advice and "com.tencent.WeChat" in advice
+            assert (
+                "不包括 deb、rpm 和 AppImage"
+                if lang == "zh"
+                else "deb, rpm and AppImage do not count"
+            ) in advice
 
 
 @pytest.mark.parametrize(
@@ -662,17 +758,65 @@ def test_manual_steps(terminal, monkeypatch, system, choice, parts, lang):
     code, out = terminal(host(system), choice, *answers, lang=lang)
     assert code == 0
     steps = out.split("docs/install/redroid")[-1]
-    offset = 0
-    for token in parts:
-        offset = steps.index(token, offset) + len(token)
     assert "--system" not in steps
-    if system != "linux" or choice == "5":
-        assert ("齿轮" if lang == "zh" else "gear") in steps
-        assert ("关闭" if lang == "zh" else "turn off") in steps
+    if choice == "5":
+        zh = [
+            "扫码前在登录窗口齿轮设置 HTTP 代理并保存 proxy 8899",
+            "先按指南核对微信只连接代理，再由本人扫码登录并播放。其他电脑微信预计会下线。",
+            "在同一登录窗口齿轮关闭代理，按 Ctrl-C 停机，保留数据卷。",
+        ]
+        en = [
+            "Use the login window gear to set and save the HTTP proxy before scanning proxy 8899",
+            "Before scanning, check that WeChat connects only to the proxy as in the guide. "
+            "Scan and sign in yourself, then play a video. Expect other computer logins to end.",
+            "Use the same login window gear to turn off the proxy. "
+            "Stop with Ctrl-C to retain volumes.",
+        ]
+    elif system == "linux":
+        zh = [
+            "从托盘退出重开，本人登录，在「设置 → 通用设置 → 网络代理」设 HTTP 代理 127.0.0.1 8899",
+            "设置会一直生效。capture 存下第一个视频后会自动停止。"
+            "wx-dlh 没有运行时，微信打不开视频号。",
+            "恢复直连会清除这个微信的全部用户级 Flatpak 设置，包括你自己加的。",
+            "scripts/run-wechat-proxied.sh --reset",
+            "在微信的「设置 → 通用设置 → 网络代理」里关闭代理并重启微信。",
+        ]
+        en = [
+            "Quit from the tray, reopen, sign in yourself and set the HTTP proxy under "
+            "Settings → General → Network proxy 127.0.0.1 8899",
+            "The settings stay in effect. capture stops automatically after saving the first "
+            "video. When wx-dlh is not running, WeChat cannot open Channels.",
+            "Restoring direct access clears all user-level Flatpak settings for this WeChat "
+            "app, including your own.",
+            "scripts/run-wechat-proxied.sh --reset",
+            "Under Settings → General → Network proxy, turn the proxy off in WeChat "
+            "and restart it.",
+        ]
     else:
-        assert (
-            "设置 → 通用设置 → 网络代理" if lang == "zh" else "Settings → General → Network proxy"
-        ) in steps
+        mac = system == "macos"
+        quit_zh = "按 ⌘Q 完全退出并重开微信" if mac else "从系统托盘完全退出并重开微信"
+        quit_en = (
+            "Quit WeChat with ⌘Q and reopen it"
+            if mac
+            else "Quit WeChat from the system tray and reopen it"
+        )
+        zh = [
+            quit_zh,
+            "本人登录前，在登录窗口齿轮设置 HTTP 代理。登录后的设置里没有此项。 127.0.0.1 8899",
+            f"用完后再{quit_zh}，在同一齿轮关闭代理，再登录。",
+        ]
+        en = [
+            quit_en,
+            "Before signing in yourself, use the login window gear to set the HTTP proxy. "
+            "Settings after login has no such option. 127.0.0.1 8899",
+            f"When done, repeat this step ({quit_en}), turn off the proxy at the same gear "
+            "and sign in again.",
+        ]
+    for sequence in (zh if lang == "zh" else en, parts):
+        offset = 0
+        for instruction in sequence:
+            assert instruction in steps[offset:]
+            offset = steps.index(instruction, offset) + len(instruction)
     assert ("本人" if lang == "zh" else "yourself") in steps
 
 
@@ -689,6 +833,41 @@ def test_redroid_only_model_and_link(terminal, lang):
         assert url in out and "adb" not in out and "wx-dlh ca" not in out
 
 
+def assert_mac_summary(out, lang, attempted, existing=False):
+    if lang == "zh":
+        generate = "生成此电脑的本机 CA 和私钥"
+        trust_ca = "将此 CA 信任到当前用户的登录钥匙串"
+        pair = "本机证书有效，配套密钥文件存在。"
+        later = "准备工作目录、启动抓取、设置微信代理、登录播放和关闭代理"
+        headings = ["已核实", "未执行", "无法核实", "手动操作前请先核对状态。"]
+        assert "已确认" not in out
+    else:
+        generate = "Generate a local CA and private key on this computer"
+        trust_ca = "Trust this CA in your login keychain"
+        pair = "Local certificate validated and key file present."
+        later = (
+            "Prepare the working directory, start capture, set the WeChat proxy, sign in, "
+            "play a video and turn off the proxy"
+        )
+        headings = [
+            "Verified",
+            "Not done",
+            "Cannot be verified",
+            "Check the state before proceeding manually.",
+        ]
+        assert "Confirmed" not in out
+    changes = trust_ca if existing else f"{generate} · {trust_ca}"
+    path = "docs/install/macos.md" if lang == "zh" else "docs/install/macos.en.md"
+    assert out.splitlines()[-6:] == [
+        f"{headings[0]} {pair if existing else '—'}",
+        f"{headings[1]} {later if attempted else changes + ' · ' + later}",
+        f"{headings[2]} {changes if attempted else '—'}",
+        headings[3],
+        "wx-dlh ca --install",
+        f"{path} https://github.com/amyteq/at_wxclip/blob/main/{path}",
+    ]
+
+
 @pytest.mark.parametrize(
     ("answers", "expected", "calls"),
     [
@@ -698,6 +877,9 @@ def test_redroid_only_model_and_link(terminal, lang):
         ([""], 1, 0),
         (["ok"], 1, 0),
         ([EOFError()], 1, 0),
+        (["y", ""], 1, 0),
+        (["y", EOFError()], 1, 0),
+        ([KeyboardInterrupt()], 130, 0),
         (["y", KeyboardInterrupt()], 130, 0),
     ],
 )
@@ -723,6 +905,40 @@ def test_mac_consent(terminal, monkeypatch, answers, expected, calls, lang):
         assert result == 0 and len(writes) == 1 and "ca --install" not in out
     else:
         assert "wx-dlh capture" not in out
+        assert_mac_summary(out, lang, attempted=False)
+
+
+@pytest.mark.parametrize("lang", ["en", "zh"])
+@pytest.mark.parametrize("problem", ["failed", "interrupt", "launch", "mismatch", "untrusted"])
+def test_install_stop(terminal, monkeypatch, lang, problem):
+    states = iter([("new", ""), ("new", ""), (problem, "")])
+    monkeypatch.setattr(setup, "certificate", lambda *args: next(states))
+
+    def run(argv, **kwargs):
+        if problem == "interrupt":
+            raise KeyboardInterrupt
+        if problem == "launch":
+            raise OSError(PRIVATE)
+        return subprocess.CompletedProcess(argv, 1 if problem == "failed" else 0)
+
+    monkeypatch.setattr(trust, "run_default", run)
+    code, out = terminal(host("macos", "arm64"), "1", "y", "y", lang=lang)
+    assert code == (130 if problem == "interrupt" else 1)
+    assert_mac_summary(out, lang, attempted=problem != "launch")
+
+
+@pytest.mark.parametrize("lang", ["en", "zh"])
+def test_mac_command_missing(terminal, monkeypatch, lang):
+    monkeypatch.setattr(setup, "certificate", lambda *args: ("new", ""))
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    code, out = terminal(host("macos", "arm64"), "1", lang=lang)
+    assert code == 1 and "uv tool install" in out
+    assert ("PATH 中找不到 wx-dlh" if lang == "zh" else "wx-dlh was not found on PATH") in out
+    assert_mac_summary(out, lang, attempted=False)
+    monkeypatch.setattr(setup, "certificate", lambda *args: ("match", "same"))
+    code, out = terminal(host("macos", "arm64"), "1", lang=lang)
+    assert code == 1 and "PATH" in out and "wx-dlh capture" not in out
+    assert "ca --install" not in out and "wx-dlh setup" in out
 
 
 @pytest.mark.parametrize(
@@ -755,6 +971,10 @@ def test_mac_existing_pair(terminal, monkeypatch, exit_code, after, expected):
     status, out = terminal(host("macos", "arm64"), "1", "y")
     assert status == expected and len(actions) == 1
     assert ("wx-dlh capture" in out) == (expected == 0)
+    if after == "changed":
+        assert "Verified —" in out and "Current certificate and trust status" in out
+    elif expected:
+        assert_mac_summary(out, "en", attempted=True, existing=True)
 
 
 @pytest.mark.parametrize(
@@ -785,6 +1005,98 @@ def test_manual_readback(monkeypatch, terminal, system, choice, cmd, after):
     assert ("127.0.0.1" in out) == (after == "match")
     if system == "windows":
         assert r"LocalMachine\Root" in out
+    if status:
+        assert "Not done " in out and "Cannot be verified " in out
+        assert out.count(cmd) == 2
+
+
+@pytest.mark.parametrize("answer", ["n", EOFError(), KeyboardInterrupt()])
+@pytest.mark.parametrize(
+    ("system", "choice", "previous", "command", "uncertain"),
+    [
+        ("windows", "2", [], "wx-dlh ca --install --system", "LocalMachine\\Root"),
+        ("macos", "4", [], "docker compose logs proxy", "Container startup"),
+        ("windows", "4", ["y"], "certutil -addstore Root", "LocalMachine\\Root"),
+        ("linux", "3", ["y"], "wx-dlh ca --install --system", "Linux system trust"),
+    ],
+)
+def test_manual_stop(monkeypatch, terminal, answer, system, choice, previous, command, uncertain):
+    states = iter([("missing", "same")])
+    if previous or choice == "2":
+        monkeypatch.setattr(setup, "certificate", lambda *args: next(states))
+    code, out = terminal(host(system), choice, *previous, answer)
+    assert code == (130 if isinstance(answer, KeyboardInterrupt) else 1)
+    summary = out.split("Stopped.")[-1]
+    assert "Not done " in summary and "WeChat" in summary and "127.0.0.1" not in out
+    assert uncertain in summary.split("Cannot be verified ")[1].splitlines()[0]
+    assert command in summary and "docs/install/" in summary
+
+
+def test_optional_store_interrupted(terminal):
+    code, out = terminal(host(), "3", KeyboardInterrupt())
+    assert code == 130 and "--system" not in out
+    assert "Cannot be verified " in out and "Flatpak" in out.split("Cannot be verified ")[1]
+    assert out.count(".venv/bin/python -m wx_dlh ca --install") == 2
+
+
+@pytest.mark.parametrize("lang", ["en", "zh"])
+@pytest.mark.parametrize("after", ["new", "match", "missing"])
+def test_windows_first_install(terminal, monkeypatch, after, lang):
+    states = iter([("new", ""), (after, "" if after == "new" else "same")])
+    monkeypatch.setattr(setup, "certificate", lambda *args: next(states))
+    code, out = terminal(host("windows"), "2", "y", lang=lang)
+    assert code == (0 if after == "match" else 1)
+    assert out.count("wx-dlh ca --install --system") == (1 if after == "match" else 2)
+    assert "Certificate mismatch" not in out and "指纹不符" not in out
+    if after == "new":
+        assert (
+            "本机证书尚未生成"
+            if lang == "zh"
+            else "This computer's certificate has not been generated yet"
+        ) in out
+    if after == "missing":
+        assert (
+            "目标库仍缺此证书" if lang == "zh" else "still missing from the target store"
+        ) in out
+        assert ("本机证书有效" if lang == "zh" else "Local certificate validated") in out
+
+
+@pytest.mark.parametrize("lang", ["en", "zh"])
+@pytest.mark.parametrize("generated", [False, True])
+def test_linux_first_install(files, monkeypatch, terminal, lang, generated):
+    ca.cert_path(files).unlink()
+    ca.key_path(files).unlink()
+    anchors = files.parent / "anchors"
+    anchors.mkdir()
+    monkeypatch.setattr(trust, "ANCHOR_DIRS", [(str(anchors), "update-ca-trust")])
+    monkeypatch.setattr(shutil, "which", lambda name: {"update-ca-trust": name}[name])
+    monkeypatch.setattr(trust, "load_cert", lambda path: b"valid")
+    anchor = anchors / "wx-dlh-ca.crt"
+    monkeypatch.setattr(trust, "fingerprint", lambda path: {anchor: ca.digest(b"valid")}[path])
+    monkeypatch.setattr(trust.Trust, "apply", unexpected)
+    reads = []
+
+    def check(system, docker):
+        if reads and generated:
+            ca.cert_path(files).touch()
+            ca.key_path(files).touch()
+            anchor.touch()
+        state = setup.certificate_state(system, docker)
+        reads.append(state[0])
+        return state
+
+    monkeypatch.setattr(setup, "certificate", check)
+    code, out = terminal(host(), "3", "yes", "y", lang=lang)
+    assert reads == ["new", "match" if generated else "new"]
+    assert code == (0 if generated else 1)
+    assert ("对 Flatpak 无效" if lang == "zh" else "does not affect Flatpak") in out
+    if not generated:
+        assert ("本机证书尚未生成" if lang == "zh" else "has not been generated yet") in out
+    conjunction = "或" if lang == "zh" else "or"
+    assert out.count(
+        f"wx-dlh ca --install --system\n{conjunction}\n"
+        ".venv/bin/python -m wx_dlh ca --install --system"
+    ) == (1 if generated else 2)
 
 
 @pytest.fixture
@@ -799,7 +1111,7 @@ def files(tmp_path, monkeypatch):
         info = file_info(path)
         if info is None:
             return None
-        return SimpleNamespace(st_uid=1000, st_mode=info.st_mode & ~0o022)
+        return SimpleNamespace(st_uid=os.geteuid(), st_mode=info.st_mode & ~0o022)
 
     monkeypatch.setattr(setup, "file_info", owned)
     monkeypatch.setattr(os, "geteuid", lambda: 1000, raising=False)
@@ -910,8 +1222,10 @@ def bootstrap(tmp_path):
 
     executable(
         "bin/python3",
-        '[ "$*" = "--version" ] || exit 9\necho python >> "$HOME/events"\necho "Python 3.11.2"\n',
+        '[ "$*" = "--version" ] || exit 9\necho python >> "$HOME/events"\n'
+        '[ "$FAIL" != broken ] || exit 18\necho "Python 3.11.2"\n',
     )
+    executable("bin/xcode-select", '[ "$*" = "-p" ] && [ "$FAIL" != broken ]\n')
     executable(
         "bin/curl",
         r"""
@@ -971,12 +1285,17 @@ esac
 """,
     )
 
-    def run(answers, fail="", result=0, **env):
+    def run(answers, fail="", result=0, *, placeholder=False, **env):
         log = tmp_path / "events"
         log.touch()
         log.write_text("")
+        script = ROOT / "scripts/install.sh"
+        if placeholder:
+            copy = tmp_path / "install.sh"
+            copy.write_text(script.read_text().replace("/usr/bin/python3", str(bindir / "python3")))
+            script = copy
         done = subprocess.run(
-            [bash, str(ROOT / "scripts/install.sh")],
+            [bash, str(script)],
             cwd=tmp_path,
             env={
                 "HOME": str(tmp_path),
@@ -999,7 +1318,7 @@ esac
     return run
 
 
-def test_bootstrap_rerun(bootstrap):
+def test_bootstrap_rerun(bootstrap, tmp_path):
     code, out, log = bootstrap(" Y \nyEs\r\nYes\n", result=130)
     assert code == 130, (out, log)
     assert log == [
@@ -1017,16 +1336,30 @@ def test_bootstrap_rerun(bootstrap):
         "app setup",
     ]
     assert f'uv tool install --python 3.12 "{ARCHIVE}"' in out
+    hint = f'"{tmp_path}/.local/bin/uv" tool update-shell'
+    assert hint in out.splitlines() and "shell profile" in out and "启动文件" in out
+    assert "重开终端" in out and "Reopen" in out
     code, out, log = bootstrap("")
-    assert code == 0
+    assert code == 0 and hint in out.splitlines()
     assert log == [
         "uv --version",
-        "python",
         "uv tool dir --bin",
         "app --version",
         "app setup --help",
         "app setup",
     ]
+    code, out, log = bootstrap("", PATH=f"{tmp_path}/tool bin:{tmp_path}/bin")
+    assert code == 0 and "update-shell" not in out and "uv tool update-shell" not in log
+
+
+def test_bootstrap_mac_python(bootstrap):
+    code, out, log = bootstrap("n\n", "broken", OSTYPE="darwin23", placeholder=True)
+    assert code == 1 and "python" not in log and "Install?" in out
+    assert "No usable Python" in out and "未找到可用的 Python" in out
+    code, _, log = bootstrap("n\n", OSTYPE="darwin23", placeholder=True)
+    assert code == 1 and log == ["python"]
+    code, out, log = bootstrap("", "broken", OSTYPE="darwin23")
+    assert code == 18 and log == ["python"] and "Install?" not in out
 
 
 @pytest.mark.parametrize(
@@ -1066,11 +1399,12 @@ def test_bootstrap_failure(bootstrap, fail, expected):
 
 def test_bootstrap_existing(tmp_path, bootstrap):
     (tmp_path / "bin/wx-dlh").symlink_to(tmp_path / "fake-app")
-    for fail, status in (("", 0), ("old", 15)):
+    for fail, status in (("", 0), ("old", 15), ("broken", 0)):
         code, out, log = bootstrap("", fail)
         assert code == status
-        assert log[:3] == ["python", "app --version", "app setup --help"]
-        assert len(log) == (3 if fail else 4)
+        assert log[:2] == ["app --version", "app setup --help"]
+        assert len(log) == (2 if status else 3)
+        assert "update-shell" not in out
 
 
 def test_powershell_static_only():
@@ -1079,7 +1413,6 @@ def test_powershell_static_only():
     assert all(
         token not in text.lower()
         for token in (
-            "update-shell",
             "bypass",
             "invoke-expression",
             "uvx",
@@ -1087,21 +1420,42 @@ def test_powershell_static_only():
             "setexecutionpolicy",
         )
     )
+    assert text.count("update-shell") == 1
+    assert "Write-Host" in next(line for line in text.splitlines() if "tool update-shell" in line)
+    assert "user PATH" in text and "用户 PATH" in text and "Reopen" in text
+    wizard = text.split("function Start-Wizard")[1].split("function Find-Python")[0]
+    assert (
+        wizard.index("$env:PATH = $OriginalPath")
+        < wizard.index("Find-Application 'wx-dlh.exe'")
+        < wizard.index("tool update-shell")
+        < wizard.index("& $App 'setup'")
+    )
+    for command, help_url in (
+        ("python install 3.12", "$PythonHelp"),
+        ("tool install --python 3.12 $Source", "$Project"),
+    ):
+        check = "if ($LASTEXITCODE -ne 0) { Stop-Bootstrap $LASTEXITCODE " + help_url + " }"
+        assert re.search(
+            r"(?m)^\s*& \$Uv " + re.escape(command) + r"\n\s*" + re.escape(check), text
+        )
     pos = 0
     for token in (
         "UV_PYTHON_DOWNLOADS",
         "manual",
         "WindowsApps",
         "Confirm-Install",
+        "$App = Find-Wizard",
+        "if ($App) { Start-Wizard $App }",
+        "$Python = Find-Application 'python.exe'",
         "https://astral.sh/uv/install.ps1",
         "Invoke-WebRequest",
         "UV_NO_MODIFY_PATH",
         "Find-Python",
         "Confirm-Install",
-        "'python', 'install', '3.12'",
+        "& $Uv python install 3.12",
         "Find-Python",
         "Confirm-Install",
-        "'tool', 'install', '--python', '3.12', $Source",
+        "& $Uv tool install --python 3.12 $Source",
         "Start-Wizard",
     ):
         pos = text.index(token, pos) + len(token)
@@ -1121,10 +1475,13 @@ def test_powershell_static_only():
 
 @pytest.mark.parametrize("source", ["UV_INSTALL_DIR", "XDG_BIN_HOME"])
 def test_bootstrap_custom_bin(tmp_path, bootstrap, source):
-    (tmp_path / "uv").symlink_to(tmp_path / "fake-uv")
+    folder = tmp_path / 'uv "$dir"'
+    folder.mkdir()
+    (folder / "uv").symlink_to(tmp_path / "fake-uv")
     (tmp_path / "py").touch()
-    code, _, events = bootstrap("yes\n", **{source: str(tmp_path)})
+    code, out, events = bootstrap("yes\n", **{source: str(folder)})
     assert code == 0 and "curl" not in events and "uv python install 3.12" not in events
+    assert rf'"{tmp_path}/uv \"\$dir\"/uv" tool update-shell' in out.splitlines()
 
 
 def test_bootstrap_conflict(tmp_path, bootstrap):
@@ -1132,7 +1489,7 @@ def test_bootstrap_conflict(tmp_path, bootstrap):
     (tmp_path / "bin/wx-dlh").symlink_to(tmp_path / "fake-app")
     (tmp_path / "tool bin/wx-dlh").symlink_to(tmp_path / "fake-uv")
     code, _, events = bootstrap("yes\n")
-    assert code == 1 and events == ["uv --version", "python", "uv tool dir --bin"]
+    assert code == 1 and events == ["uv --version", "uv tool dir --bin"]
 
 
 def test_unknown_system(machine, monkeypatch, capsys):
@@ -1183,6 +1540,8 @@ def test_changed_before_install(terminal, monkeypatch):
     monkeypatch.setattr(setup, "certificate", lambda *args: next(states))
     status, out = terminal(host("macos", "arm64"), "1", "yes")
     assert status == 1 and "state changed" in out and "wx-dlh capture" not in out
+    assert "Not done Trust this CA" in out and "Cannot be verified " in out
+    assert out.count("wx-dlh ca --install") == 2
 
 
 def test_new_or_container_ca(files, monkeypatch):
@@ -1197,7 +1556,7 @@ def test_new_or_container_ca(files, monkeypatch):
             "certutil -store Root mitmproxy": (trust.NTE_NOT_FOUND, ""),
         },
     )
-    for system in ("macos", "windows"):
+    for system in ("macos", "windows", "linux"):
         assert setup.certificate(system, False) == ("new", "")
 
 
@@ -1331,7 +1690,55 @@ def test_manual_commands_are_shared(terminal, monkeypatch):
         assert commands[0] and commands[0] == commands[1]
 
 
-def test_no_automatic_install_as_root(files, monkeypatch):
-    monkeypatch.setattr(os, "geteuid", lambda: 0)
-    monkeypatch.setattr(trust, "load_cert", unexpected)
+@pytest.mark.parametrize(
+    "problem", ["root", "dir owner", "file owner", "dir mode", "file mode", "no write"]
+)
+def test_mac_permissions(files, monkeypatch, problem):
+    if problem == "root":
+        monkeypatch.setattr(os, "geteuid", lambda: 0)
+    owned = setup.file_info
+    target = ca.cert_path(files) if problem.startswith("file") else files
+
+    def metadata(path):
+        info = owned(path)
+        if path == target:
+            if problem.endswith("owner"):
+                info.st_uid += 1
+            if problem.endswith("mode"):
+                info.st_mode |= 0o002
+        return info
+
+    def access(path, mode):
+        return not (problem == "no write" and path == files and mode & os.W_OK)
+
+    monkeypatch.setattr(setup, "file_info", metadata)
+    monkeypatch.setattr(os, "access", access)
+    monkeypatch.setattr(trust, "load_cert", lambda path: b"valid")
+    monkeypatch.setattr(shutil, "which", lambda name: name)
+    fake_commands(
+        monkeypatch,
+        {
+            "security login-keychain": "login",
+            "security find-certificate -a -Z login": (trust.MACOS_NOT_FOUND, ""),
+            "security find-certificate -Z -c mitmproxy login": (trust.MACOS_NOT_FOUND, ""),
+        },
+    )
+    assert setup.certificate("macos", False)[0] == "unknown"
+
+
+@pytest.mark.parametrize("result", [(1, "login"), (0, ' ""\n')])
+def test_login_keychain_required(files, monkeypatch, result):
+    monkeypatch.setattr(trust, "load_cert", lambda path: b"valid")
+    monkeypatch.setattr(shutil, "which", lambda name: name)
+    fallback = Path.home() / "Library/Keychains/login.keychain-db"
+    fake_commands(
+        monkeypatch,
+        {
+            "security login-keychain": result,
+            "security find-certificate -a -Z login": (trust.MACOS_NOT_FOUND, ""),
+            f"security find-certificate -a -Z {fallback}": (trust.MACOS_NOT_FOUND, ""),
+            "security find-certificate -Z -c mitmproxy login": (trust.MACOS_NOT_FOUND, ""),
+            f"security find-certificate -Z -c mitmproxy {fallback}": (trust.MACOS_NOT_FOUND, ""),
+        },
+    )
     assert setup.certificate("macos", False)[0] == "unknown"

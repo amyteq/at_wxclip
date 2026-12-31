@@ -50,13 +50,16 @@ ZH = {
     "needs": "缺条件",
     "unsupported": "本向导不支持",
     "untested": "可以用，但这款 CPU 未验证",
+    "linux_untested": "可以用，但 Linux 上未用真实微信验证",
     "history": "原有验证记录",
+    "scope": "验证范围",
     "limit": (
         "“可以用”仅表示检查条件齐备。启动、登录、网络、管理员授权、"
         "Docker 引擎和安装包仍需本人确认。"
     ),
     "unknown": "未知",
     "missing": "缺失",
+    "not_found": "未发现",
     "found": "已发现",
     "other": "其他架构",
     "busy": "占用",
@@ -88,26 +91,42 @@ ZH = {
     "macos_app": "微信（标准位置）",
     "windows_app": "微信（注册项）",
     "linux_app": "微信（Flatpak）",
+    "flatpak_only": "仅限 com.tencent.WeChat，不包括 deb、rpm 和 AppImage",
     "again": "请在终端重跑",
     "or": "或",
     "choose": "请选择一项 (1–6)",
     "invalid": "请输入 1 至 6 的单个数字。",
     "solve": "按指南补齐或核实以上条件，释放占用的端口后重查。",
     "manual": "以下手动步骤待本人处理。保留系统代理设置，登录由本人操作。",
-    "stop": "已停止。未完成的步骤仍待核实，不自动撤销。请先手动核对，再重跑向导。",
-    "decline": "未执行。可按指南手动运行上面的命令。",
+    "stop": "已停止。不会自动撤销改动。",
+    "verified": "已核实",
+    "pending": "未执行",
+    "uncertain": "无法核实",
+    "resume": "手动操作前请先核对状态。",
+    "readback": "读回证书和信任状态",
+    "ca_state": "当前证书和信任状态",
+    "native_steps": "准备工作目录、启动抓取、设置微信代理、登录播放和关闭代理",
+    "linux_steps": "启动抓取、配置 Flatpak、重启微信、设置代理、播放和恢复直连",
+    "docker_steps": "设置微信代理、登录播放、使用面板、停止容器和关闭代理",
+    "containers": "容器启动、挂载和证书来源",
+    "user_ca": "用户证书库和 Flatpak 沙箱中的信任状态",
+    "machine_ca": "将此 CA 信任到计算机级根库 LocalMachine\\Root",
+    "system_ca": "更改 Linux 系统信任锚",
     "check_again": "请在另一个终端完成后回到普通终端，是否现在读回？",
     "generate": "生成此电脑的本机 CA 和私钥",
-    "trust": "将此 CA 信任到当前用户的登录钥匙串。请本人处理系统授权框。",
-    "ok": "已确认",
+    "trust": "将此 CA 信任到当前用户的登录钥匙串",
+    "authorize": "请本人处理系统授权框。",
+    "no_command": "PATH 中找不到 wx-dlh。请按指南安装，或把命令所在目录加入 PATH 后重开终端。",
+    "launch": "无法启动安装命令。请检查 wx-dlh 是否可执行。",
     "confirm": "同意此项改动？",
-    "existing": "已核实本机证书和配套密钥文件存在。",
+    "existing": "本机证书有效，配套密钥文件存在。",
     "trusted": "已核实目标库中的同一张证书。微信仍待本人验证。",
     "unsafe": "无法安全核对证书来源、文件或目标库。请检查默认目录、旧目录、重定向和权限。",
     "untrusted": "登录钥匙串有此证书，但信任验证未通过。请手动核对。",
     "mismatch": "证书指纹不符或状态有变。请核实来源并重新检查。",
     "no_cert": "未找到容器证书。请先按指南生成并核对，向导不会创建。",
     "no_match": "目标库仍缺此证书。",
+    "new": "本机证书尚未生成。",
     "failed": "安装命令失败，可能有部分改动。",
     "machine": "管理员 PowerShell 才能写入计算机级根库 LocalMachine\\Root。请本人执行。",
     "optional": "是否另选了 Linux 系统信任库？默认否。",
@@ -122,10 +141,11 @@ ZH = {
     "start": "在工作目录启动，保持终端打开。",
     "persist": "在另一个终端进入仓库，按 Linux 指南第 5 步更改 Flatpak 设置。",
     "linux_proxy": "从托盘退出重开，本人登录，在「设置 → 通用设置 → 网络代理」设 HTTP 代理",
-    "linux_off": (
-        "恢复直连会清除全部用户级 Flatpak 设置，包括你已有的设置。"
-        "按需手动运行下方命令，在同一网络代理入口关闭代理并重启微信。"
+    "linux_warning": (
+        "设置会一直生效。capture 存下第一个视频后会自动停止。wx-dlh 没有运行时，微信打不开视频号。"
     ),
+    "reset": "恢复直连会清除这个微信的全部用户级 Flatpak 设置，包括你自己加的。",
+    "linux_off": "在微信的「设置 → 通用设置 → 网络代理」里关闭代理并重启微信。",
     "quit_mac": "按 ⌘Q 完全退出并重开微信",
     "quit_win": "从系统托盘完全退出并重开微信",
     "gear": "本人登录前，在登录窗口齿轮设置 HTTP 代理。登录后的设置里没有此项。",
@@ -175,13 +195,16 @@ EN = {
     "needs": "Missing requirements",
     "unsupported": "Unsupported by this wizard",
     "untested": "Ready, but this CPU is unverified",
+    "linux_untested": "Ready, but not verified with real WeChat on Linux",
     "history": "Previous results",
+    "scope": "Scope",
     "limit": (
         "Ready means the listed checks passed. Check startup, login, network, "
         "administrator approval, Docker engine and packages yourself."
     ),
     "unknown": "unknown",
     "missing": "missing",
+    "not_found": "not found",
     "found": "found",
     "other": "other architecture",
     "busy": "busy",
@@ -213,6 +236,7 @@ EN = {
     "macos_app": "WeChat (standard location)",
     "windows_app": "WeChat (registry entry)",
     "linux_app": "WeChat (Flatpak)",
+    "flatpak_only": "Only com.tencent.WeChat qualifies. deb, rpm and AppImage do not count",
     "again": "Rerun in a terminal",
     "or": "or",
     "choose": "Choose one setup (1–6)",
@@ -221,19 +245,40 @@ EN = {
         "Use the guide to resolve missing or unknown requirements. Free any busy ports and recheck."
     ),
     "manual": "Manual steps pending. Leave the system proxy unchanged and sign in yourself.",
-    "stop": (
-        "Stopped. Unfinished steps remain unverified. No automatic rollback. Check "
-        "manually before rerunning."
+    "stop": "Stopped. No automatic rollback.",
+    "verified": "Verified",
+    "pending": "Not done",
+    "uncertain": "Cannot be verified",
+    "resume": "Check the state before proceeding manually.",
+    "readback": "Read back the certificate and trust status",
+    "ca_state": "Current certificate and trust status",
+    "native_steps": (
+        "Prepare the working directory, start capture, set the WeChat proxy, sign in, "
+        "play a video and turn off the proxy"
     ),
-    "decline": "Not run. Follow the guide to run the command above manually.",
+    "linux_steps": (
+        "Start capture, configure Flatpak, restart WeChat, set the proxy, play a video "
+        "and restore direct access"
+    ),
+    "docker_steps": (
+        "Set the WeChat proxy, sign in, play a video, use the dashboard, stop the containers "
+        "and turn off the proxy"
+    ),
+    "containers": "Container startup, mount and certificate source",
+    "user_ca": "Trust in user stores and the Flatpak sandbox",
+    "machine_ca": "Trust this CA in the machine root store LocalMachine\\Root",
+    "system_ca": "Change Linux system trust anchors",
     "check_again": (
         "After completing the step in another terminal, return here as a regular user. Check now?"
     ),
     "generate": "Generate a local CA and private key on this computer",
-    "trust": (
-        "Trust this CA in your login keychain. Handle the system authorization dialog yourself."
+    "trust": "Trust this CA in your login keychain",
+    "authorize": "Handle the system authorization dialog yourself.",
+    "no_command": (
+        "wx-dlh was not found on PATH. Install it as in the guide or add its directory "
+        "to PATH and reopen your terminal."
     ),
-    "ok": "Confirmed",
+    "launch": "Could not start the install command. Check that wx-dlh is executable.",
     "confirm": "Allow this change?",
     "existing": "Local certificate validated and key file present.",
     "trusted": "Verified the same certificate in the target store. Test WeChat yourself.",
@@ -247,6 +292,7 @@ EN = {
         "Container certificate missing. Follow the guide to generate and verify it manually."
     ),
     "no_match": "The certificate is still missing from the target store.",
+    "new": "This computer's certificate has not been generated yet.",
     "failed": "Installation failed. Some changes may have been made.",
     "machine": (
         "Writing the machine root store LocalMachine\\Root requires administrator "
@@ -273,10 +319,16 @@ EN = {
         "Quit from the tray, reopen, sign in yourself and set the HTTP proxy under "
         "Settings → General → Network proxy"
     ),
+    "linux_warning": (
+        "The settings stay in effect. capture stops automatically after saving the first "
+        "video. When wx-dlh is not running, WeChat cannot open Channels."
+    ),
+    "reset": (
+        "Restoring direct access clears all user-level Flatpak settings for this WeChat "
+        "app, including your own."
+    ),
     "linux_off": (
-        "Restoring direct access clears all user Flatpak overrides, including your own. "
-        "If desired, run the command below, turn off the proxy in Network proxy and "
-        "restart WeChat."
+        "Under Settings → General → Network proxy, turn the proxy off in WeChat and restart it."
     ),
     "quit_mac": "Quit WeChat with ⌘Q and reopen it",
     "quit_win": "Quit WeChat from the system tray and reopen it",
@@ -468,6 +520,17 @@ def runtime(uid):
     return FOUND if valid else MISSING
 
 
+def item_text(host, key, t):
+    label = t.get(key, key)
+    value = host.items.get(key, UNKNOWN)
+    if key == "wechat":
+        label = t.get(host.system + "_app", label)
+        value = {MISSING: "not_found", FOUND: "present"}.get(value, value)
+    elif key == "python" and host.system == "wsl":
+        label = "WSL Python"
+    return f"{label} {t.get(value, value)}"
+
+
 def assess(host, number, t):
     guide, systems, requires = PLANS[number - 1]
     if host.system == "wsl" and number in (2, 4):
@@ -504,12 +567,14 @@ def assess(host, number, t):
 
     def problem(key):
         value = host.items.get(key, UNKNOWN)
-        label = t.get(key, key)
         if value in (MISSING, UNKNOWN, "busy"):
-            return f"{label} {t[value]}"
+            reason = item_text(host, key, t)
+            if key == "wechat" and host.system == "linux":
+                return f"{reason} ({t['flatpak_only']})"
+            return reason
         minimum = {"python": (3, 11), "compose": (2, 0), "bash": (5, 1)}.get(key)
         if minimum and tuple(map(int, value.split(".")[:2])) < minimum:
-            return f"{label} ≥ {minimum[0]}.{minimum[1]} ({t['old']})"
+            return f"{t[key]} ≥ {minimum[0]}.{minimum[1]} ({t['old']})"
         return ""
 
     if number == 3 and problem("python") and problem("uv"):
@@ -518,12 +583,10 @@ def assess(host, number, t):
     if reasons:
         return "needs", reasons
     verified_cpu = "arm64" if host.system == "macos" else "x64"
-    if number <= 4 and (
-        not platforms.is_verified(host.system)
-        or host.cpu != verified_cpu
-        or (number == 4 and host.system == "linux")
-    ):
+    if number <= 4 and (not platforms.is_verified(host.system) or host.cpu != verified_cpu):
         return "untested", []
+    if number == 4 and host.system == "linux":
+        return "linux_untested", []
     return "ready", []
 
 
@@ -687,29 +750,43 @@ def report(h, t):
         print(t["fallback"])
     if system == "macos":
         print("Mac", t[h.model])
-    details = []
-    for key in ("python", "uv", "docker", "compose", "wechat", "8899", "8080"):
-        label = t.get(key, key)
-        value = h.items.get(key, UNKNOWN)
-        if key == "python" and system == "wsl":
-            label = "WSL Python"
-        if key == "wechat":
-            label = t.get(system + "_app", label)
-            if value == FOUND:
-                value = "present"
-        details.append(f"{label} {t.get(value, value)}")
-    print(" · ".join(details))
+    keys = ("python", "uv", "docker", "compose", "wechat", "8899", "8080")
+    print(" · ".join(item_text(h, key, t) for key in keys))
     print(t["limit"])
     for number, guide, name, record in plan_rows(t):
         group, reasons = assess(h, number, t)
         print(f"{number}. {name} [{t[group]}]", ", ".join(reasons))
-        print("  ", t["history"], record, t[guide + "_scope"])
+        print("  ", t["history"], record)
+        print("  ", t["scope"], t[guide + "_scope"])
         path = guide_path(guide, t)
         print("  ", path, f"{REPO}/blob/main/{path}")
 
 
+@dataclass
+class Progress:
+    path: str = ""
+    manual: str = ""
+    verified: tuple[str, ...] = ()
+    pending: tuple[str, ...] = ()
+    uncertain: tuple[str, ...] = ()
+    later: tuple[str, ...] = ()
+
+    def summary(self, t):
+        print(t["stop"])
+        if not self.path:
+            return
+        print(t["verified"], " · ".join(t[k] for k in self.verified) or "—")
+        print(t["pending"], " · ".join(t[k] for k in self.pending + self.later) or "—")
+        print(t["uncertain"], " · ".join(t[k] for k in self.uncertain) or "—")
+        print(t["resume"])
+        if self.manual:
+            print(self.manual)
+        print(self.path, f"{REPO}/blob/main/{self.path}")
+
+
 def command(args):
     t = ZH if args.lang == "zh" else EN
+    progress = Progress()
     try:
         h = probe()
         if not args.lang and h.language.split("-")[0] == "zh":
@@ -726,13 +803,14 @@ def command(args):
         if not all(read(lambda s: s.isatty(), s, default=False) for s in (sys.stdin, sys.stdout)):
             print(t["again"], "wx-dlh setup")
             return 0
-        return guide(h, t)
+        code = guide(h, t, progress)
     except KeyboardInterrupt:
-        print(t["stop"])
-        return 130
+        code = 130
     except (EOFError, OSError, ValueError, trust.TrustError, subprocess.SubprocessError):
-        print(t["stop"])
-        return 1
+        code = 1
+    if code in (1, 130):
+        progress.summary(t)
+    return code
 
 
 def file_info(path):
@@ -862,7 +940,7 @@ def certificate_state(system, docker):
     cert = local_pair(system, docker)
     if cert is None:
         if docker or system == "linux":
-            return "no_cert" if docker else UNKNOWN, ""
+            return "no_cert" if docker else "new", ""
         status = check_name(system)
         return "new" if status == MISSING else status, ""
 
@@ -918,62 +996,92 @@ def yes(prompt):
     return input(prompt + " [y/N] ").strip().lower() in ("y", "yes")
 
 
-def verify_ca(system, docker, t):
+def verify_ca(system, docker, t, progress):
     automatic = system == "macos" and not docker
+    target = {"macos": "trust", "windows": "machine_ca", "linux": "system_ca"}[system]
+    prior = progress.uncertain
+    progress.pending = ()
+    progress.uncertain += ("ca_state",)
+    progress.manual = "wx-dlh setup"
     before = certificate(system, docker)
     status, fingerprint = before
-    if status == "match":
-        print(t["trusted"])
-        return True
-    if status not in (MISSING, "new"):
+    if fingerprint:
+        progress.verified = ("existing",)
+    if status not in (MISSING, "new", "match"):
         print(t["unsafe" if status == UNKNOWN else status])
         return False
-    if status == MISSING:
-        print(t["existing"])
-    else:
-        print(t["generate"])
+    changes = ("generate", target) if status == "new" else (target,)
+    progress.uncertain = prior
+    if status == "match":
+        progress.verified = ("existing", "trusted")
+        print(t["trusted"])
+    elif automatic:
+        progress.pending = changes
+        progress.manual = " ".join(INSTALL_CA)
+    if automatic and not shutil.which("wx-dlh"):
+        print(t["no_command"])
+        return False
+    if status == "match":
+        return True
+    print(t["existing" if status == MISSING else "generate"])
     if system == "macos":
-        print(t["trust"])
-        print(" ".join(INSTALL_CA) if automatic else "scripts/trust-ca.sh")
+        print(t["trust"], t["authorize"])
+        if docker:
+            progress.manual = "scripts/trust-ca.sh"
     elif system == "windows":
         print(t["machine"])
-        print(CONTAINER_CA if docker else SYSTEM_CA)
+        progress.manual = CONTAINER_CA if docker else SYSTEM_CA
     else:
         print(t["anchor"])
-        print(SYSTEM_CA)
+        progress.manual = (
+            f"{SYSTEM_CA}\n{t['or']}\n.venv/bin/python -m wx_dlh ca --install --system"
+        )
+    print(progress.manual)
     if automatic:
-        changes = ["generate", "trust"] if status == "new" else ["trust"]
         for change in changes:
-            try:
-                agreed = yes(t[change] + " " + t["confirm"])
-            except EOFError:
-                agreed = False
-            if not agreed:
-                print(t["decline"])
+            if not yes(t[change] + " " + t["confirm"]):
                 return False
-            print(t["ok"], t[change])
         if certificate(system, docker) != before:
+            progress.verified = ()
+            progress.uncertain = ("ca_state",)
             print(t["mismatch"])
             return False
-        result = trust.run_default(INSTALL_CA, stdin=subprocess.DEVNULL)
+        progress.pending, progress.uncertain = (), changes
+        try:
+            result = trust.run_default(INSTALL_CA, stdin=subprocess.DEVNULL)
+        except OSError:
+            progress.pending, progress.uncertain = changes, ()
+            print(t["launch"])
+            return False
         if result.returncode in (-2, 130):
             raise KeyboardInterrupt
         if result.returncode:
             print(t["failed"])
             return False
-    elif not yes(t["check_again"]):
-        return False
+    else:
+        progress.uncertain += changes
+        progress.pending = ("readback",)
+        if not yes(t["check_again"]):
+            return False
+        progress.pending = ()
     after, current = certificate(system, docker)
-    if after == "match" and current and (not fingerprint or current == fingerprint):
+    if fingerprint and (after == "new" or (current and current != fingerprint)):
+        progress.verified = ()
+        progress.uncertain += ("ca_state",)
+        after = "mismatch"
+    if after == "match" and current:
+        progress.verified = ("existing", "trusted")
+        progress.uncertain = prior
         print(t["trusted"])
         return True
-    if after in ("match", "new"):
-        after = "mismatch"
-    print(t[{UNKNOWN: "unsafe", MISSING: "no_match"}.get(after, after)])
+    if after in (MISSING, "untrusted") and current:
+        progress.verified = ("existing",)
+        progress.uncertain = (*prior, target)
+    print(t[{UNKNOWN: "unsafe", MISSING: "no_match", "match": "mismatch"}.get(after, after)])
     return False
 
 
-def guide(h, t):
+def guide(h, t, progress):
     answer = input(t["choose"] + " ").strip()
     if answer not in ("1", "2", "3", "4", "5", "6"):
         print(t["invalid"])
@@ -981,7 +1089,9 @@ def guide(h, t):
     number = int(answer)
     system = h.system
     group, reasons = assess(h, number, t)
-    path = guide_path(PLANS[number - 1][0], t)
+    plan = PLANS[number - 1][0]
+    path = progress.path = guide_path(plan, t)
+    progress.pending = ("docker_plan" if number == 4 else plan,)
     print(t[group], ", ".join(reasons))
     print(path, f"{REPO}/blob/main/{path}")
     if number == 6 or group == "unsupported":
@@ -1001,12 +1111,12 @@ def guide(h, t):
 
     print(t["manual"])
     if number in (1, 2):
+        progress.later = ("native_steps",)
         if os.environ.get("WX_DLH_BOOTSTRAP") != "1":
             print(t["install"], "PowerShell" if number == 2 else "")
             print(f'uv tool install --python 3.12 "wx-dlh @ {REPO}/archive/refs/heads/main.zip"')
             print("wx-dlh --version")
-        if not verify_ca(system, False, t):
-            print(t["stop"])
+        if not verify_ca(system, False, t, progress):
             return 1
         print(t["start"])
         print(
@@ -1024,9 +1134,11 @@ def guide(h, t):
         if number == 3:
             print("make setup")
             print(t["flat_ca"])
-            print(".venv/bin/python -m wx_dlh ca --install")
-            if yes(t["optional"]) and not verify_ca(system, False, t):
-                print(t["stop"])
+            progress.manual = ".venv/bin/python -m wx_dlh ca --install"
+            progress.pending, progress.uncertain = (), ("user_ca",)
+            progress.later = ("linux_steps",)
+            print(progress.manual)
+            if yes(t["optional"]) and not verify_ca(system, False, t, progress):
                 return 1
             print(t["start"])
             print(".venv/bin/python -m wx_dlh capture")
@@ -1034,13 +1146,14 @@ def guide(h, t):
             if system == "linux":
                 print("mkdir -p ~/.config/wx-dlh/ca captures downloads processed")
             print(t["compose_start"])
-            print("docker compose up -d --build")
-            print("docker compose logs proxy")
+            progress.manual = "docker compose up -d --build\ndocker compose logs proxy"
+            progress.pending, progress.uncertain = ("container_ca",), ("containers",)
+            progress.later = ("docker_steps",)
+            print(progress.manual)
             print(t["container_ca"])
             if system == "linux":
                 print("scripts/trust-ca.sh")
-            elif not yes(t["compose_check"]) or not verify_ca(system, True, t):
-                print(t["stop"])
+            elif not yes(t["compose_check"]) or not verify_ca(system, True, t, progress):
                 return 1
         else:
             print(t["gateway"], LINUX_WECHAT, "sha256sum")
@@ -1065,8 +1178,10 @@ def guide(h, t):
         print(t["panel"], DASHBOARD)
         print("docker compose down")
     if system == "linux":
-        print(t["linux_off"])
+        print(t["linux_warning"])
+        print(t["reset"])
         print("scripts/run-wechat-proxied.sh --reset")
+        print(t["linux_off"])
     else:
         print(t["off"].format(quit=quit_step))
     return 0

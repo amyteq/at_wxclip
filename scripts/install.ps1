@@ -49,7 +49,7 @@ function Find-Uv {
         foreach ($dir in @($env:UV_INSTALL_DIR, $env:XDG_BIN_HOME, "$HOME\.local\bin")) {
             if ($dir -and (Test-Path -LiteralPath "$dir\uv.exe" -PathType Leaf)) {
                 $env:PATH = "$dir;$env:PATH"
-                $file = "$dir\uv.exe"
+                $file = (Get-Item -LiteralPath "$dir\uv.exe").FullName
                 break
             }
         }
@@ -82,6 +82,19 @@ function Start-Wizard([string]$App) {
     Test-Version $App 'wx-dlh' $Project
     $usage = Invoke-Checked $App @('setup', '--help') $Project
     if (!$usage.Contains('--check') -or !$usage.Contains('--lang')) { Stop-Bootstrap 1 $Project }
+    $wizardPath = $env:PATH
+    $env:PATH = $OriginalPath
+    if (!(Find-Application 'wx-dlh.exe')) {
+        Write-Host '新终端找不到 wx-dlh。A new terminal will not find wx-dlh.'
+        if ($Uv) {
+            Write-Host '可手动运行下行命令修改用户 PATH。Run this yourself to edit your user PATH.'
+            Write-Host ('& "{0}" tool update-shell' -f $Uv.Replace('`', '``').Replace('$', '`$'))
+        } else {
+            Write-Host "请手动把此目录加入 PATH。Add this folder to PATH yourself. $(Split-Path -Parent $App)"
+        }
+        Write-Host '修改后请重开终端。Reopen your terminal after the change.'
+    }
+    $env:PATH = $wizardPath
     $env:WX_DLH_BOOTSTRAP = '1'
     & $App 'setup'
     if ($LASTEXITCODE -eq -1073741510) { exit 130 }
@@ -103,12 +116,11 @@ function Find-Python {
 try {
     Write-Host '检查本机命令。Checking local commands.'
     $Uv = Find-Uv
+    $App = Find-Wizard
+    if ($App) { Start-Wizard $App }
     $Python = Find-Application 'python.exe'
     if ($Python) { Test-Version $Python 'Python' $PythonHelp }
     else { Write-Host '未找到 Python 解释器。Python interpreter not found.' }
-    $App = Find-Wizard
-    if ($App) { Start-Wizard $App }
-
     if (!$Uv) {
         $url = 'https://astral.sh/uv/install.ps1'
         $file = Join-Path ([IO.Path]::GetTempPath()) ("wx-dlh-" + [guid]::NewGuid() + ".ps1")
@@ -138,13 +150,15 @@ UV_NO_MODIFY_PATH=1
         Confirm-Install "通过 Astral uv 为当前用户安装 Python。Install Python for this user via Astral uv.
 uv python install 3.12
 同意安装？Install? [y/N]" $PythonHelp
-        $null = Invoke-Checked $Uv @('python', 'install', '3.12') $PythonHelp
+        & $Uv python install 3.12
+        if ($LASTEXITCODE -ne 0) { Stop-Bootstrap $LASTEXITCODE $PythonHelp }
         if (!(Find-Python)) { Stop-Bootstrap 1 $PythonHelp }
     }
     Confirm-Install "从 GitHub 为当前用户安装 wx-dlh 及依赖。Install wx-dlh from GitHub and its dependencies for this user.
 uv tool install --python 3.12 ""$Source""
 同意安装？Install? [y/N]" $Project
-    $null = Invoke-Checked $Uv @('tool', 'install', '--python', '3.12', $Source) $Project
+    & $Uv tool install --python 3.12 $Source
+    if ($LASTEXITCODE -ne 0) { Stop-Bootstrap $LASTEXITCODE $Project }
     Start-Wizard (Find-Wizard)
 } catch [System.Management.Automation.PipelineStoppedException] {
     exit 130

@@ -7,6 +7,7 @@ uv_help=https://docs.astral.sh/uv/getting-started/installation/
 python_help=https://www.python.org/downloads/
 project=https://github.com/amyteq/at_wxclip
 installer=https://astral.sh/uv/install.sh
+original_path=$PATH
 export UV_PYTHON_DOWNLOADS=manual
 
 stop() {
@@ -63,11 +64,27 @@ find_tool() {
 }
 
 start_wizard() {
-    local help
+    local help uv_path
+    uv_path=$(command -v uv || :)
     export PATH="${app%/*}:$PATH"
     check_version wx-dlh wx-dlh "$project"
     help=$(wx-dlh setup --help 2>&1) || stop "$?" "$project"
     [[ "$help" == *--check* && "$help" == *--lang* ]] || stop 1 "$project"
+    if ! PATH=$original_path command -v wx-dlh >/dev/null; then
+        printf '新终端找不到 wx-dlh。A new terminal will not find wx-dlh.\n'
+        if [[ -n $uv_path ]]; then
+            [[ $uv_path == /* ]] || uv_path="$PWD/$uv_path"
+            uv_path=${uv_path//\\/\\\\}
+            uv_path=${uv_path//\"/\\\"}
+            uv_path=${uv_path//\$/\\\$}
+            uv_path=${uv_path//\`/\\\`}
+            printf '可手动运行下行命令修改启动文件。Run this yourself to edit your shell profile.\n'
+            printf '"%s" tool update-shell\n' "$uv_path"
+        else
+            printf '请手动把此目录加入 PATH。Add this folder to PATH yourself. %s\n' "${app%/*}"
+        fi
+        printf '修改后请重开终端。Reopen your terminal after the change.\n'
+    fi
     export WX_DLH_BOOTSTRAP=1
     wx-dlh setup
     exit "$?"
@@ -76,13 +93,14 @@ start_wizard() {
 printf '检查本机命令。Checking local commands.\n'
 have_uv=0
 check_uv
-if command -v python3 >/dev/null; then
-    check_version python3 Python "$python_help"
-else
-    printf '未找到 python3。python3 not found.\n'
-fi
 find_tool
 [[ -z "$app" ]] || start_wizard
+if python_path=$(command -v python3) &&
+    { [[ $OSTYPE != darwin* || $python_path != "/usr/bin/python3" ]] || xcode-select -p >/dev/null 2>&1; }; then
+    check_version python3 Python "$python_help"
+else
+    printf '未找到可用的 Python。No usable Python found.\n'
+fi
 
 if (( ! have_uv )); then
     command -v curl >/dev/null || stop 1 "$uv_help"
