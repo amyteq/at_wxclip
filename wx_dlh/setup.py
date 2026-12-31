@@ -24,6 +24,7 @@ from xml.parsers.expat import ExpatError
 from wx_dlh import ca, config, platforms, trust
 
 REPO = "https://github.com/amyteq/at_wxclip"
+BUILD = "make setup"
 BUDGET = 2
 UNKNOWN = "unknown"
 MISSING = "missing"
@@ -100,11 +101,15 @@ ZH = {
     "manual": "以下手动步骤待本人处理。保留系统代理设置，登录由本人操作。",
     "stop": "已停止。不会自动撤销改动。",
     "verified": "已核实",
-    "pending": "未执行",
+    "pending": "未完成",
     "uncertain": "无法核实",
     "resume": "手动操作前请先核对状态。",
     "readback": "读回证书和信任状态",
     "ca_state": "当前证书和信任状态",
+    "pair": "本机证书和配套密钥文件",
+    "repo": "取得仓库",
+    "build": BUILD,
+    "container_trust": "信任容器证书",
     "native_steps": "准备工作目录、启动抓取、设置微信代理、登录播放和关闭代理",
     "linux_steps": "启动抓取、配置 Flatpak、重启微信、设置代理、播放和恢复直连",
     "docker_steps": "设置微信代理、登录播放、使用面板、停止容器和关闭代理",
@@ -252,6 +257,10 @@ EN = {
     "resume": "Check the state before proceeding manually.",
     "readback": "Read back the certificate and trust status",
     "ca_state": "Current certificate and trust status",
+    "pair": "Local certificate and key file",
+    "repo": "Get the repository",
+    "build": BUILD,
+    "container_trust": "Trust the container CA",
     "native_steps": (
         "Prepare the working directory, start capture, set the WeChat proxy, sign in, "
         "play a video and turn off the proxy"
@@ -996,29 +1005,54 @@ def yes(prompt):
     return input(prompt + " [y/N] ").strip().lower() in ("y", "yes")
 
 
+def manual_command(system, t, command):
+    module = command.replace("wx-dlh", ".venv/bin/python -m wx_dlh", 1)
+    return command if system == "windows" else f"{command}\n{t['or']}\n{module}"
+
+
 def verify_ca(system, docker, t, progress):
     automatic = system == "macos" and not docker
-    target = {"macos": "trust", "windows": "machine_ca", "linux": "system_ca"}[system]
+    stores = {"macos": "trust", "windows": "machine_ca", "linux": "system_ca"}
+    target = "container_trust" if docker else stores[system]
     prior = progress.uncertain
-    progress.pending = ()
-    progress.uncertain += ("ca_state",)
-    progress.manual = "wx-dlh setup"
-    before = certificate(system, docker)
+
+    def record(state, current, attempted=(), pending=()):
+        verified = ("pair",) if current else ()
+        uncertain = prior
+        if current or state == "new" or "generate" in attempted:
+            uncertain = tuple(step for step in prior if step != "generate")
+        if state == "match" and current:
+            verified += (target,)
+        elif state == "new":
+            pending = ("generate", target)
+        elif state in (MISSING, "no_cert"):
+            pending = (target,)
+        elif state == "untrusted" and attempted:
+            uncertain += (target,)
+        else:
+            uncertain += (*attempted, "ca_state")
+        progress.verified, progress.pending, progress.uncertain = verified, pending, uncertain
+        return pending
+
+    def read_state(attempted=(), pending=()):
+        try:
+            return certificate(system, docker)
+        except KeyboardInterrupt:
+            record(UNKNOWN, "", attempted, pending)
+            raise
+
+    progress.manual = manual_command(system, t, "wx-dlh setup")
+    before = read_state()
     status, fingerprint = before
-    if fingerprint:
-        progress.verified = ("existing",)
+    changes = record(*before)
     if status not in (MISSING, "new", "match"):
         print(t["unsafe" if status == UNKNOWN else status])
         return False
-    changes = ("generate", target) if status == "new" else (target,)
-    progress.uncertain = prior
     if status == "match":
-        progress.verified = ("existing", "trusted")
         print(t["trusted"])
-    elif automatic:
-        progress.pending = changes
-        progress.manual = " ".join(INSTALL_CA)
     if automatic and not shutil.which("wx-dlh"):
+        if changes:
+            progress.manual = manual_command(system, t, " ".join(INSTALL_CA))
         print(t["no_command"])
         return False
     if status == "match":
@@ -1026,31 +1060,31 @@ def verify_ca(system, docker, t, progress):
     print(t["existing" if status == MISSING else "generate"])
     if system == "macos":
         print(t["trust"], t["authorize"])
-        if docker:
-            progress.manual = "scripts/trust-ca.sh"
+        progress.manual = "scripts/trust-ca.sh" if docker else " ".join(INSTALL_CA)
     elif system == "windows":
         print(t["machine"])
         progress.manual = CONTAINER_CA if docker else SYSTEM_CA
     else:
         print(t["anchor"])
-        progress.manual = (
-            f"{SYSTEM_CA}\n{t['or']}\n.venv/bin/python -m wx_dlh ca --install --system"
-        )
+        progress.manual = manual_command(system, t, SYSTEM_CA)
     print(progress.manual)
     if automatic:
         for change in changes:
             if not yes(t[change] + " " + t["confirm"]):
                 return False
-        if certificate(system, docker) != before:
-            progress.verified = ()
-            progress.uncertain = ("ca_state",)
+        check, current = read_state(pending=changes)
+        if (check, current) != before:
+            state = "new" if check == "new" else "mismatch"
+            record(state, current if current == fingerprint else "", pending=changes)
             print(t["mismatch"])
             return False
         progress.pending, progress.uncertain = (), changes
         try:
             result = trust.run_default(INSTALL_CA, stdin=subprocess.DEVNULL)
-        except OSError:
-            progress.pending, progress.uncertain = changes, ()
+        except OSError as error:
+            record(*before)
+            if isinstance(error, FileNotFoundError):
+                progress.manual = manual_command(system, t, progress.manual)
             print(t["launch"])
             return False
         if result.returncode in (-2, 130):
@@ -1063,21 +1097,17 @@ def verify_ca(system, docker, t, progress):
         progress.pending = ("readback",)
         if not yes(t["check_again"]):
             return False
-        progress.pending = ()
-    after, current = certificate(system, docker)
-    if fingerprint and (after == "new" or (current and current != fingerprint)):
-        progress.verified = ()
-        progress.uncertain += ("ca_state",)
+    after, current = read_state(attempted=changes)
+    if fingerprint and current and current != fingerprint:
         after = "mismatch"
+    if after in ("mismatch", UNKNOWN) and current != fingerprint:
+        current = ""
+    record(after, current, changes)
     if after == "match" and current:
-        progress.verified = ("existing", "trusted")
-        progress.uncertain = prior
         print(t["trusted"])
         return True
-    if after in (MISSING, "untrusted") and current:
-        progress.verified = ("existing",)
-        progress.uncertain = (*prior, target)
-    print(t[{UNKNOWN: "unsafe", MISSING: "no_match", "match": "mismatch"}.get(after, after)])
+    messages = {UNKNOWN: "unsafe", MISSING: "no_match", "match": "mismatch"}
+    print(t["mismatch" if fingerprint and after == "new" else messages.get(after, after)])
     return False
 
 
@@ -1091,7 +1121,8 @@ def guide(h, t, progress):
     group, reasons = assess(h, number, t)
     plan = PLANS[number - 1][0]
     path = progress.path = guide_path(plan, t)
-    progress.pending = ("docker_plan" if number == 4 else plan,)
+    if group in ("needs", "unsupported"):
+        progress.pending = ("docker_plan" if number == 4 else plan,)
     print(t[group], ", ".join(reasons))
     print(path, f"{REPO}/blob/main/{path}")
     if number == 6 or group == "unsupported":
@@ -1132,10 +1163,10 @@ def guide(h, t, progress):
         print("git clone", REPO)
         print("cd at_wxclip")
         if number == 3:
-            print("make setup")
+            print(BUILD)
             print(t["flat_ca"])
             progress.manual = ".venv/bin/python -m wx_dlh ca --install"
-            progress.pending, progress.uncertain = (), ("user_ca",)
+            progress.uncertain = ("repo", "build", "generate", "user_ca")
             progress.later = ("linux_steps",)
             print(progress.manual)
             if yes(t["optional"]) and not verify_ca(system, False, t, progress):
@@ -1147,7 +1178,7 @@ def guide(h, t, progress):
                 print("mkdir -p ~/.config/wx-dlh/ca captures downloads processed")
             print(t["compose_start"])
             progress.manual = "docker compose up -d --build\ndocker compose logs proxy"
-            progress.pending, progress.uncertain = ("container_ca",), ("containers",)
+            progress.pending, progress.uncertain = ("container_trust",), ("repo", "containers")
             progress.later = ("docker_steps",)
             print(progress.manual)
             print(t["container_ca"])
