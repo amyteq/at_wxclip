@@ -1110,7 +1110,7 @@ def verify_ca(system, docker, t, progress):
     if after == "match" and current:
         print(t["trusted"])
         return True
-    messages = {UNKNOWN: "unsafe", MISSING: "no_match", "match": "mismatch"}
+    messages = {UNKNOWN: "unsafe", MISSING: "no_match"}
     print(t["mismatch" if fingerprint and after == "new" else messages.get(after, after)])
     return False
 

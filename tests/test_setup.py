@@ -805,6 +805,16 @@ def check_cases():
         (wrong_os, wrong_win, wrong_os, wrong_win, wrong_os, wrong_os),
         id="windows-10",
     )
+    unknown_win = (NEEDS, ("Windows 11 未知", "Windows 11 unknown"))
+    yield pytest.param(
+        host("windows", windows11=None),
+        [
+            heading(("系统 Windows · 版本 未知", "System Windows · version unknown"), "x64"),
+            tools(win_present),
+        ],
+        (wrong_os, unknown_win, wrong_os, unknown_win, wrong_os, wrong_os),
+        id="windows-unknown-version",
+    )
     yield pytest.param(
         host("windows", "arm64", "10.0.26100"),
         [heading(windows, "arm64"), tools(win_present)],
@@ -1542,7 +1552,8 @@ def stop_cases():
     engine = "https://docs.docker.com/engine/install/"
     desktop = "https://docs.docker.com/desktop/"
     no_git = ("git 缺失", "git missing")
-    for number, system, key, reason, advice in (
+    no_git_xauth = ("git 缺失, xauth 缺失", "git missing, xauth missing")
+    for number, system, keys, reason, advice in (
         (1, "macos", "uv", ("uv 缺失", "uv missing"), [solve, WECHAT, uv, "https://brew.sh/"]),
         (1, "macos", "wechat", MAC_MISSING, [solve, WECHAT, uv]),
         (2, "windows", "certutil", ("certutil 缺失", "certutil missing"), [solve, WECHAT, uv]),
@@ -1552,12 +1563,12 @@ def stop_cases():
         (4, "linux", "git", no_git, [solve, LINUX_WECHAT, engine]),
         (4, "macos", "git", no_git, [solve, WECHAT, desktop]),
         (4, "windows", "git", no_git, [solve, WECHAT, desktop]),
-        (5, "linux", "git", no_git, [solve, engine]),
+        (5, "linux", "git xauth", no_git_xauth, [solve, engine]),
         (6, "macos", None, ("Apple M5 未知", "Apple M5 unknown"), []),
     ):
         h = host(system, "arm64" if system == "macos" else "x64")
-        if key:
-            h.items[key] = "missing"
+        if keys:
+            h.items.update(dict.fromkeys(keys.split(), "missing"))
         else:
             h.model = "unknown"
         link = guide_link(number)
