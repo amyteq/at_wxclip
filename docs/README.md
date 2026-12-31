@@ -1,5 +1,17 @@
 # docs
 
+## 使用
+
+| 文件 | 内容 |
+|---|---|
+| [install/](install/) | 每个方案一份安装指南，中英文各一份：[macOS](install/macos.md)、[Windows](install/windows.md)、[Linux](install/linux.md)、[代理在 Docker](install/docker.md)、[代理和微信都在 Docker](install/docker-wechat.md)、[Redroid](install/redroid.md)。怎么选见 [README](../README.md#选择方案) |
+| [usage.md](usage.md) | 命令行用法：证书、抓取、下载、续传、出站代理，从 wxclip 升级 |
+| [dashboard.md](dashboard.md) | 浏览器面板：挑选下载、手动运行流水线、受阻时怎么恢复 |
+| [post-processing.md](post-processing.md) | 截屏、文字提取、语音转写、总结、可配置的流水线，归档到 Obsidian 和 DS8T |
+| [how-it-works.md](how-it-works.md) | 抓取和解密的流程图、容易搞错的地方、技术栈 |
+
+## 参考和维护
+
 | 文件 | 内容 |
 |---|---|
 | [project-background.md](project-background.md) | 产品目标、原理、技术栈选择的来源（讨论原文） |

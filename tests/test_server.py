@@ -2349,9 +2349,8 @@ def test_panel_workflow_compat_missing(dashboard, monkeypatch, tmp_path, locatio
     assert "workflow_error" in api(dashboard)
 
 
-def test_panel_workflow_readme():
-    readme = (Path(__file__).parents[1] / "README.md").read_text(encoding="utf-8")
-    section = readme.split("### 面板（浏览器里挑）")[1].split("\n##")[0]
+def test_panel_workflow_guide():
+    section = (Path(__file__).parents[1] / "docs/dashboard.md").read_text(encoding="utf-8")
     assert "compose.yaml" in section and "挂载配置目录" in section and "自定义步骤" in section
     assert "/data/.config/wx-dlh" in section and "可写" in section
     assert "wx_dlh.dashboard_workflow" in section and "workflows/panel/" in section

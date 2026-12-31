@@ -933,10 +933,10 @@ def test_transcribe_workflow_resume(video, local, config, steps, monkeypatch):
     assert flow(video) == 0 and len(steps) == 3
 
 
-def test_transcribe_readme(config, video, monkeypatch, capsys):
-    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+def test_transcribe_guide(config, video, monkeypatch, capsys):
+    guide = (ROOT / "docs/post-processing.md").read_text(encoding="utf-8")
     for name, (file, checksum) in MODELS.items():
-        assert f'export {name}="$PWD/{file}"' in readme and f"{checksum}  {file}" in readme
+        assert f'export {name}="$PWD/{file}"' in guide and f"{checksum}  {file}" in guide
     for fact in (
         "brew install whisper.cpp",
         "pacman -S whisper-cpp",
@@ -962,10 +962,10 @@ def test_transcribe_readme(config, video, monkeypatch, capsys):
         "订阅 CLI",
         "可能计费",
     ):
-        assert fact in readme
-    section = readme.split("### 可配置的后处理流水线")[1]
+        assert fact in guide
+    section = guide.split("## 可配置的后处理流水线")[1]
     # The archive regression owns the two existing backtick-fenced examples.
-    assert section.split("## 目录")[0].count("```toml\n") == 2
+    assert section.count("```toml\n") == 2
     example = section.split("~~~toml\n")[1].split("~~~")[0]
     config.write_text(example)
     monkeypatch.setattr(subprocess, "Popen", forbid)

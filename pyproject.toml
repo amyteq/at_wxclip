@@ -82,6 +82,9 @@ include = [
     "/compose.gateway.sound.yaml",
     "/tools/check-inject.mjs",
     "/README.md",
+    # Guides whose examples the tests run.
+    "/docs/dashboard.md",
+    "/docs/post-processing.md",
     "/LICENSE",
 ]
 
