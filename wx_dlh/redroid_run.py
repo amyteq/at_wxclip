@@ -263,7 +263,7 @@ def validate(row):
         status == "opening"
         and reason is None
         or status == "failed"
-        and reason in RETRY | {"interrupted", "timeout"}
+        and reason in RETRY | {"interrupted", "timeout", "bright_player"}
         or status == "skipped"
         and reason in PERMANENT
     ):
@@ -397,7 +397,7 @@ INK = bytes(int(v >= 190) for v in range(256))
 SHEET = bytes(int(abs(v - 247) <= 2) for v in range(256))
 
 
-def undimmed_arrow(gray):
+def undimmed_arrow(gray, *, min_background=0):
     """Reject a dimmed player and return the contrast of the 14x28 back arrow."""
     ink = off = 0
     for i in range(26):
@@ -406,7 +406,7 @@ def undimmed_arrow(gray):
         off += gray[(67 + i) * WIDTH + x - 12] + gray[(67 + i) * WIDTH + x + 12]
     ink, beside = ink / 26, off / 52
     # The undimmed arrow is white at 45% opacity.
-    require(ink - 0.55 * beside >= 100)
+    require(beside >= min_background and ink - 0.55 * beside >= 100)
     return ink - beside
 
 
@@ -456,11 +456,13 @@ def icon_row(gray, top):
     return boxes
 
 
-def share_icon(gray):
+def share_icon(gray, *, bright=False):
     # With no comments the same four controls move up together.
     for top in (1658, 1640):
         boxes = icon_row(gray, top)
         if len(boxes) != 4:
+            continue
+        if bright and not all(fraction(gray, ICON, *box) > 0.008 for box in boxes.values()):
             continue
         x, y, w, h = boxes[989]
         ink = crop(gray, x, y, w, h).translate(INK)
@@ -799,6 +801,18 @@ class Screen:
             pictures = False
         return None, pictures
 
+    def bright_player(self):
+        """Positive evidence for a single BACK, never for tapping or saving."""
+        g = self.gray
+        require(0 < undimmed_arrow(g, min_background=210) < 20)
+        require(share_icon(g, bright=True))
+        require(fraction(g, SHEET, 20, 1262, 1128, 40) < 1)
+        # Reject a black notice page or a prominent notice glyph over a dark scene.
+        require(sum(g[100 * WIDTH : 1570 * WIDTH]) > 3 * 1470 * WIDTH)
+        require(
+            fraction(g, BLACK, 539, 276, 90, 91) > 0.5 or fraction(g, BLACK, 439, 276, 90, 91) < 0.5
+        )
+
     def share_sheet(self):
         if (
             fraction(self.gray, SHEET, 20, 1262, 1128, 40) == 1
@@ -987,15 +1001,23 @@ class Tablet:
         self.expect(page)
         return Screen(self.args)
 
-    def arrive(self, page, look, *, retry=SETTLING):
+    def arrive(self, page, look, *, retry=SETTLING, on_timeout=None):
         """Read only. Give a page time to open before calling it unknown."""
         start = time.monotonic()
         while True:
+            screen = None
             try:
                 screen = self.screen(page)
                 return screen, look(screen)
             except Stop as exc:
-                if str(exc) not in retry or time.monotonic() - start > 10:
+                if str(exc) not in retry:
+                    raise
+                if screen is None or str(exc) != "unexpected_page":
+                    on_timeout = None
+                if time.monotonic() - start > 10:
+                    if on_timeout:
+                        on_timeout(screen)
+                        return screen, None
                     raise
             self.wait(1)
 
@@ -1212,7 +1234,9 @@ class Progress:
         self.high = {}
         self.first = {}
         self.samples = []
+        self.frames = []
         self.pictures = False
+        self.recent_pictures = False
         self.hole = None
         self.miss = None
 
@@ -1221,14 +1245,24 @@ class Progress:
         return min(self.start + self.budget - now, self.idle + 90 - now)
 
     def observe(self, tablet):
-        _, notice, pictures = tablet.player()
+        screen, notice, pictures = tablet.player()
         self.pictures |= pictures
+        # Compare only the scene, clear of the controls and clipboard overlay.
+        frame = None
+        gray = getattr(screen, "gray", None)
+        if gray and not notice and len(gray) == WIDTH * HEIGHT:
+            frame = digest(crop(gray, 292, 600, 584, 600))
+        self.frames = [*self.frames[-2:], frame]
         try:
             listing = redroid.scan(tablet.args)
         except redroid.Stop as exc:
             if exc.reason not in ("source_changed", "multiple_candidates"):
                 raise
             listing = None
+        if listing:
+            self.recent_pictures |= any(
+                p["st_mtime_ns"] >= tablet.args.opened_at_ns for p in listing.get("pictures", ())
+            )
         videos = {item["identity"]: item for item in listing["videos"]} if listing else {}
         for identity, item in videos.items():
             seconds = item["duration_s"]
@@ -1244,10 +1278,13 @@ class Progress:
         self.samples = self.samples[-3:]
         return notice
 
-    def growing(self):
+    def moving(self):
+        return len(self.frames) == 3 and None not in self.frames and len(set(self.frames)) > 1
+
+    def growing(self, limit, *, initial=False):
         if self.pictures or len(self.samples) != 3:
             return None
-        (start, first), (_, middle), (end, last) = self.samples
+        (_, first), (second, middle), (end, last) = self.samples
         if first.keys() != middle.keys() or first.keys() != last.keys() or len(first) not in (1, 2):
             return None
         for key, c in last.items():
@@ -1257,15 +1294,25 @@ class Progress:
                 seconds
                 and a["duration_s"] == b["duration_s"] == seconds
                 and a["need"] == b["need"] == c["need"]
-                and a["have"] < b["have"] < c["have"] < c["need"]
+                and a["have"] <= b["have"] <= c["have"] < c["need"]
+                and a["have"] < c["have"]
             ):
+                continue
+            # Relax only for a lone over-limit video. Recent originals get a comparison
+            # before relying on a stall: the picture bar may appear only during save.
+            if len(last) == 1 and seconds > limit and not (initial and self.recent_pictures):
+                return seconds
+            if not a["have"] < b["have"] < c["have"]:
                 continue
             others = [k for k in last if k != key]
             if not others or (
                 c["have"] > 5_000_000
-                and end - start <= 25
+                and end - second <= 25
+                and self.moving()
                 and all(
                     first[k]["have"] == middle[k]["have"] == last[k]["have"] <= 5_000_000
+                    and first[k]["need"] == middle[k]["need"] == last[k]["need"]
+                    and first[k]["duration_s"] == middle[k]["duration_s"] == last[k]["duration_s"]
                     and last[k]["have"] < last[k]["need"]
                     for k in others
                 )
@@ -1284,11 +1331,18 @@ class Progress:
             and not self.pictures
             and len(keys) == 1
             and result["have"] > max(self.first[keys[0]], 5_000_000)
+            and all(v["have"] >= v["need"] for k, v in videos.items() if k != keys[0])
         ):
             key = keys[0], result["need"], result["duration_s"], videos.keys()
             now = time.monotonic()
             self.miss = key, now, result["have"]
-            if prior and prior[0] == key and now - prior[1] >= 15 and result["have"] > prior[2]:
+            if (
+                prior
+                and prior[0] == key
+                and now - prior[1] >= 15
+                and result["have"] > prior[2]
+                and (len(videos) == 1 or self.moving())
+            ):
                 return result["duration_s"]
         return None
 
@@ -1344,7 +1398,7 @@ def playback(tablet, progress, reopened):
         _, before, pictures = tablet.player()
         progress.pictures |= pictures
         # The clipboard overlay can hide the picture bar during the third scan.
-        if not tries and (skipped := long(progress.growing())):
+        if not tries and (skipped := long(progress.growing(args.max_seconds, initial=True))):
             return skipped
         tablet.time_left()
         began = time.monotonic()
@@ -1384,7 +1438,7 @@ def playback(tablet, progress, reopened):
         tablet.wait(min(15, progress.left()))
         if progress.left() > 0:
             progress.observe(tablet)
-            seconds = None if reason == "unsupported" else progress.growing()
+            seconds = None if reason == "unsupported" else progress.growing(args.max_seconds)
             if skipped := long(seconds):
                 return skipped
             if seconds and len(progress.samples[-1][1]) == 1:
@@ -1484,31 +1538,43 @@ class Run:
                 if reopened:
                     # Only the requested sleep is idle-free. The checks in wait still count.
                     progress.idle += pause
-            screen, layout = tablet.stable(layout)
-            targets = [
-                c
-                for c in layout.cards
-                if c.x == card.x and c.y == card.y and c.complete and card.matches(c, aligned=True)
-            ]
-            require(len(targets) == 1, "lost_overlap")
-            target = targets[0]
-            target.handled = True
-            if not reopened:
-                if target.month != card.month:
+            target = card
+            for attempt in range(2):
+                screen, layout = tablet.stable(layout)
+                targets = [
+                    c
+                    for c in layout.cards
+                    if c.x == target.x
+                    and c.y == target.y
+                    and c.complete
+                    and target.matches(c, aligned=not attempt)
+                ]
+                require(len(targets) == 1, "lost_overlap")
+                target = targets[0]
+                if not reopened and target.month != row["card_date"]:
                     self.pending = target.month[:7]
                     row = self.identify(target)
                     if self.completed(row):
+                        target.handled = True
                         return row, layout
+                try:
+                    title = screen.read(
+                        target.x + 50, target.end - 136, 490, 90, languages="chi_sim+eng", mode="6"
+                    )
+                    author = screen.read(
+                        target.x + 50, target.end - 46, 490, 40, languages="chi_sim+eng"
+                    )
+                    break
+                except Stop as exc:
+                    if attempt or str(exc) != "stale_screen":
+                        raise
+            target.handled = True
+            if not reopened:
                 fresh = not row.get("attempts")
                 args.share = redroid.share(row.get("share_link"), reason="icon")
             row["date_precision"] = target.precision
             args.card_date = row["card_date"]
-            args.title = screen.read(
-                target.x + 50, target.end - 136, 490, 90, languages="chi_sim+eng", mode="6"
-            )
-            args.author = screen.read(
-                target.x + 50, target.end - 46, 490, 40, languages="chi_sim+eng"
-            )
+            args.title, args.author = title, author
             tablet.check()
             tablet.expect(GALLERY)
             self.check_count()
@@ -1528,8 +1594,13 @@ class Run:
             self.opened = True
             if not progress:
                 progress = Progress()
-            tablet.player()
-            result = playback(tablet, progress, reopened)
+            screen, state = tablet.arrive(PLAYER, Screen.player, on_timeout=Screen.bright_player)
+            screen.fresh()
+            bright = state is None
+            if bright:
+                result = outcome("failed", "bright_player")
+            else:
+                result = playback(tablet, progress, reopened)
             if result:
                 if fresh and result["status"] == "already_saved":
                     result["review"] = "first_already_saved"
@@ -1541,7 +1612,12 @@ class Run:
                     self.failures = 0
             tablet.check()
             require(self.failures < 5, "failures")
-            tablet.back()
+            if bright:
+                screen = tablet.screen(PLAYER)
+                screen.bright_player()
+                tablet.send(PLAYER, screen, "keyevent", "BACK")
+            else:
+                tablet.back()
             _, layout = tablet.stable(layout)
             self.check_count()
             if result:
