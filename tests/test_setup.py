@@ -507,15 +507,15 @@ def test_language_failure(machine, monkeypatch, capsys, failure):
     monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
 
     def choose(prompt):
-        assert prompt == "Choose one setup (1–6) "
+        assert prompt == CHOOSE[1]
         return "6"
 
     monkeypatch.setattr("builtins.input", choose)
     assert main(["setup"]) == (1 if system == "windows" else 0)
     out, err = capsys.readouterr()
     assert calls == (["win"] if system == "windows" else [])
-    assert "UI language unknown\nUI language unknown. Defaulting to English." in out
-    assert "8080 busy" in out and "6. Tablet WeChat in Redroid" in out
+    assert "UI language unknown\n" + FALLBACK[1] in out
+    assert "8080 busy" in out and NAMES[5][1] in out
     assert not err and "secret-host" not in out
 
 
@@ -551,43 +551,205 @@ def test_report(machine, monkeypatch, capsys, language, option, heading):
     assert re.findall(r"^(\d)\.", out, re.M) == list("123456")
     assert all(s not in out for s in ("secret", "/home", "192.168", "SERIAL", "127.0.", "4.0.1.11"))
     assert all(s in out for s in ("x64", "8899", "8080", "Python", "Docker CLI", "0.8.6"))
-    assert language in out if language != "C" else "Defaulting to English" in out
+    assert language in out if language != "C" else FALLBACK[1] in out
 
 
+PROJECT = "https://github.com/amyteq/at_wxclip"
+ARCHIVE = f"wx-dlh @ {PROJECT}/archive/refs/heads/main.zip"
+TOOL_INSTALL = f'uv tool install --python 3.12 "{ARCHIVE}"'
+UV_HELP = "https://docs.astral.sh/uv/getting-started/installation/"
+PYTHON_HELP = "https://www.python.org/downloads/"
+WECHAT = "https://www.wechat.com/"
+LINUX_WECHAT = "https://linux.weixin.qq.com/"
+GUIDES = ("macos", "windows", "linux", "docker", "docker-wechat", "redroid")
+NAMES = (
+    ("macOS 原生", "macOS, native"),
+    ("Windows 原生", "Windows, native"),
+    ("Linux 原生", "Linux, native"),
+    ("代理在 Docker，微信在本机", "Proxy in Docker, WeChat on the computer"),
+    ("代理和 Linux 微信都在 Docker", "Proxy and WeChat for Linux, both in Docker"),
+    ("Redroid 平板微信", "Tablet WeChat in Redroid"),
+)
+NATIVE_RECORD = ("✅ 抓取、下载、播放都通过", "✅ Capture, download and playback passed")
+RECORDS = (
+    NATIVE_RECORD,
+    NATIVE_RECORD,
+    NATIVE_RECORD,
+    (
+        "✅ 两个系统各通过一轮。⚠️ Linux 上没有用真实微信测过",
+        "✅ One passing round on each. ⚠️ Not tested with real WeChat on Linux",
+    ),
+    (
+        "⚠️ 登录、播放、抓取通过，下载只在较早的配置下测过",
+        "⚠️ Login, playback and capture passed. Download was only tested with an earlier "
+        "configuration",
+    ),
+    (
+        "⚠️ 只在一台 Mac 上跑通，没有从零重装验证过",
+        "⚠️ Works on one Mac. A clean reinstall has not been verified",
+    ),
+)
+SCOPES = (
+    (
+        "Apple 芯片。Intel 未测。复测前两个钥匙串均已信任，未单测安装命令。",
+        "Apple silicon. Intel untested. Both keychains already trusted the CA. "
+        "Installation was not tested separately.",
+    ),
+    (
+        "仅 x64 本机根库。ARM、当前用户库和 WSL 未测。",
+        "x64 machine root store only. ARM, current user store and WSL untested.",
+    ),
+    ("仅 x64 Flatpak。其他架构未测。", "x64 Flatpak only. Other architectures untested."),
+    (
+        "Mac arm64 和 Windows x64。Linux 仅模拟请求。其余未测，1.0.0 未承诺支持。",
+        "Mac arm64 and Windows x64. Simulated requests only on Linux. Other combinations "
+        "unverified. No support commitment for 1.0.0.",
+    ),
+    (
+        "单机试验。本人准备安装包和校验值。",
+        "Single-machine trial. Supply the package and checksum yourself.",
+    ),
+    ("只看机型。", "Model check only."),
+)
+READY = ("可以用", "Ready")
+NEEDS = ("缺条件", "Missing requirements")
+UNSUPPORTED = ("本向导不支持", "Unsupported by this wizard")
+WRONG_OS = ("系统不符", "OS mismatch")
+LINUX_DOCKER = (
+    "可以用，但 Linux 上未用真实微信验证",
+    "Ready, but not verified with real WeChat on Linux",
+)
+UNTESTED = ("可以用，但这款 CPU 未验证", "Ready, but this CPU is unverified")
+FALLBACK = ("无法判断界面语言，默认回退英文。", "UI language unknown. Defaulting to English.")
+CHOOSE = ("请选择一项 (1–6) ", "Choose one setup (1–6) ")
+AGAIN = ("请在终端重跑 wx-dlh setup", "Rerun in a terminal wx-dlh setup")
+
+
+def localized(text, lang):
+    return text if isinstance(text, str) else text[0 if lang == "zh" else 1]
+
+
+def join_text(*parts, sep=" "):
+    return tuple(sep.join(localized(p, lang) for p in parts) for lang in ("zh", "en"))
+
+
+def assert_screen(out, lang, expected):
+    assert out.splitlines() == [localized(line, lang) for line in expected]
+
+
+def guide_link(number):
+    guide = GUIDES[number - 1]
+    paths = (f"docs/install/{guide}.md", f"docs/install/{guide}.en.md")
+    return tuple(f"{path} {PROJECT}/blob/main/{path}" for path in paths)
+
+
+@pytest.mark.parametrize("lang", ["zh", "en"])
 @pytest.mark.parametrize(
-    ("t", "history", "scope", "linux", "arm", "limit"),
+    "system,cpu,release,heading,app,groups",
     [
         (
-            setup.ZH,
-            "原有验证记录",
-            "验证范围",
-            "可以用，但 Linux 上未用真实微信验证",
-            "可以用，但这款 CPU 未验证",
-            "“可以用”仅表示检查条件齐备。启动、登录、网络、管理员授权、"
-            "Docker 引擎和安装包仍需本人确认。",
+            "macos",
+            "arm64",
+            "26.4",
+            (
+                "系统 macOS · 版本 26.4 · CPU arm64 · 界面语言 en",
+                "System macOS · version 26.4 · CPU arm64 · UI language en",
+            ),
+            ("微信（标准位置）", "WeChat (standard location)"),
+            (READY, None, None, READY, None, READY),
         ),
         (
-            setup.EN,
-            "Previous results",
-            "Scope",
-            "Ready, but not verified with real WeChat on Linux",
-            "Ready, but this CPU is unverified",
-            "Ready means the listed checks passed. Check startup, login, network, "
-            "administrator approval, Docker engine and packages yourself.",
+            "windows",
+            "x64",
+            "10.0.26100",
+            (
+                "系统 Windows 11 · 版本 10.0.26100 · CPU x64 · 界面语言 en",
+                "System Windows 11 · version 10.0.26100 · CPU x64 · UI language en",
+            ),
+            ("微信（注册项）", "WeChat (registry entry)"),
+            (None, READY, None, READY, None, None),
+        ),
+        (
+            "linux",
+            "x64",
+            "6.9.4",
+            (
+                "系统 Linux · 内核 6.9.4 · CPU x64 · 界面语言 en",
+                "System Linux · kernel 6.9.4 · CPU x64 · UI language en",
+            ),
+            ("微信（Flatpak）", "WeChat (Flatpak)"),
+            (None, None, READY, LINUX_DOCKER, READY, None),
+        ),
+        (
+            "unknown",
+            "unknown",
+            "unknown",
+            (
+                "系统 未知 · 版本 未知 · CPU 未知 · 界面语言 未知",
+                "System unknown · version unknown · CPU unknown · UI language unknown",
+            ),
+            None,
+            (None,) * 6,
         ),
     ],
 )
-def test_report_scope_and_linux_cpu(capsys, t, history, scope, linux, arm, limit):
-    for cpu, expected in (("x64", linux), ("arm64", arm)):
-        setup.report(host("linux", cpu), t)
-        lines = [line.strip() for line in capsys.readouterr().out.splitlines()]
-        assert limit in lines
-        for number, guide, name, record in setup.plan_rows(t):
-            row = next(i + 1 for i, line in enumerate(lines) if line.startswith(f"{number}. "))
-            assert lines[row] == f"{history} {record}"
-            assert lines[row + 1] == f"{scope} {t[guide + '_scope']}"
-            if number == 4:
-                assert lines[row - 1] == f"4. {name} [{expected}]"
+def test_check_screen(monkeypatch, capsys, system, cpu, release, heading, app, groups, lang):
+    expected = [heading]
+    if app is None:
+        h = setup.Host("unknown")
+        expected.extend(
+            [
+                FALLBACK,
+                (
+                    "Python 未知 · uv 未知 · Docker CLI 未知 · Compose v2 未知 · 微信 未知 · "
+                    "8899 未知 · 8080 未知",
+                    "Python unknown · uv unknown · Docker CLI unknown · Compose v2 unknown · "
+                    "WeChat unknown · 8899 unknown · 8080 unknown",
+                ),
+            ]
+        )
+    else:
+        h = host(system, cpu)
+        h.release = release
+        h.items["wechat"] = "4.1.15"
+        if system == "macos":
+            expected.append("Mac Apple M5")
+        expected.append(
+            join_text(
+                "Python 3.11.0 · uv 0.8.1 · Docker CLI 28.0 · Compose v2 2.0 ·",
+                app,
+                ("4.1.15 · 8899 空闲 · 8080 空闲", "4.1.15 · 8899 free · 8080 free"),
+            )
+        )
+    expected.append(
+        (
+            "“可以用”仅表示检查条件齐备。启动、登录、网络、管理员授权、"
+            "Docker 引擎和安装包仍需本人确认。",
+            "Ready means the listed checks passed. Check startup, login, network, "
+            "administrator approval, Docker engine and packages yourself.",
+        )
+    )
+    for number, group in enumerate(groups, 1):
+        label = join_text("[", group or UNSUPPORTED, "]", sep="")
+        expected.extend(
+            [
+                join_text(f"{number}.", NAMES[number - 1], label, "" if group else WRONG_OS),
+                join_text(("   原有验证记录", "   Previous results"), RECORDS[number - 1]),
+                join_text(("   验证范围", "   Scope"), SCOPES[number - 1]),
+                join_text("  ", guide_link(number)),
+            ]
+        )
+    monkeypatch.setattr(setup, "probe", lambda: h)
+    assert main(["setup", "--check", "--lang", lang]) == 0
+    out, err = capsys.readouterr()
+    assert not err
+    assert_screen(out, lang, expected)
+
+
+@pytest.mark.parametrize("lang", ["zh", "en"])
+def test_linux_arm_report(capsys, lang):
+    setup.report(host("linux", "arm64"), setup.ZH if lang == "zh" else setup.EN)
+    assert capsys.readouterr().out.count(localized(UNTESTED, lang)) == 2
 
 
 def test_wsl_no_host_guesses(monkeypatch, capsys):
@@ -604,7 +766,8 @@ def test_wsl_no_host_guesses(monkeypatch, capsys):
 
 
 @pytest.mark.parametrize("side", ["stdin", "stdout", "exception", "gone"])
-def test_no_tty(machine, monkeypatch, capsys, side):
+@pytest.mark.parametrize("lang", ["zh", "en"])
+def test_no_tty(machine, monkeypatch, capsys, side, lang):
     def fail():
         raise OSError(PRIVATE)
 
@@ -614,8 +777,8 @@ def test_no_tty(machine, monkeypatch, capsys, side):
     monkeypatch.setattr(sys.stdout, "isatty", lambda: side != "stdout")
     if side == "gone":
         monkeypatch.setattr(sys, "stdin", None)
-    assert main(["setup"]) == 0
-    assert "wx-dlh setup" in capsys.readouterr().out
+    assert main(["setup", "--lang", lang]) == 0
+    assert capsys.readouterr().out.splitlines()[-1] == localized(AGAIN, lang)
 
 
 @pytest.fixture
@@ -631,6 +794,9 @@ def terminal(monkeypatch, capsys):
         pending = list(answers)
 
         def answer(prompt):
+            if len(pending) == len(answers):
+                report, err = capsys.readouterr()
+                assert not err and "secret" not in report and "SERIAL" not in report
             print(prompt)
             assert pending, "unexpected prompt"
             value = pending.pop(0)
@@ -657,21 +823,23 @@ def terminal(monkeypatch, capsys):
         ("linux", "3", "微信（Flatpak） 未发现", "WeChat (Flatpak) not found"),
     ],
 )
-def test_missing_wechat(terminal, system, choice, zh, en):
+def test_missing_wechat(terminal, capsys, monkeypatch, system, choice, zh, en):
     h = host(system)
     h.items["wechat"] = "missing"
+    monkeypatch.setattr(setup, "probe", lambda: h)
     for lang, message in (("zh", zh), ("en", en)):
+        assert main(["setup", "--check", "--lang", lang]) == 0
+        report = capsys.readouterr().out
+        assert message in report.split("1. ")[0] and report.count(message) == 3
         code, out = terminal(h, choice, lang=lang)
-        assert code == 1
-        assert message in out.split("1. ")[0] and out.count(message) == 4
+        assert code == 1 and message in out
         if system == "linux":
-            advice = out.split("docs/install/redroid")[-1]
-            assert "https://linux.weixin.qq.com/" in advice and "com.tencent.WeChat" in advice
+            assert LINUX_WECHAT in out and "com.tencent.WeChat" in out
             assert (
                 "不包括 deb、rpm 和 AppImage"
                 if lang == "zh"
                 else "deb, rpm and AppImage do not count"
-            ) in advice
+            ) in out
 
 
 @pytest.mark.parametrize(
@@ -684,165 +852,18 @@ def test_missing_wechat(terminal, system, choice, zh, en):
         ("7", 2),
         (EOFError(), 1),
         (KeyboardInterrupt(), 130),
-        ("1", 1),
-        ("6", 1),
     ],
 )
-def test_bad_selection(terminal, answer, status):
-    assert terminal(host(), answer)[0] == status
-
-
-@pytest.mark.parametrize("lang", ["en", "zh"])
-@pytest.mark.parametrize(
-    ("system", "choice", "parts"),
-    [
-        ("macos", "1", ["wx-dlh --version", "~/wx-dlh", "wx-dlh capture", "⌘Q", "127.0.0.1", "⌘Q"]),
-        (
-            "windows",
-            "2",
-            ["PowerShell", "wx-dlh --version", r"~\wx-dlh", "wx-dlh capture", "127.0.0.1"],
-        ),
-        (
-            "linux",
-            "3",
-            [
-                "git clone",
-                "make setup",
-                ".venv/bin/python -m wx_dlh ca --install",
-                ".venv/bin/python -m wx_dlh capture",
-                "--persist",
-                "127.0.0.1",
-                "--reset",
-            ],
-        ),
-        (
-            "linux",
-            "4",
-            [
-                "git clone",
-                "mkdir -p",
-                "docker compose up -d --build",
-                "docker compose logs proxy",
-                "scripts/trust-ca.sh",
-                "--persist",
-                "127.0.0.1",
-                "8080",
-                "docker compose down",
-            ],
-        ),
-        (
-            "windows",
-            "4",
-            ["git clone", "docker compose logs proxy", "127.0.0.1", "docker compose down"],
-        ),
-        (
-            "macos",
-            "4",
-            ["git clone", "docker compose logs proxy", "⌘Q", "127.0.0.1", "docker compose down"],
-        ),
-        (
-            "linux",
-            "5",
-            [
-                "git clone",
-                "sha256sum",
-                "COMPOSE_PROJECT_NAME",
-                "bash scripts/gateway.sh",
-                "proxy",
-                "8899",
-                "8080",
-                "Ctrl-C",
-            ],
-        ),
-    ],
-)
-def test_manual_steps(terminal, monkeypatch, system, choice, parts, lang):
-    if system != "linux":
-        monkeypatch.setattr(setup, "certificate", lambda *a: ("match", "same"))
-    answers = ["n"] if choice == "3" else (["y"] if choice == "4" and system != "linux" else [])
-    code, out = terminal(host(system), choice, *answers, lang=lang)
-    assert code == 0
-    steps = out.split("docs/install/redroid")[-1]
-    assert "--system" not in steps
-    if choice != "5":
-        play = (
-            "本人登录后播放一条视频并核对结果。"
-            if lang == "zh"
-            else "Sign in yourself, play a video and check the result."
-        )
-        assert play in steps.splitlines()
-    if choice == "5":
-        zh = [
-            "扫码前在登录窗口齿轮设置 HTTP 代理并保存 proxy 8899",
-            "先按指南核对微信只连接代理，再由本人扫码登录并播放。其他电脑微信预计会下线。",
-            "在同一登录窗口齿轮关闭代理，按 Ctrl-C 停机，保留数据卷。",
-        ]
-        en = [
-            "Use the login window gear to set and save the HTTP proxy before scanning proxy 8899",
-            "Before scanning, check that WeChat connects only to the proxy as in the guide. "
-            "Scan and sign in yourself, then play a video. Expect other computer logins to end.",
-            "Use the same login window gear to turn off the proxy. "
-            "Stop with Ctrl-C to retain volumes.",
-        ]
-    elif system == "linux":
-        zh = [
-            "从托盘退出重开，本人登录，在「设置 → 通用设置 → 网络代理」设 HTTP 代理 127.0.0.1 8899",
-            "设置会一直生效。capture 存下第一个视频后会自动停止。"
-            "wx-dlh 没有运行时，微信打不开视频号。",
-            "恢复直连会清除这个微信的全部用户级 Flatpak 设置，包括你自己加的。",
-            "scripts/run-wechat-proxied.sh --reset",
-            "在微信的「设置 → 通用设置 → 网络代理」里关闭代理并重启微信。",
-        ]
-        en = [
-            "Quit from the tray, reopen, sign in yourself and set the HTTP proxy under "
-            "Settings → General → Network proxy 127.0.0.1 8899",
-            "The settings stay in effect. capture stops automatically after saving the first "
-            "video. When wx-dlh is not running, WeChat cannot open Channels.",
-            "Restoring direct access clears all user-level Flatpak settings for this WeChat "
-            "app, including your own.",
-            "scripts/run-wechat-proxied.sh --reset",
-            "Under Settings → General → Network proxy, turn the proxy off in WeChat "
-            "and restart it.",
-        ]
-    else:
-        mac = system == "macos"
-        quit_zh = "按 ⌘Q 完全退出并重开微信" if mac else "从系统托盘完全退出并重开微信"
-        quit_en = (
-            "Quit WeChat with ⌘Q and reopen it"
-            if mac
-            else "Quit WeChat from the system tray and reopen it"
-        )
-        zh = [
-            quit_zh,
-            "本人登录前，在登录窗口齿轮设置 HTTP 代理。登录后的设置里没有此项。 127.0.0.1 8899",
-            f"用完后再{quit_zh}，在同一齿轮关闭代理，再登录。",
-        ]
-        en = [
-            quit_en,
-            "Before signing in yourself, use the login window gear to set the HTTP proxy. "
-            "Settings after login has no such option. 127.0.0.1 8899",
-            f"When done, repeat this step ({quit_en}), turn off the proxy at the same gear "
-            "and sign in again.",
-        ]
-    for sequence in (zh if lang == "zh" else en, parts):
-        offset = 0
-        for instruction in sequence:
-            assert instruction in steps[offset:]
-            offset = steps.index(instruction, offset) + len(instruction)
-    assert ("本人" if lang == "zh" else "yourself") in steps
-
-
-@pytest.mark.parametrize("lang", ["en", "zh"])
-def test_redroid_only_model_and_link(terminal, lang):
-    h = host("macos", "arm64")
-    h.items.clear()
-    for model, code in [("m5", 0), ("apple", 1), ("unknown", 1)]:
-        h.model = model
-        result, out = terminal(h, "6", lang=lang)
-        assert result == code
-        suffix = ".en" if lang == "en" else ""
-        url = f"https://github.com/amyteq/at_wxclip/blob/main/docs/install/redroid{suffix}.md"
-        assert url in out and "adb" not in out and "wx-dlh ca" not in out
+@pytest.mark.parametrize("lang", ["zh", "en"])
+def test_bad_selection(terminal, answer, status, lang):
+    code, out = terminal(host(), answer, lang=lang)
+    assert code == status
+    expected = [CHOOSE]
+    if isinstance(answer, str):
+        expected.append(INVALID)
+    if status != 2:
+        expected.append(STOP)
+    assert_screen(out, lang, expected)
 
 
 PAIR = ("本机证书和配套密钥文件", "Local certificate and key file")
@@ -855,7 +876,7 @@ ROOT_STORE = (
 ANCHOR = ("更改 Linux 系统信任锚", "Change Linux system trust anchors")
 CONTAINER = ("信任容器证书", "Trust the container CA")
 REPO = ("取得仓库", "Get the repository")
-BUILD = ("make setup", "make setup")
+BUILD = "make setup"
 USERS = ("用户证书库和 Flatpak 沙箱中的信任状态", "Trust in user stores and the Flatpak sandbox")
 CONTAINERS = ("容器启动、挂载和证书来源", "Container startup, mount and certificate source")
 STATE = ("当前证书和信任状态", "Current certificate and trust status")
@@ -877,204 +898,646 @@ DOCKER = (
 )
 
 
-def assert_lists(out, lang, verified, pending, uncertain):
-    if lang == "zh":
-        index, stop, resume = 0, "已停止。不会自动撤销改动。", "手动操作前请先核对状态。"
-        headings = ("已核实", "未完成", "无法核实")
-        assert "已确认" not in out.split(stop)[-1]
-    else:
-        index, stop = 1, "Stopped. No automatic rollback."
-        resume = "Check the state before proceeding manually."
-        headings = ("Verified", "Not done", "Cannot be verified")
-        assert "Confirmed" not in out.split(stop)[-1]
+STOP = ("已停止。不会自动撤销改动。", "Stopped. No automatic rollback.")
+RESUME = ("手动操作前请先核对状态。", "Check the state before proceeding manually.")
+INVALID = ("请输入 1 至 6 的单个数字。", "Enter a single number from 1 to 6.")
+MANUAL = (
+    "以下手动步骤待本人处理。保留系统代理设置，登录由本人操作。",
+    "Manual steps pending. Leave the system proxy unchanged and sign in yourself.",
+)
+INSTALL = (
+    "如尚未安装，请在普通终端按指南安装并核对版本。",
+    "If needed, install and check the version in a regular terminal as in the guide.",
+)
+INSTALL_TOOL = ("安装 wx-dlh", "Install wx-dlh")
+NO_COMMAND = (
+    "PATH 中找不到 wx-dlh。请按指南安装，或把命令所在目录加入 PATH 后重开终端。",
+    "wx-dlh was not found on PATH. Install it as in the guide or add its directory "
+    "to PATH and reopen your terminal.",
+)
+TRUSTED = (
+    "已核实目标库中的同一张证书。微信仍待本人验证。",
+    "Verified the same certificate in the target store. Test WeChat yourself.",
+)
+EXISTING = ("本机证书有效，配套密钥文件存在。", "Local certificate validated and key file present.")
+UNSAFE = (
+    "无法安全核对证书来源、文件或目标库。请检查默认目录、旧目录、重定向和权限。",
+    "Cannot verify the certificate source, files or store. Check default and legacy "
+    "directories, overrides and permissions.",
+)
+MISMATCH = (
+    "证书指纹不符或状态有变。请核实来源并重新检查。",
+    "Certificate mismatch or state changed. Check the source and rerun.",
+)
+UNTRUSTED = (
+    "登录钥匙串有此证书，但信任验证未通过。请手动核对。",
+    "Found in the login keychain but trust verification failed. Check manually.",
+)
+NO_CERT = (
+    "未找到容器证书。请先按指南生成并核对，向导不会创建。",
+    "Container certificate missing. Follow the guide to generate and verify it manually.",
+)
+NOT_CREATED = ("本机证书尚未生成。", "This computer's certificate has not been generated yet.")
+NO_MATCH = ("目标库仍缺此证书。", "The certificate is still missing from the target store.")
+FAILED = ("安装命令失败，可能有部分改动。", "Installation failed. Some changes may have been made.")
+LAUNCH = (
+    "无法启动安装命令。请检查 wx-dlh 是否可执行。",
+    "Could not start the install command. Check that wx-dlh is executable.",
+)
+AUTHORIZE = join_text(
+    LOGIN, ("请本人处理系统授权框。", "Handle the system authorization dialog yourself.")
+)
+ADMIN = (
+    r"管理员 PowerShell 才能写入计算机级根库 LocalMachine\Root。请本人执行。",
+    r"Writing the machine root store LocalMachine\Root requires administrator "
+    "PowerShell. Run this yourself.",
+)
+OPTIONAL_STORE = (
+    "可选。本人在普通终端运行以更改系统信任锚，按命令提示授权。"
+    "不要在整个命令前加 sudo。此项对 Flatpak 无效。",
+    "Optional. Run in a regular terminal to change system trust anchors. Authorize "
+    "when prompted. Do not prefix with sudo. This does not affect Flatpak.",
+)
+CONFIRM = ("同意此项改动？ [y/N] ", "Allow this change? [y/N] ")
+CHECK_NOW = (
+    "请在另一个终端完成后回到普通终端，是否现在读回？ [y/N] ",
+    "After completing the step in another terminal, return here as a regular user. "
+    "Check now? [y/N] ",
+)
+OPTIONAL = (
+    "是否另选了 Linux 系统信任库？默认否。 [y/N] ",
+    "Did you also choose the Linux system store? Default is no. [y/N] ",
+)
+COMPOSE_CHECK = (
+    "容器已按第 1 步启动，且已确认默认挂载和证书来源？ [y/N] ",
+    "Have you started the containers as in step 1 and confirmed the default mount "
+    "and CA source? [y/N] ",
+)
+OR = ("或", "or")
+RECHECK = ["wx-dlh setup", OR, ".venv/bin/python -m wx_dlh setup"]
+MAC_CA = "wx-dlh ca --install"
+LOCAL_CA = ".venv/bin/python -m wx_dlh ca --install"
+SYSTEM_CA = "wx-dlh ca --install --system"
+WINDOWS_CA = r'certutil -addstore Root "$env:USERPROFILE\.config\wx-dlh\ca\mitmproxy-ca-cert.pem"'
+CHECKOUT = [
+    ("取得仓库，进入项目目录。", "Get the repository and enter its directory."),
+    f"git clone {PROJECT}",
+    "cd at_wxclip",
+]
+LINUX_START = [
+    join_text(
+        (
+            "按发行版安装指南第 1 步的依赖，另备 Flatpak 版微信。",
+            "Install your distribution's dependencies in step 1 and prepare Flatpak WeChat.",
+        ),
+        "git make cc openssl certutil flatpak · Python ≥ 3.11",
+        OR,
+        "uv",
+    ),
+    *CHECKOUT,
+    BUILD,
+    (
+        "手动生成证书并信任到用户库。Flatpak 沙箱待本人核对。",
+        "Generate the CA and trust it in the user stores manually. Check the Flatpak "
+        "sandbox yourself.",
+    ),
+    LOCAL_CA,
+    OPTIONAL,
+]
+COMPOSE = ["docker compose up -d --build", "docker compose logs proxy"]
+DOCKER_START = [
+    (
+        "按指南第 1 步构建并启动，检查日志显示 listening on。",
+        "Build and start as in step 1. Look for listening on in the logs.",
+    ),
+    *COMPOSE,
+    (
+        "按指南第 2 步在宿主手动信任容器证书。",
+        "Manually trust the container CA on the host as in step 2.",
+    ),
+]
+START = (
+    "在工作目录启动，保持终端打开。",
+    "Start in the working directory and leave the terminal open.",
+)
+QUIT_MAC = ("按 ⌘Q 完全退出并重开微信", "Quit WeChat with ⌘Q and reopen it")
+QUIT_WIN = ("从系统托盘完全退出并重开微信", "Quit WeChat from the system tray and reopen it")
+PROXY = "127.0.0.1 8899"
+GEAR = join_text(
+    (
+        "本人登录前，在登录窗口齿轮设置 HTTP 代理。登录后的设置里没有此项。",
+        "Before signing in yourself, use the login window gear to set the HTTP proxy. "
+        "Settings after login has no such option.",
+    ),
+    PROXY,
+)
+PLAY = (
+    "本人登录后播放一条视频并核对结果。",
+    "Sign in yourself, play a video and check the result.",
+)
+PANEL = join_text(("在面板选取下载", "Select downloads in the dashboard"), "http://127.0.0.1:8080")
+LINUX_PROXY = [
+    (
+        "在另一个终端进入仓库，按 Linux 指南第 5 步更改 Flatpak 设置。",
+        "In another terminal enter the repository. Apply the Flatpak settings in step 5 "
+        "of the Linux guide.",
+    ),
+    "scripts/run-wechat-proxied.sh --persist",
+    join_text(
+        (
+            "从托盘退出重开，本人登录，在「设置 → 通用设置 → 网络代理」设 HTTP 代理",
+            "Quit from the tray, reopen, sign in yourself and set the HTTP proxy under "
+            "Settings → General → Network proxy",
+        ),
+        PROXY,
+    ),
+]
+LINUX_OFF = [
+    (
+        "设置会一直生效。capture 存下第一个视频后会自动停止。wx-dlh 没有运行时，微信打不开视频号。",
+        "The settings stay in effect. capture stops automatically after saving the first "
+        "video. When wx-dlh is not running, WeChat cannot open Channels.",
+    ),
+    (
+        "恢复直连会清除这个微信的全部用户级 Flatpak 设置，包括你自己加的。",
+        "Restoring direct access clears all user-level Flatpak settings for this WeChat "
+        "app, including your own.",
+    ),
+    "scripts/run-wechat-proxied.sh --reset",
+    (
+        "在微信的「设置 → 通用设置 → 网络代理」里关闭代理并重启微信。",
+        "Under Settings → General → Network proxy, turn the proxy off in WeChat and restart it.",
+    ),
+]
+GATEWAY = [
+    *CHECKOUT,
+    join_text(
+        (
+            "确认 8899、8080 空闲。本人下载官方 x86 deb 包并核对 SHA-256。",
+            "Check that 8899 and 8080 are free. Obtain the official x86 deb yourself and "
+            "verify its SHA-256.",
+        ),
+        LINUX_WECHAT,
+        "sha256sum",
+    ),
+    (
+        "仅在自己的终端按指南第 3 步参数块填写，保存并复用 COMPOSE_PROJECT_NAME，"
+        "再启动。镜像只留本机。",
+        "Enter parameters only in your terminal using the block in step 3. Save and "
+        "reuse COMPOSE_PROJECT_NAME. Start locally and keep the image private.",
+    ),
+    "bash scripts/gateway.sh",
+    join_text(
+        (
+            "扫码前在登录窗口齿轮设置 HTTP 代理并保存",
+            "Use the login window gear to set and save the HTTP proxy before scanning",
+        ),
+        "proxy 8899",
+    ),
+    (
+        "先按指南核对微信只连接代理，再由本人扫码登录并播放。其他电脑微信预计会下线。",
+        "Before scanning, check that WeChat connects only to the proxy as in the guide. "
+        "Scan and sign in yourself, then play a video. Expect other computer logins to end.",
+    ),
+    PANEL,
+    (
+        "在同一登录窗口齿轮关闭代理，按 Ctrl-C 停机，保留数据卷。",
+        "Use the same login window gear to turn off the proxy. Stop with Ctrl-C to retain volumes.",
+    ),
+]
 
+
+def turn_off(quit_step):
+    return (
+        f"用完后再{quit_step[0]}，在同一齿轮关闭代理，再登录。",
+        f"When done, repeat this step ({quit_step[1]}), turn off the proxy at the same gear "
+        "and sign in again.",
+    )
+
+
+def summary(verified, pending, uncertain, manual, link):
     def entries(items):
-        return " · ".join(item[index] for item in items) or "—"
+        return join_text(*items, sep=" · ") if items else "—"
 
-    lines = out.splitlines()
-    assert stop in lines and resume in lines
-    assert lines[lines.index(stop) + 1 : lines.index(resume)] == [
-        f"{headings[0]} {entries(verified)}",
-        f"{headings[1]} {entries(pending)}",
-        f"{headings[2]} {entries(uncertain)}",
+    return [
+        STOP,
+        join_text(("已核实", "Verified"), entries(verified)),
+        join_text(("未完成", "Not done"), entries(pending)),
+        join_text(("无法核实", "Cannot be verified"), entries(uncertain)),
+        RESUME,
+        *manual,
+        link,
     ]
 
 
-def stop_cases():
-    new, missing = ("new", ""), ("missing", "same")
-    unreadable, absent = ("unknown", ""), ("no_cert", "")
-    mismatch, changed = ("mismatch", "same"), ("match", "other")
-    untrusted = ("untrusted", "same")
-    setups = (
-        ("macos", "1", LOGIN, NATIVE, ()),
-        ("windows", "2", ROOT_STORE, NATIVE, ()),
-        ("linux", "3", ANCHOR, LINUX, (REPO, BUILD, USERS)),
-        ("macos", "4", CONTAINER, DOCKER, (REPO, CONTAINERS)),
-        ("windows", "4", CONTAINER, DOCKER, (REPO, CONTAINERS)),
-    )
-    for system, choice, target, later, prior in setups:
-        prefix = ["y"] if choice in ("3", "4") else []
-        initial = (REPO, BUILD, CREATE, USERS) if choice == "3" else prior
-        # Answers, certificate reads, verified, not done, uncertain.
-        cases = [
-            (prefix, [unreadable], (), (), (*initial, STATE)),
-            (prefix, [KeyboardInterrupt()], (), (), (*initial, STATE)),
-            (prefix, [("mismatch", "")], (), (), (*initial, STATE)),
-            (prefix, [mismatch], (PAIR,), (), (*prior, STATE)),
-            (prefix, [("unknown", "same")], (PAIR,), (), (*prior, STATE)),
-        ]
-        if system == "macos":
-            cases.append((prefix, [untrusted], (PAIR,), (), (*prior, STATE)))
-        if choice == "3":
-            for stop in (EOFError(), KeyboardInterrupt()):
-                cases.append(([stop], [], (), (), initial))
-        if choice == "4":
-            for stop in ("n", "", EOFError(), KeyboardInterrupt()):
-                cases.append(([stop], [], (), (CONTAINER,), prior))
-            cases.append((prefix, [absent], (), (CONTAINER,), prior))
-            cases.append((["y", "y"], [missing, absent], (), (CONTAINER,), prior))
-        for first in [missing] if choice == "4" else [new, missing]:
-            pair = () if first == new else (PAIR,)
-            changes = (CREATE, target) if first == new else (target,)
-            reads = [first, first] if choice == "1" else [first]
-            answers = ["y"] * len(changes) if choice == "1" else [*prefix, "y"]
-            if choice != "4":
-                cases.append((answers, [*reads, new], (), (CREATE, target), prior))
-            cases.append((answers, [*reads, missing], (PAIR,), (target,), prior))
-            if system == "macos":
-                cases.append((answers, [*reads, untrusted], (PAIR,), (), (*prior, target)))
-            unknown = (*initial, target, STATE) if first == missing else (*prior, *changes, STATE)
-            cases.append((answers, [*reads, unreadable], (), (), unknown))
-            cases.append((answers, [*reads, KeyboardInterrupt()], (), (), unknown))
-            if first == missing:
-                cases.append((answers, [*reads, mismatch], pair, (), (*prior, target, STATE)))
-                cases.append((answers, [*reads, changed], (), (), unknown))
-            else:
-                cases.append((answers, [*reads, mismatch], (), (), unknown))
-            for stop in ("no", "", EOFError(), KeyboardInterrupt()):
-                if choice == "1":
-                    cases.append(([stop], [first], pair, changes, ()))
-                    if first == new:
-                        cases.append((["y", stop], [first], pair, changes, ()))
-                else:
-                    cases.append(([*prefix, stop], [first], pair, (READBACK,), (*prior, *changes)))
-            if choice == "1":
-                for result in (1, KeyboardInterrupt(), OSError()):
-                    failed = not isinstance(result, OSError)
-                    pending = (later,) if failed else (*changes, later)
-                    uncertain = changes if failed else ()
-                    yield system, choice, answers, reads, result, (pair, pending, uncertain)
-        if choice == "1":
-            cases.extend(
-                [
-                    (["y"], [missing, ("missing", "other")], (), (LOGIN,), (STATE,)),
-                    (["y"], [missing, unreadable], (), (LOGIN,), (STATE,)),
-                    (["y"], [missing, KeyboardInterrupt()], (), (LOGIN,), (STATE,)),
-                    (["y"], [missing, ("unknown", "same")], (PAIR,), (LOGIN,), (STATE,)),
-                    (["y"], [missing, new], (), (CREATE, LOGIN), ()),
-                ]
-            )
-        for answers, reads, verified, pending, uncertain in cases:
-            yield system, choice, answers, reads, 0, (verified, (*pending, later), uncertain)
-
-    for choice, name in enumerate(
-        (
-            ("macOS 原生", "macOS, native"),
-            ("Windows 原生", "Windows, native"),
-            ("Linux 原生", "Linux, native"),
-            ("代理在 Docker，微信在本机", "Proxy in Docker, WeChat on the computer"),
-            ("代理和 Linux 微信都在 Docker", "Proxy and WeChat for Linux, both in Docker"),
-            ("Redroid 平板微信", "Tablet WeChat in Redroid"),
-        ),
-        1,
-    ):
-        for system in ("macos", "windows", "linux", "wsl", "unknown"):
-            yield system, str(choice), [], [], None, ((), (name,), ())
-
-
-def stop_id(system, choice, answers, reads, result, expected):
-    events = [system, choice]
+def screen_case(h, number, answers, reads, lines, code=1, result=None, bootstrap=False):
+    events = [h.system, str(number)]
     events.extend(
         "interrupt" if isinstance(r, KeyboardInterrupt) else "-".join(filter(None, r))
         for r in reads
     )
     events.extend(
-        type(a).__name__ if isinstance(a, BaseException) else a or "empty" for a in answers
+        type(a).__name__ if isinstance(a, BaseException) else a.strip() or "empty" for a in answers
     )
-    if result != 0:
-        events.append("unavailable" if result is None else type(result).__name__)
-    return "-".join(events)
+    if not reads and not answers:
+        events.append(h.model if number == 6 else "stop" if code else "ready")
+    if result is not None:
+        events.append(type(result).__name__ if isinstance(result, BaseException) else str(result))
+    if bootstrap:
+        events.append("bootstrap")
+    if result in (-2, 130) or any(
+        isinstance(item, KeyboardInterrupt) for item in (*answers, *reads, result)
+    ):
+        code = 130
+    return pytest.param(
+        h, number, answers, reads, result, bootstrap, code, [CHOOSE, *lines], id="-".join(events)
+    )
+
+
+def ca_cases(system, number, target, later, prior, intro, effect, command, finish):
+    h = host(system, "arm64" if system == "macos" else "x64")
+    link = guide_link(number)
+    start = [join_text(READY, ""), link, MANUAL]
+    prefix = ["y"] if number in (3, 4) else []
+    initial = (REPO, BUILD, CREATE, USERS) if number == 3 else prior
+    recheck = RECHECK[:1] if system == "windows" else RECHECK
+    new, missing = ("new", ""), ("missing", "same")
+    unreadable, absent = ("unknown", ""), ("no_cert", "")
+    mismatch, unknown = ("mismatch", "same"), ("unknown", "same")
+    trusted, untrusted = ("match", "same"), ("untrusted", "same")
+
+    def done(answers, reads, lines, result=None, bootstrap=False):
+        screen = [*start, *([] if bootstrap else intro), *lines, *finish]
+        return screen_case(h, number, answers, reads, screen, 0, result, bootstrap)
+
+    def stop(answers, reads, lines, verified, pending, uncertain, manual, result=None):
+        tail = summary(verified, (*pending, later), uncertain, manual, link)
+        screen = [*start, *intro, *lines, *tail]
+        return screen_case(h, number, answers, reads, screen, result=result)
+
+    yield done(prefix, [trusted], [TRUSTED])
+    if number in (1, 2):
+        yield done(prefix, [trusted], [TRUSTED], bootstrap=True)
+    if number == 3:
+        yield done(["n"], [], [])
+        for answer in (EOFError(), KeyboardInterrupt()):
+            yield stop([answer], [], [], (), (), initial, [LOCAL_CA])
+    if number == 4:
+        for answer in ("n", "", EOFError(), KeyboardInterrupt()):
+            yield stop([answer], [], [], (), (CONTAINER,), prior, COMPOSE)
+        yield stop(prefix, [absent], [NO_CERT], (), (CONTAINER,), prior, recheck)
+    for state, reason in (
+        (unreadable, [UNSAFE]),
+        (("mismatch", ""), [MISMATCH]),
+        (KeyboardInterrupt(), []),
+    ):
+        yield stop(prefix, [state], reason, (), (), (*initial, STATE), recheck)
+    for state, reason in ((mismatch, MISMATCH), (unknown, UNSAFE)):
+        yield stop(prefix, [state], [reason], (PAIR,), (), (*prior, STATE), recheck)
+    if system == "macos":
+        yield stop(prefix, [untrusted], [UNTRUSTED], (PAIR,), (), (*prior, STATE), recheck)
+    if number == 1:
+        yield stop(
+            [],
+            [trusted],
+            [TRUSTED, NO_COMMAND],
+            (PAIR, LOGIN),
+            (INSTALL_TOOL,),
+            (),
+            recheck,
+            "not-found",
+        )
+
+    for first in [missing] if number == 4 else [new, missing]:
+        pair = () if first == new else (PAIR,)
+        changes = (CREATE, target) if first == new else (target,)
+        offer = [CREATE if first == new else EXISTING, effect, *command]
+        refusals = ("no", "", "ok", EOFError(), KeyboardInterrupt())
+        if number == 1:
+            fallback = [MAC_CA, OR, LOCAL_CA]
+            yield stop(
+                [], [first], [NO_COMMAND], pair, (INSTALL_TOOL, *changes), (), fallback, "not-found"
+            )
+            questions = [join_text(change, CONFIRM) for change in changes]
+            for index in range(len(questions)):
+                for answer in refusals:
+                    yield stop(
+                        ["y"] * index + [answer],
+                        [first],
+                        offer + questions[: index + 1],
+                        pair,
+                        changes,
+                        (),
+                        command,
+                    )
+            dialogue = offer + questions
+            answers = [" Y ", "yes"] if first == new else ["yes"]
+            reads = [first, first]
+            result = 0
+            for failure in (3, -2, 130, KeyboardInterrupt()):
+                reason = [FAILED] if failure == 3 else []
+                yield stop(
+                    answers, reads, [*dialogue, *reason], pair, (), changes, command, failure
+                )
+            yield stop(
+                answers, reads, [*dialogue, LAUNCH], pair, changes, (), command, OSError(PRIVATE)
+            )
+            yield stop(
+                answers,
+                reads,
+                [*dialogue, LAUNCH],
+                pair,
+                (INSTALL_TOOL, *changes),
+                (),
+                fallback,
+                FileNotFoundError(PRIVATE),
+            )
+            # A change between consent and execution always stops before the write.
+            for check, verified, pending, uncertain in [
+                (trusted, (PAIR, LOGIN), (), ()),
+                (unknown, (PAIR,), (LOGIN,), (STATE,)),
+                (mismatch, (PAIR,), (LOGIN,), (STATE,)),
+                (untrusted, (PAIR,), (LOGIN,), (STATE,)),
+                (unreadable, (), changes, (STATE,)),
+            ]:
+                yield stop(
+                    answers,
+                    [first, check],
+                    [*dialogue, MISMATCH],
+                    verified,
+                    pending,
+                    uncertain,
+                    command,
+                )
+            yield stop(
+                answers, [first, KeyboardInterrupt()], dialogue, (), changes, (STATE,), command
+            )
+            if first == new:
+                yield stop(
+                    answers, [first, missing], [*dialogue, MISMATCH], (PAIR,), (LOGIN,), (), command
+                )
+            else:
+                yield stop(
+                    answers, [first, new], [*dialogue, MISMATCH], (), (CREATE, LOGIN), (), command
+                )
+                for changed in (("missing", "other"), ("match", "other")):
+                    yield stop(
+                        answers,
+                        [first, changed],
+                        [*dialogue, MISMATCH],
+                        (),
+                        (LOGIN,),
+                        (STATE,),
+                        command,
+                    )
+        else:
+            dialogue = [*offer, CHECK_NOW]
+            answers = [*prefix, "yes"]
+            reads = [first]
+            result = None
+            for answer in refusals:
+                yield stop(
+                    [*prefix, answer],
+                    reads,
+                    dialogue,
+                    pair,
+                    (READBACK,),
+                    (*prior, *changes),
+                    command,
+                )
+
+        yield done(answers, [*reads, trusted], [*dialogue, TRUSTED], result)
+        uncertain = (*initial, target, STATE) if first == missing else (*prior, *changes, STATE)
+        # Last read, stop reason, verified, not done, uncertain.
+        cases = [
+            (missing, [NO_MATCH], (PAIR,), (target,), prior),
+            (mismatch, [MISMATCH], (PAIR,), (), (*prior, target, STATE)),
+            (unknown, [UNSAFE], (PAIR,), (), (*prior, target, STATE)),
+            (unreadable, [UNSAFE], (), (), uncertain),
+            (("mismatch", ""), [MISMATCH], (), (), uncertain),
+            (KeyboardInterrupt(), [], (), (), uncertain),
+        ]
+        if number == 4:
+            cases.append((absent, [NO_CERT], (), (target,), prior))
+        else:
+            reason = NOT_CREATED if first == new else MISMATCH
+            cases.append((new, [reason], (), (CREATE, target), prior))
+        if system == "macos":
+            cases.append((untrusted, [UNTRUSTED], (PAIR,), (), (*prior, target)))
+        if first == missing:
+            cases.append((("match", "other"), [MISMATCH], (), (), uncertain))
+        for state, reason, verified, pending, unknown_steps in cases:
+            yield stop(
+                answers,
+                [*reads, state],
+                [*dialogue, *reason],
+                verified,
+                pending,
+                unknown_steps,
+                command,
+                result,
+            )
+
+
+def stop_cases():
+    mac = [QUIT_MAC, GEAR, PLAY]
+    windows = [QUIT_WIN, GEAR, PLAY]
+    linux = [*LINUX_PROXY, PLAY]
+    down = [PANEL, "docker compose down"]
+    install = [TOOL_INSTALL, "wx-dlh --version"]
+    yield from ca_cases(
+        "macos",
+        1,
+        LOGIN,
+        NATIVE,
+        (),
+        [join_text(INSTALL, ""), *install],
+        AUTHORIZE,
+        [MAC_CA],
+        [START, "mkdir -p ~/wx-dlh && cd ~/wx-dlh", "wx-dlh capture", *mac, turn_off(QUIT_MAC)],
+    )
+    yield from ca_cases(
+        "windows",
+        2,
+        ROOT_STORE,
+        NATIVE,
+        (),
+        [join_text(INSTALL, "PowerShell"), *install],
+        ADMIN,
+        [SYSTEM_CA],
+        [
+            START,
+            r"mkdir -Force ~\wx-dlh; cd ~\wx-dlh",
+            "wx-dlh capture",
+            *windows,
+            turn_off(QUIT_WIN),
+        ],
+    )
+    yield from ca_cases(
+        "linux",
+        3,
+        ANCHOR,
+        LINUX,
+        (REPO, BUILD, USERS),
+        LINUX_START,
+        OPTIONAL_STORE,
+        [SYSTEM_CA, OR, LOCAL_CA + " --system"],
+        [START, ".venv/bin/python -m wx_dlh capture", *linux, *LINUX_OFF],
+    )
+    compose = [*CHECKOUT, *DOCKER_START, COMPOSE_CHECK]
+    yield from ca_cases(
+        "macos",
+        4,
+        CONTAINER,
+        DOCKER,
+        (REPO, CONTAINERS),
+        compose,
+        AUTHORIZE,
+        ["scripts/trust-ca.sh"],
+        [*mac, *down, turn_off(QUIT_MAC)],
+    )
+    yield from ca_cases(
+        "windows",
+        4,
+        CONTAINER,
+        DOCKER,
+        (REPO, CONTAINERS),
+        compose,
+        ADMIN,
+        [WINDOWS_CA],
+        [*windows, *down, turn_off(QUIT_WIN)],
+    )
+    yield screen_case(
+        host(),
+        4,
+        [],
+        [],
+        [
+            join_text(LINUX_DOCKER, ""),
+            guide_link(4),
+            MANUAL,
+            *CHECKOUT,
+            "mkdir -p ~/.config/wx-dlh/ca captures downloads processed",
+            *DOCKER_START,
+            "scripts/trust-ca.sh",
+            *linux,
+            *down,
+            *LINUX_OFF,
+        ],
+        0,
+    )
+    yield screen_case(host(), 5, [], [], [join_text(READY, ""), guide_link(5), MANUAL, *GATEWAY], 0)
+    m5 = host("macos", "arm64")
+    m5.items.clear()
+    yield screen_case(m5, 6, [], [], [join_text(READY, ""), guide_link(6)], 0)
+
+    solve = (
+        "按指南补齐或核实以上条件，释放占用的端口后重查。",
+        "Use the guide to resolve missing or unknown requirements. Free any busy ports "
+        "and recheck.",
+    )
+    uv = f"{UV_HELP} {PYTHON_HELP}"
+    engine = "https://docs.docker.com/engine/install/"
+    desktop = "https://docs.docker.com/desktop/"
+    no_git = ("git 缺失", "git missing")
+    for number, system, key, reason, advice in (
+        (1, "macos", "uv", ("uv 缺失", "uv missing"), [solve, WECHAT, uv, "https://brew.sh/"]),
+        (2, "windows", "certutil", ("certutil 缺失", "certutil missing"), [solve, WECHAT, uv]),
+        (3, "linux", "make", ("make 缺失", "make missing"), [solve, LINUX_WECHAT, uv]),
+        (4, "linux", "git", no_git, [solve, LINUX_WECHAT, engine]),
+        (4, "macos", "git", no_git, [solve, WECHAT, desktop]),
+        (4, "windows", "git", no_git, [solve, WECHAT, desktop]),
+        (5, "linux", "git", no_git, [solve, engine]),
+        (6, "macos", None, ("Apple M5 未知", "Apple M5 unknown"), []),
+    ):
+        h = host(system, "arm64" if system == "macos" else "x64")
+        if key:
+            h.items[key] = "missing"
+        else:
+            h.model = "unknown"
+        link = guide_link(number)
+        tail = summary((), (NAMES[number - 1],), (), [], link)
+        yield screen_case(h, number, [], [], [join_text(NEEDS, reason), link, *advice, *tail])
+    wrong_systems = {
+        1: ("windows", "linux"),
+        2: ("macos", "linux"),
+        3: ("macos", "windows"),
+        4: (),
+        5: ("macos", "windows"),
+        6: ("windows", "linux"),
+    }
+    for number, name in enumerate(NAMES, 1):
+        link = guide_link(number)
+        tail = summary((), (name,), (), [], link)
+        for system in ("unknown", "wsl", *wrong_systems[number]):
+            if system == "wsl" and number in (2, 4):
+                status = join_text(
+                    NEEDS, ("请在 Windows PowerShell 中重查。", "Recheck in Windows PowerShell.")
+                )
+            else:
+                status = join_text(UNSUPPORTED, WRONG_OS)
+            yield screen_case(setup.Host(system), number, [], [], [status, link, *tail])
+    m4 = host("macos", "arm64")
+    m4.model = "apple"
+    reason = (
+        "本指南只覆盖 Apple M5，此芯片未验证",
+        "This guide covers Apple M5 only. This chip is unverified.",
+    )
+    yield screen_case(
+        m4,
+        6,
+        [],
+        [],
+        [
+            join_text(UNSUPPORTED, reason),
+            guide_link(6),
+            *summary((), (NAMES[5],), (), [], guide_link(6)),
+        ],
+    )
 
 
 @pytest.mark.parametrize("lang", ["zh", "en"])
 @pytest.mark.parametrize(
-    "system, choice, answers, reads, result, expected",
-    [pytest.param(*case, id=stop_id(*case)) for case in stop_cases()],
+    "h,number,answers,reads,result,bootstrapped,code,expected", list(stop_cases())
 )
-def test_stop_lists(terminal, monkeypatch, lang, system, choice, answers, reads, result, expected):
-    h = host(system)
-    if result is None:
-        h.items.clear()
-        h.model = "unknown"
-        h.cpu = "unknown"
-    states = iter(reads)
+def test_stop_lists(
+    terminal, monkeypatch, lang, h, number, answers, reads, result, bootstrapped, code, expected
+):
+    states = list(reads)
+    writes = []
 
-    def check(*args):
-        state = next(states)
+    def check(system, docker):
+        assert system == h.system and docker == (number == 4)
+        state = states.pop(0)
         if isinstance(state, KeyboardInterrupt):
             raise state
         return state
 
-    def run(argv, **kwargs):
-        assert choice == "1" and argv == ["wx-dlh", "ca", "--install"]
+    def run(argv, *, stdin):
+        assert number == 1 and argv == ["wx-dlh", "ca", "--install"]
+        assert stdin == subprocess.DEVNULL and not writes and states == reads[2:]
+        writes.append(argv)
         if isinstance(result, BaseException):
             raise result
-        return subprocess.CompletedProcess(argv, result)
+        return subprocess.CompletedProcess(argv, result, PRIVATE, PRIVATE)
 
+    if bootstrapped:
+        monkeypatch.setenv("WX_DLH_BOOTSTRAP", "1")
+    if result == "not-found":
+        monkeypatch.setattr(shutil, "which", lambda name: None)
+    if result not in (None, "not-found"):
+        monkeypatch.setattr(trust, "run_default", run)
     monkeypatch.setattr(setup, "certificate", check)
-    monkeypatch.setattr(trust, "run_default", run)
-    code, out = terminal(h, choice, *answers, lang=lang)
-    interrupted = any(isinstance(item, KeyboardInterrupt) for item in (*answers, *reads, result))
-    assert code == (130 if interrupted else 1) and not list(states)
-    assert_lists(out, lang, *expected)
-    plan = ("macos", "windows", "linux", "docker", "docker-wechat", "redroid")[int(choice) - 1]
-    path = f"docs/install/{plan}{'.en' if lang == 'en' else ''}.md"
-    assert out.splitlines()[-1] == f"{path} https://github.com/amyteq/at_wxclip/blob/main/{path}"
-    if reads and reads[0] == ("missing", "same") and reads[-1] == ("new", ""):
-        assert ("状态有变" if lang == "zh" else "state changed") in out
-    if system == "macos" and reads and reads[0] in (("new", ""), ("missing", "same")):
-        dialog = (
-            "请本人处理系统授权框。"
-            if lang == "zh"
-            else "Handle the system authorization dialog yourself."
-        )
-        assert dialog in out
-        if choice == "1":
-            assert out.splitlines()[-2] == "wx-dlh ca --install"
-    assert "127.0.0.1" not in out
+    status, out = terminal(h, str(number), *answers, lang=lang)
+    assert status == code and not states
+    assert len(writes) == int(result not in (None, "not-found"))
+    assert_screen(out, lang, expected)
 
 
-@pytest.mark.parametrize(
-    ("answers", "expected", "calls"),
-    [
-        ([" Y ", "yes"], 0, 1),
-        (["y", "no"], 1, 0),
-        (["n"], 1, 0),
-        ([""], 1, 0),
-        (["ok"], 1, 0),
-        ([EOFError()], 1, 0),
-        (["y", ""], 1, 0),
-        (["y", EOFError()], 1, 0),
-        ([KeyboardInterrupt()], 130, 0),
-        (["y", KeyboardInterrupt()], 130, 0),
-    ],
-)
-@pytest.mark.parametrize("lang", ["zh", "en"])
-def test_mac_consent(terminal, monkeypatch, answers, expected, calls, lang):
+def test_mac_rerun(terminal, monkeypatch):
     writes = []
 
-    def run(argv, **kwargs):
-        assert argv == ["wx-dlh", "ca", "--install"] and not kwargs.get("shell")
+    def run(argv, *, stdin):
         writes.append(argv)
         return subprocess.CompletedProcess(argv, 0, PRIVATE, PRIVATE)
 
@@ -1083,207 +1546,9 @@ def test_mac_consent(terminal, monkeypatch, answers, expected, calls, lang):
         setup, "certificate", lambda *a: ("match", "same") if writes else ("new", "")
     )
     h = host("macos", "arm64")
-    status, out = terminal(h, "1", *answers, lang=lang)
-    assert status == expected and len(writes) == calls
-    assert "wx-dlh ca --install" in out.splitlines()
-    assert ".venv/bin/python" not in out
-    if calls:
-        result, out = terminal(h, "1", lang=lang)
-        assert result == 0 and len(writes) == 1 and "ca --install" not in out
-    else:
-        assert "wx-dlh capture" not in out
-        assert_lists(out, lang, (), (CREATE, LOGIN, NATIVE), ())
-        assert out.splitlines()[-2] == "wx-dlh ca --install"
-
-
-@pytest.mark.parametrize("lang", ["en", "zh"])
-@pytest.mark.parametrize(
-    "problem", ["failed", "interrupt", "launch", "gone", "mismatch", "untrusted"]
-)
-def test_install_stop(terminal, monkeypatch, lang, problem):
-    states = iter([("new", ""), ("new", ""), (problem, "same" if problem == "untrusted" else "")])
-    monkeypatch.setattr(setup, "certificate", lambda *args: next(states))
-
-    def run(argv, **kwargs):
-        if problem == "interrupt":
-            raise KeyboardInterrupt
-        if problem == "launch":
-            raise OSError(PRIVATE)
-        if problem == "gone":
-            raise FileNotFoundError(PRIVATE)
-        return subprocess.CompletedProcess(argv, 1 if problem == "failed" else 0)
-
-    monkeypatch.setattr(trust, "run_default", run)
-    code, out = terminal(host("macos", "arm64"), "1", "y", "y", lang=lang)
-    assert code == (130 if problem == "interrupt" else 1)
-    if problem in ("launch", "gone"):
-        assert_lists(out, lang, (), (CREATE, LOGIN, NATIVE), ())
-    elif problem == "untrusted":
-        assert_lists(out, lang, (PAIR,), (NATIVE,), (LOGIN,))
-    else:
-        state = (STATE,) if problem == "mismatch" else ()
-        assert_lists(out, lang, (), (NATIVE,), (CREATE, LOGIN, *state))
-    assert (".venv/bin/python -m wx_dlh ca --install" in out) == (problem == "gone")
-
-
-@pytest.mark.parametrize("lang", ["en", "zh"])
-@pytest.mark.parametrize("system, choice", [("macos", "1"), ("linux", "3"), ("windows", "2")])
-def test_recheck_command(terminal, monkeypatch, lang, system, choice):
-    monkeypatch.setattr(setup, "certificate", lambda *args: ("unknown", ""))
-    answers = ["y"] if choice == "3" else []
-    code, out = terminal(host(system), choice, *answers, lang=lang)
-    assert code == 1
-    if system == "windows":
-        assert out.splitlines()[-2] == "wx-dlh setup" and ".venv/" not in out
-    else:
-        joiner = "或" if lang == "zh" else "or"
-        commands = ["wx-dlh setup", joiner, ".venv/bin/python -m wx_dlh setup"]
-        assert out.splitlines()[-4:-1] == commands
-
-
-@pytest.mark.parametrize("lang", ["en", "zh"])
-def test_mac_command_missing(terminal, monkeypatch, lang):
-    monkeypatch.setattr(setup, "certificate", lambda *args: ("new", ""))
-    monkeypatch.setattr(shutil, "which", lambda name: None)
-    code, out = terminal(host("macos", "arm64"), "1", lang=lang)
-    assert code == 1 and "uv tool install" in out
-    assert ("PATH 中找不到 wx-dlh" if lang == "zh" else "wx-dlh was not found on PATH") in out
-    assert_lists(out, lang, (), (CREATE, LOGIN, NATIVE), ())
-    joiner = "或" if lang == "zh" else "or"
-    assert out.splitlines()[-4:-1] == [
-        "wx-dlh ca --install",
-        joiner,
-        ".venv/bin/python -m wx_dlh ca --install",
-    ]
-    monkeypatch.setattr(setup, "certificate", lambda *args: ("match", "same"))
-    code, out = terminal(host("macos", "arm64"), "1", lang=lang)
-    assert code == 1 and "PATH" in out and "wx-dlh capture" not in out
-    assert "ca --install" not in out
-    assert_lists(out, lang, (PAIR, LOGIN), (NATIVE,), ())
-    assert out.splitlines()[-4:-1] == ["wx-dlh setup", joiner, ".venv/bin/python -m wx_dlh setup"]
-
-
-@pytest.mark.parametrize(
-    ("exit_code", "after", "expected"),
-    [
-        (3, "match", 1),
-        (0, "missing", 1),
-        (0, "unknown", 1),
-        (0, "mismatch", 1),
-        (0, "changed", 1),
-        (0, "match", 0),
-        (-2, "unknown", 130),
-    ],
-)
-def test_mac_existing_pair(terminal, monkeypatch, exit_code, after, expected):
-    actions = []
-
-    def run(argv, **kwargs):
-        actions.append(argv)
-        return subprocess.CompletedProcess(argv, exit_code, PRIVATE, PRIVATE)
-
-    def check(*args):
-        if actions:
-            assert exit_code == 0
-            return ("match", "other") if after == "changed" else (after, "same")
-        return "missing", "same"
-
-    monkeypatch.setattr(setup, "certificate", check)
-    monkeypatch.setattr(trust, "run_default", run)
-    status, out = terminal(host("macos", "arm64"), "1", "y")
-    assert status == expected and len(actions) == 1
-    assert ("wx-dlh capture" in out) == (expected == 0)
-    if after == "changed":
-        assert "Verified —" in out and "Current certificate and trust status" in out
-    elif after == "missing":
-        assert_lists(out, "en", (PAIR,), (LOGIN, NATIVE), ())
-    elif expected:
-        uncertain = (LOGIN,) if exit_code else (LOGIN, STATE)
-        assert_lists(out, "en", (PAIR,), (NATIVE,), uncertain)
-
-
-@pytest.mark.parametrize(
-    ("system", "choice", "cmd"),
-    [
-        ("windows", "2", "wx-dlh ca --install --system"),
-        ("linux", "3", "wx-dlh ca --install --system"),
-        ("windows", "4", "certutil -addstore Root"),
-        ("macos", "4", "scripts/trust-ca.sh"),
-    ],
-)
-@pytest.mark.parametrize("after", ["match", "missing", "mismatch", "unknown", "different"])
-def test_manual_readback(monkeypatch, terminal, system, choice, cmd, after):
-    reads = []
-
-    def check(os_name, docker):
-        assert os_name == system and docker == (choice == "4")
-        reads.append(os_name)
-        if len(reads) == 1:
-            return "missing", "same"
-        return ("match", "other") if after == "different" else (after, "same")
-
-    monkeypatch.setattr(setup, "certificate", check)
-    answers = ["yes"] if choice in ("3", "4") else []
-    status, out = terminal(host(system), choice, *answers, "y")
-    assert status == (0 if after == "match" else 1)
-    assert len(reads) == 2 and cmd in out and "sudo wx-dlh" not in out
-    assert ("127.0.0.1" in out) == (after == "match")
-    if system == "windows":
-        assert r"LocalMachine\Root" in out
-    if status:
-        assert "Not done " in out and "Cannot be verified " in out
-        assert out.count(cmd) == 2
-
-
-@pytest.mark.parametrize("answer", ["n", EOFError(), KeyboardInterrupt()])
-@pytest.mark.parametrize(
-    ("system", "choice", "previous", "command", "uncertain"),
-    [
-        ("windows", "2", [], "wx-dlh ca --install --system", "LocalMachine\\Root"),
-        ("macos", "4", [], "docker compose logs proxy", "Container startup"),
-        ("windows", "4", ["y"], "certutil -addstore Root", "Trust the container CA"),
-        ("linux", "3", ["y"], "wx-dlh ca --install --system", "Linux system trust"),
-    ],
-)
-def test_manual_stop(monkeypatch, terminal, answer, system, choice, previous, command, uncertain):
-    states = iter([("missing", "same")])
-    if previous or choice == "2":
-        monkeypatch.setattr(setup, "certificate", lambda *args: next(states))
-    code, out = terminal(host(system), choice, *previous, answer)
-    assert code == (130 if isinstance(answer, KeyboardInterrupt) else 1)
-    summary = out.split("Stopped.")[-1]
-    assert "Not done " in summary and "WeChat" in summary and "127.0.0.1" not in out
-    assert uncertain in summary.split("Cannot be verified ")[1].splitlines()[0]
-    assert command in summary and "docs/install/" in summary
-
-
-def test_optional_store_interrupted(terminal):
-    code, out = terminal(host(), "3", KeyboardInterrupt())
-    assert code == 130 and "--system" not in out
-    assert "Cannot be verified " in out and "Flatpak" in out.split("Cannot be verified ")[1]
-    assert out.count(".venv/bin/python -m wx_dlh ca --install") == 2
-
-
-@pytest.mark.parametrize("lang", ["en", "zh"])
-@pytest.mark.parametrize("after", ["new", "match", "missing"])
-def test_windows_first_install(terminal, monkeypatch, after, lang):
-    states = iter([("new", ""), (after, "" if after == "new" else "same")])
-    monkeypatch.setattr(setup, "certificate", lambda *args: next(states))
-    code, out = terminal(host("windows"), "2", "y", lang=lang)
-    assert code == (0 if after == "match" else 1)
-    assert out.count("wx-dlh ca --install --system") == (1 if after == "match" else 2)
-    assert "Certificate mismatch" not in out and "指纹不符" not in out
-    if after == "new":
-        assert (
-            "本机证书尚未生成"
-            if lang == "zh"
-            else "This computer's certificate has not been generated yet"
-        ) in out
-    if after == "missing":
-        assert (
-            "目标库仍缺此证书" if lang == "zh" else "still missing from the target store"
-        ) in out
-        assert PAIR[0 if lang == "zh" else 1] in out
+    assert terminal(h, "1", "y", "y")[0] == 0
+    assert terminal(h, "1")[0] == 0
+    assert writes == [["wx-dlh", "ca", "--install"]]
 
 
 @pytest.mark.parametrize("lang", ["en", "zh"])
@@ -1311,17 +1576,9 @@ def test_linux_first_install(files, monkeypatch, terminal, lang, generated):
         return state
 
     monkeypatch.setattr(setup, "certificate", check)
-    code, out = terminal(host(), "3", "yes", "y", lang=lang)
+    code, _ = terminal(host(), "3", "yes", "y", lang=lang)
     assert reads == ["new", "match" if generated else "new"]
     assert code == (0 if generated else 1)
-    assert ("对 Flatpak 无效" if lang == "zh" else "does not affect Flatpak") in out
-    if not generated:
-        assert ("本机证书尚未生成" if lang == "zh" else "has not been generated yet") in out
-    conjunction = "或" if lang == "zh" else "or"
-    assert out.count(
-        f"wx-dlh ca --install --system\n{conjunction}\n"
-        ".venv/bin/python -m wx_dlh ca --install --system"
-    ) == (1 if generated else 2)
 
 
 @pytest.fixture
@@ -1428,15 +1685,12 @@ def test_store_read_only(files, monkeypatch, system, state):
         assert setup.certificate(system, False)[0] == "untrusted"
 
 
-ARCHIVE = "wx-dlh @ https://github.com/amyteq/at_wxclip/archive/refs/heads/main.zip"
-
-
 @pytest.fixture
 def bootstrap(tmp_path):
     # Deliberately no inherited PATH, user configuration or real download/install tools.
     bindir = tmp_path / "bin"
     bindir.mkdir()
-    for name in ("mktemp", "rm", "sh"):
+    for name in ("rm", "sh"):
         (bindir / name).symlink_to(WHICH(name))
     bash = WHICH("bash")
 
@@ -1445,6 +1699,15 @@ def bootstrap(tmp_path):
         path.write_text("#!/bin/sh\n" + body)
         path.chmod(0o700)
 
+    executable(
+        "bin/mktemp",
+        r"""
+[ "$#" = 1 ] && [ "$1" = "$TMPDIR/wx-dlh.XXXXXXXX" ] || exit 9
+file="$TMPDIR/wx-dlh.12345678"
+(set -C; : > "$file") || exit 1
+echo "$file"
+""",
+    )
     executable(
         "bin/python3",
         '[ "$*" = "--version" ] || exit 9\necho python >> "$HOME/events"\n'
@@ -1483,7 +1746,9 @@ exec "$HOME/bin/link" "$HOME/fake-uv" "$HOME/.local/bin/uv"
 echo "uv $*" >> "$HOME/events"
 case "$*" in
   "--version") [ "$FAIL" != uv ] || exit 21; echo "uv 0.8.5" ;;
-  "tool dir --bin") echo "$HOME/tool bin" ;;
+  "tool dir --bin")
+    [ "$FAIL" != uv-gone ] || rm "$HOME/bin/uv"
+    echo "$HOME/tool bin" ;;
   "python find --no-python-downloads 3.12")
     [ "$FAIL" != find ] || exit 24
     if [ -f "$HOME/py" ]; then echo "$HOME/py"
@@ -1492,6 +1757,7 @@ case "$*" in
   "tool install --python 3.12 "*)
     [ "$#" = 5 ] && [ "$5" = "$ARCHIVE" ] || exit 44
     [ "$FAIL" != project ] || exit 13
+    [ "$FAIL" != missing-app ] || exit 0
     "$HOME/bin/link" "$HOME/fake-app" "$HOME/tool bin/wx-dlh" ;;
   *) exit 91 ;;
 esac
@@ -1533,14 +1799,52 @@ esac
             },
             text=True,
             input=answers,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
             timeout=5,
         )
         assert not any((tmp_path / name).exists() for name in (".profile", ".zshrc", ".bashrc"))
         assert not list(tmp_path.glob("wx-dlh.*"))
-        return done.returncode, done.stdout + done.stderr, log.read_text().splitlines()
+        return done.returncode, done.stdout, log.read_text().splitlines()
 
     return run
+
+
+CHECKING = "检查本机命令。Checking local commands.\n"
+PYTHON_OK = "python3 --version OK\n"
+UV_OK = "uv --version OK\n"
+APP_OK = "wx-dlh --version OK\n"
+BOOT_STOP = "已停止，请手动核对。Stopped. Check manually. "
+REOPEN = "请重开终端。Reopen your terminal. "
+PATH_WARNING = "新终端找不到 wx-dlh。A new terminal will not find wx-dlh."
+ADD_FOLDER = "请手动把此目录加入 PATH。Add this folder to PATH yourself."
+RESTART = "修改后请重开终端。Reopen your terminal after the change."
+QUESTION = "同意安装？Install? [y/N]"
+ASK_UV = (
+    "下载 Astral 安装器并为当前用户安装 uv，不改启动文件。\n"
+    "Download from Astral and install uv for this user without editing shell profiles.\n"
+    'curl -fsSL https://astral.sh/uv/install.sh -o "{file}"\n'
+    'UV_NO_MODIFY_PATH=1 sh "{file}"\n'
+    f"{QUESTION} "
+)
+ASK_PYTHON = (
+    "通过 Astral uv 下载并安装用户版 Python 3.12。\n"
+    "Download and install Python 3.12 for this user via Astral uv.\n"
+    f"uv python install 3.12\n{QUESTION} "
+)
+ASK_TOOL = (
+    "从 GitHub 为当前用户安装 wx-dlh 和所声明的依赖。\n"
+    "Install wx-dlh from GitHub and its declared dependencies for this user.\n"
+    f"{TOOL_INSTALL}\n{QUESTION} "
+)
+
+
+def path_hint(uv):
+    return (
+        f"{PATH_WARNING}\n"
+        "可手动运行下行命令修改启动文件。Run this yourself to edit your shell profile.\n"
+        f'"{uv}" tool update-shell\n{RESTART}\n'
+    )
 
 
 def test_bootstrap_rerun(bootstrap, tmp_path):
@@ -1560,12 +1864,12 @@ def test_bootstrap_rerun(bootstrap, tmp_path):
         "app setup --help",
         "app setup",
     ]
-    assert f'uv tool install --python 3.12 "{ARCHIVE}"' in out
-    hint = f'"{tmp_path}/.local/bin/uv" tool update-shell'
-    assert hint in out.splitlines() and "shell profile" in out and "启动文件" in out
-    assert "重开终端" in out and "Reopen" in out
+    offer = ASK_UV.format(file=tmp_path / "wx-dlh.12345678")
+    hint = path_hint(tmp_path / ".local/bin/uv")
+    assert out == CHECKING + PYTHON_OK + offer + UV_OK + ASK_PYTHON + ASK_TOOL + APP_OK + hint
     code, out, log = bootstrap("")
-    assert code == 0 and hint in out.splitlines()
+    assert code == 0
+    assert out == CHECKING + UV_OK + APP_OK + hint
     assert log == [
         "uv --version",
         "uv tool dir --bin",
@@ -1574,52 +1878,71 @@ def test_bootstrap_rerun(bootstrap, tmp_path):
         "app setup",
     ]
     code, out, log = bootstrap("", PATH=f"{tmp_path}/tool bin:{tmp_path}/bin")
-    assert code == 0 and "update-shell" not in out and "uv tool update-shell" not in log
+    assert code == 0 and "uv tool update-shell" not in log
+    assert out == CHECKING + UV_OK + APP_OK
 
 
-def test_bootstrap_mac_python(bootstrap):
+def test_bootstrap_path_without_uv(tmp_path, bootstrap):
+    (tmp_path / "bin/uv").symlink_to(tmp_path / "fake-uv")
+    (tmp_path / "tool bin/wx-dlh").symlink_to(tmp_path / "fake-app")
+    code, out, log = bootstrap("", "uv-gone")
+    assert code == 0 and log[-1] == "app setup"
+    hint = f"{PATH_WARNING}\n{ADD_FOLDER} {tmp_path}/tool bin\n{RESTART}\n"
+    assert out == CHECKING + UV_OK + APP_OK + hint
+
+
+def test_bootstrap_mac_python(bootstrap, tmp_path):
+    offer = ASK_UV.format(file=tmp_path / "wx-dlh.12345678")
+    refusal = offer + BOOT_STOP + UV_HELP + "\n"
     code, out, log = bootstrap("n\n", "broken", OSTYPE="darwin23", placeholder=True)
-    assert code == 1 and "python" not in log and "Install?" in out
-    assert "No usable Python" in out and "未找到可用的 Python" in out
-    code, _, log = bootstrap("n\n", OSTYPE="darwin23", placeholder=True)
+    assert code == 1 and "python" not in log
+    assert out == CHECKING + "未找到可用的 Python。No usable Python found.\n" + refusal
+    code, out, log = bootstrap("n\n", OSTYPE="darwin23", placeholder=True)
     assert code == 1 and log == ["python"]
+    assert out == CHECKING + PYTHON_OK + refusal
     code, out, log = bootstrap("", "broken", OSTYPE="darwin23")
-    assert code == 18 and log == ["python"] and "Install?" not in out
+    assert code == 18 and log == ["python"]
+    assert out == CHECKING + BOOT_STOP + PYTHON_HELP + "\n"
 
 
 @pytest.mark.parametrize(
-    ("answers", "forbidden", "url"),
-    [(a, "curl", "https://docs.astral.sh/uv/") for a in ("n\n", "ok\n", "\n", "")]
+    ("answers", "forbidden", "steps", "url"),
+    [(a, "curl", "", UV_HELP) for a in ("n\n", "ok\n", "\n", "")]
     + [
-        ("y\nn\n", "uv python install", "https://www.python.org/downloads/"),
-        ("y\ny\nno\n", "uv tool install", "https://github.com/amyteq/at_wxclip"),
+        ("y\nn\n", "uv python install", UV_OK + ASK_PYTHON, PYTHON_HELP),
+        ("y\ny\nno\n", "uv tool install", UV_OK + ASK_PYTHON + ASK_TOOL, PROJECT),
     ],
 )
-def test_bootstrap_refusal(bootstrap, answers, forbidden, url):
+def test_bootstrap_refusal(bootstrap, tmp_path, answers, forbidden, steps, url):
     code, out, log = bootstrap(answers)
-    assert code == 1 and url in out
+    assert code == 1
     assert not any(e.startswith(forbidden) or e.startswith("app") for e in log)
+    offer = ASK_UV.format(file=tmp_path / "wx-dlh.12345678")
+    assert out == CHECKING + PYTHON_OK + offer + steps + BOOT_STOP + url + "\n"
 
 
 @pytest.mark.parametrize(
-    ("fail", "expected"),
+    ("fail", "expected", "steps", "help_text"),
     [
-        ("astral", 12),
-        ("locate", 1),
-        ("curl", 28),
-        ("project", 13),
-        ("uv", 21),
-        ("python", 23),
-        ("find", 24),
-        ("old", 15),
+        ("astral", 12, "", UV_HELP),
+        ("locate", 1, "", REOPEN + UV_HELP),
+        ("curl", 28, "", UV_HELP),
+        ("uv", 21, "", UV_HELP),
+        ("find", 24, UV_OK, PYTHON_HELP),
+        ("python", 23, UV_OK + ASK_PYTHON, PYTHON_HELP),
+        ("project", 13, UV_OK + ASK_PYTHON + ASK_TOOL, PROJECT),
+        ("missing-app", 1, UV_OK + ASK_PYTHON + ASK_TOOL, REOPEN + PROJECT),
+        ("old", 15, UV_OK + ASK_PYTHON + ASK_TOOL + APP_OK, PROJECT),
     ],
 )
-def test_bootstrap_failure(bootstrap, fail, expected):
+def test_bootstrap_failure(bootstrap, tmp_path, fail, expected, steps, help_text):
     code, out, log = bootstrap("y\ny\ny\n", fail)
     assert code == expected, (out, log)
     assert "app setup" not in log
     if fail in ("curl", "astral", "locate"):
         assert "uv --version" not in log
+    offer = ASK_UV.format(file=tmp_path / "wx-dlh.12345678")
+    assert out == CHECKING + PYTHON_OK + offer + steps + BOOT_STOP + help_text + "\n"
 
 
 def test_bootstrap_existing(tmp_path, bootstrap):
@@ -1629,7 +1952,7 @@ def test_bootstrap_existing(tmp_path, bootstrap):
         assert code == status
         assert log[:2] == ["app --version", "app setup --help"]
         assert len(log) == (2 if status else 3)
-        assert "update-shell" not in out
+        assert out == CHECKING + APP_OK + (BOOT_STOP + PROJECT + "\n" if status else "")
 
 
 def test_powershell_static_only():
@@ -1646,8 +1969,34 @@ def test_powershell_static_only():
         )
     )
     assert text.count("update-shell") == 1
-    assert "Write-Host" in next(line for line in text.splitlines() if "tool update-shell" in line)
-    assert "user PATH" in text and "用户 PATH" in text and "Reopen" in text
+    for message in (
+        f'Write-Host "{BOOT_STOP}$HelpUrl"',
+        "Write-Host $Description",
+        "$answer = [Console]::ReadLine()",
+        'Write-Host "$Name --version OK"',
+        f'Stop-Bootstrap 1 "{REOPEN}$Project"',
+        f'Stop-Bootstrap 1 "{REOPEN}$UvHelp"',
+        f"Write-Host '{PATH_WARNING}'",
+        "Write-Host '可手动运行下行命令修改用户 PATH。Run this yourself to edit your user PATH.'",
+        "Write-Host ('& \"{0}\" tool update-shell' -f $Uv.Replace('`', '``').Replace('$', '`$'))",
+        f'Write-Host "{ADD_FOLDER} $(Split-Path -Parent $App)"',
+        f"Write-Host '{RESTART}'",
+        f"Write-Host '{CHECKING.rstrip()}'",
+        "Write-Host '未找到 Python 解释器。Python interpreter not found.'",
+        'Write-Host "检查或安装失败，请手动核对。Check or install failed. $UvHelp $Project"',
+        'Confirm-Install "从 Astral 为当前用户安装 uv，不改配置。'
+        "Install uv for this user from Astral without profile changes.\n"
+        "Invoke-WebRequest -UseBasicParsing -Uri '$url' -OutFile '$file'\n"
+        "UV_NO_MODIFY_PATH=1\n& '$shell' -NoProfile -File '$file'\n"
+        f'{QUESTION}" $UvHelp',
+        'Confirm-Install "通过 Astral uv 为当前用户安装 Python。'
+        "Install Python for this user via Astral uv.\n"
+        f'uv python install 3.12\n{QUESTION}" $PythonHelp',
+        'Confirm-Install "从 GitHub 为当前用户安装 wx-dlh 及依赖。'
+        "Install wx-dlh from GitHub and its dependencies for this user.\n"
+        f'uv tool install --python 3.12 ""$Source""\n{QUESTION}" $Project',
+    ):
+        assert text.count(message) == 1, message
     wizard = text.split("function Start-Wizard")[1].split("function Find-Python")[0]
     assert (
         wizard.index("$env:PATH = $OriginalPath")
@@ -1706,14 +2055,16 @@ def test_bootstrap_custom_bin(tmp_path, bootstrap, source):
     (tmp_path / "py").touch()
     code, out, events = bootstrap("yes\n", **{source: str(folder)})
     assert code == 0 and "curl" not in events and "uv python install 3.12" not in events
-    assert rf'"{tmp_path}/uv \"\$dir\"/uv" tool update-shell' in out.splitlines()
+    hint = path_hint(rf"{tmp_path}/uv \"\$dir\"/uv")
+    assert out == CHECKING + UV_OK + PYTHON_OK + ASK_TOOL + APP_OK + hint
 
 
 def test_bootstrap_conflict(tmp_path, bootstrap):
     (tmp_path / "bin/uv").symlink_to(tmp_path / "fake-uv")
     (tmp_path / "bin/wx-dlh").symlink_to(tmp_path / "fake-app")
     (tmp_path / "tool bin/wx-dlh").symlink_to(tmp_path / "fake-uv")
-    code, _, events = bootstrap("yes\n")
+    code, out, events = bootstrap("yes\n")
+    assert out == CHECKING + UV_OK + BOOT_STOP + PROJECT + "\n"
     assert code == 1 and events == ["uv --version", "uv tool dir --bin"]
 
 
@@ -1724,7 +2075,7 @@ def test_unknown_system(machine, monkeypatch, capsys):
     monkeypatch.setattr(trust, "detect_os", exotic)
     assert main(["setup", "--check"]) == 0
     out, err = capsys.readouterr()
-    assert out.count("[Unsupported by this wizard]") == 6
+    assert out.count(f"[{UNSUPPORTED[1]}]") == 6
     assert "System unknown" in out and "unknown" in out
     assert "secret" not in out + err
 
@@ -1735,7 +2086,7 @@ def test_interrupted_probe(monkeypatch, capsys):
 
     monkeypatch.setattr(setup, "probe", cancel)
     assert main(["setup", "--check"]) == 130
-    assert "Stopped" in capsys.readouterr().out
+    assert capsys.readouterr().out.splitlines() == [STOP[1]]
 
 
 @pytest.mark.parametrize(
@@ -1758,15 +2109,6 @@ def test_runtime_directory(monkeypatch, mode, owner, writable, result):
         p.setattr(Path, "lstat", lstat)
         p.setattr(os, "access", lambda path, mode, *, effective_ids: writable)
         assert setup.runtime(1000) == result
-
-
-def test_changed_before_install(terminal, monkeypatch):
-    states = iter([("missing", "old"), ("missing", "changed")])
-    monkeypatch.setattr(setup, "certificate", lambda *args: next(states))
-    status, out = terminal(host("macos", "arm64"), "1", "yes")
-    assert status == 1 and "state changed" in out and "wx-dlh capture" not in out
-    assert "Not done Trust this CA" in out and "Cannot be verified " in out
-    assert out.count("wx-dlh ca --install") == 2
 
 
 def test_new_or_container_ca(files, monkeypatch):
@@ -1794,19 +2136,13 @@ def test_windows_store_wrong_hash(files, monkeypatch):
     assert setup.certificate("windows", False)[0] == "mismatch"
 
 
-@pytest.mark.parametrize("state", ["unknown", "mismatch", "untrusted"])
-def test_no_install_offer_on_inconclusive_read(terminal, monkeypatch, state):
-    monkeypatch.setattr(setup, "certificate", lambda *args: (state, ""))
-    status, out = terminal(host("macos", "arm64"), "1")
-    assert status == 1 and "wx-dlh ca --install" not in out and "Stopped" in out
-
-
-def test_missing_output_is_check_only(machine, monkeypatch, capsys):
+@pytest.mark.parametrize("lang", ["zh", "en"])
+def test_missing_output_is_check_only(machine, monkeypatch, capsys, lang):
     with monkeypatch.context() as p:
         p.setattr(sys, "stdout", None)
-        assert main(["setup"]) == 0
+        assert main(["setup", "--lang", lang]) == 0
     error = capsys.readouterr().err
-    assert "wx-dlh setup" in error and "secret" not in error
+    assert error.splitlines()[-1] == localized(AGAIN, lang) and "secret" not in error
 
 
 def test_invalid_mac_plist_still_found(monkeypatch):
@@ -1837,21 +2173,6 @@ def test_slow_or_unreadable_ca(files, monkeypatch):
     monkeypatch.setattr(os, "access", lambda *args, **kwargs: False)
     monkeypatch.setattr(trust, "run_default", unexpected)
     assert setup.certificate("macos", False)[0] == "unknown"
-
-
-def test_mac_bootstrapped(terminal, monkeypatch):
-    monkeypatch.setenv("WX_DLH_BOOTSTRAP", "1")
-    monkeypatch.setattr(setup, "certificate", lambda *a: ("match", "same"))
-    status, out = terminal(host("macos", "arm64"), "1")
-    assert status == 0 and "uv tool install" not in out and "wx-dlh --version" not in out
-
-
-def test_missing_requirements_do_not_start(terminal):
-    h = host("macos", "arm64")
-    h.items.update(wechat="missing", uv="missing")
-    status, out = terminal(h, "1")
-    assert status == 1 and "https://www.wechat.com/" in out
-    assert "https://brew.sh/" in out and "wx-dlh ca" not in out
 
 
 @pytest.mark.parametrize("broken", ["directory", "link"])
@@ -1889,30 +2210,6 @@ def test_cannot_use_another_container_ca(files, monkeypatch):
     monkeypatch.setenv("WX_DLH_CA_HOST_DIR", "alternate")
     monkeypatch.setattr(trust, "load_cert", unexpected)
     assert setup.certificate("windows", True)[0] == "unknown"
-
-
-def test_manual_commands_are_shared(terminal, monkeypatch):
-    monkeypatch.setattr(setup, "certificate", lambda *args: ("match", "same"))
-    for system, number, answers in (
-        ("windows", "2", []),
-        ("macos", "1", []),
-        ("linux", "3", ["no"]),
-        ("macos", "4", ["yes"]),
-        ("linux", "4", []),
-        ("linux", "5", []),
-    ):
-        commands = []
-        for lang in ("en", "zh"):
-            status, out = terminal(host(system), number, *answers, lang=lang)
-            assert status == 0
-            commands.append(
-                re.findall(
-                    r"^(?:uv |wx-dlh |git |cd |mkdir |make |scripts/|docker |bash |\.venv/).*$",
-                    out,
-                    re.M,
-                )
-            )
-        assert commands[0] and commands[0] == commands[1]
 
 
 @pytest.mark.parametrize(

@@ -140,6 +140,7 @@ ZH = {
         "不要在整个命令前加 sudo。此项对 Flatpak 无效。"
     ),
     "install": "如尚未安装，请在普通终端按指南安装并核对版本。",
+    "install_tool": "安装 wx-dlh",
     "deps": "按发行版安装指南第 1 步的依赖，另备 Flatpak 版微信。",
     "checkout": "取得仓库，进入项目目录。",
     "flat_ca": "手动生成证书并信任到用户库。Flatpak 沙箱待本人核对。",
@@ -313,6 +314,7 @@ EN = {
         "when prompted. Do not prefix with sudo. This does not affect Flatpak."
     ),
     "install": "If needed, install and check the version in a regular terminal as in the guide.",
+    "install_tool": "Install wx-dlh",
     "deps": "Install your distribution's dependencies in step 1 and prepare Flatpak WeChat.",
     "checkout": "Get the repository and enter its directory.",
     "flat_ca": (
@@ -1023,6 +1025,7 @@ def verify_ca(system, docker, t, progress):
             uncertain = tuple(step for step in prior if step != "generate")
         if state == "match" and current:
             verified += (target,)
+            pending = ()
         elif state == "new":
             pending = ("generate", target)
         elif state in (MISSING, "no_cert"):
@@ -1030,16 +1033,22 @@ def verify_ca(system, docker, t, progress):
         elif state == "untrusted" and attempted:
             uncertain += (target,)
         else:
+            if current:
+                pending = tuple(step for step in pending if step != "generate")
+                attempted = tuple(step for step in attempted if step != "generate")
             uncertain += (*attempted, "ca_state")
         progress.verified, progress.pending, progress.uncertain = verified, pending, uncertain
         return pending
 
-    def read_state(attempted=(), pending=()):
+    def read_state(fingerprint="", attempted=(), pending=()):
         try:
-            return certificate(system, docker)
+            state, current = certificate(system, docker)
         except KeyboardInterrupt:
             record(UNKNOWN, "", attempted, pending)
             raise
+        if fingerprint and current and current != fingerprint:
+            return "mismatch", ""
+        return state, current
 
     progress.manual = manual_command(system, t, "wx-dlh setup")
     before = read_state()
@@ -1051,6 +1060,7 @@ def verify_ca(system, docker, t, progress):
     if status == "match":
         print(t["trusted"])
     if automatic and not shutil.which("wx-dlh"):
+        progress.pending = ("install_tool", *changes)
         if changes:
             progress.manual = manual_command(system, t, " ".join(INSTALL_CA))
         print(t["no_command"])
@@ -1072,10 +1082,9 @@ def verify_ca(system, docker, t, progress):
         for change in changes:
             if not yes(t[change] + " " + t["confirm"]):
                 return False
-        check, current = read_state(pending=changes)
+        check, current = read_state(fingerprint, pending=changes)
         if (check, current) != before:
-            state = "new" if check == "new" else "mismatch"
-            record(state, current if current == fingerprint else "", pending=changes)
+            record(check, current, pending=changes)
             print(t["mismatch"])
             return False
         progress.pending, progress.uncertain = (), changes
@@ -1084,6 +1093,7 @@ def verify_ca(system, docker, t, progress):
         except OSError as error:
             record(*before)
             if isinstance(error, FileNotFoundError):
+                progress.pending = ("install_tool", *changes)
                 progress.manual = manual_command(system, t, progress.manual)
             print(t["launch"])
             return False
@@ -1097,11 +1107,7 @@ def verify_ca(system, docker, t, progress):
         progress.pending = ("readback",)
         if not yes(t["check_again"]):
             return False
-    after, current = read_state(attempted=changes)
-    if fingerprint and current and current != fingerprint:
-        after = "mismatch"
-    if after in ("mismatch", UNKNOWN) and current != fingerprint:
-        current = ""
+    after, current = read_state(fingerprint, attempted=changes)
     record(after, current, changes)
     if after == "match" and current:
         print(t["trusted"])
