@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ctypes
 import errno
 import io
 import locale
@@ -70,6 +69,7 @@ ZH = {
     "version": "版本",
     "kernel": "内核",
     "language": "界面语言",
+    "unknown_language": "无法判断界面语言。",
     "fallback": "无法判断界面语言，默认回退英文。",
     "wsl": "Windows 宿主（从 WSL 运行），未验证",
     "powershell": "请在 Windows PowerShell 中重查。",
@@ -146,9 +146,8 @@ ZH = {
     "start": "在工作目录启动，保持终端打开。",
     "persist": "在另一个终端进入仓库，按 Linux 指南第 5 步更改 Flatpak 设置。",
     "linux_proxy": "从托盘退出重开，本人登录，在「设置 → 通用设置 → 网络代理」设 HTTP 代理",
-    "linux_warning": (
-        "设置会一直生效。capture 存下第一个视频后会自动停止。wx-dlh 没有运行时，微信打不开视频号。"
-    ),
+    "linux_warning": "设置会一直生效。{capture}wx-dlh 没有运行时，微信打不开视频号。",
+    "capture_stop": "capture 存下第一个视频后会自动停止。",
     "reset": "恢复直连会清除这个微信的全部用户级 Flatpak 设置，包括你自己加的。",
     "linux_off": "在微信的「设置 → 通用设置 → 网络代理」里关闭代理并重启微信。",
     "quit_mac": "按 ⌘Q 完全退出并重开微信",
@@ -219,6 +218,7 @@ EN = {
     "version": "version",
     "kernel": "kernel",
     "language": "UI language",
+    "unknown_language": "UI language unknown.",
     "fallback": "UI language unknown. Defaulting to English.",
     "wsl": "Windows host (from WSL), unverified",
     "powershell": "Recheck in Windows PowerShell.",
@@ -329,9 +329,10 @@ EN = {
         "Settings → General → Network proxy"
     ),
     "linux_warning": (
-        "The settings stay in effect. capture stops automatically after saving the first "
-        "video. When wx-dlh is not running, WeChat cannot open Channels."
+        "The settings stay in effect. {capture}When wx-dlh is not running, "
+        "WeChat cannot open Channels."
     ),
+    "capture_stop": "capture stops automatically after saving the first video. ",
     "reset": (
         "Restoring direct access clears all user-level Flatpak settings for this WeChat "
         "app, including your own."
@@ -473,6 +474,8 @@ def ui_language(system):
         )
         raw = match[1] if match else ""
     elif system == "windows":
+        import ctypes
+
         number = ctypes.windll.kernel32.GetUserDefaultUILanguage()
         raw = locale.windows_locale.get(number, "")
         if number & 0x3FF == 4 and (
@@ -493,7 +496,7 @@ def mac_model():
     cpu = query("sysctl", "-n", "machdep.cpu.brand_string")
     if cpu == "Apple M5":
         return "m5"
-    if re.fullmatch(r"Apple M[0-9]+(?: Pro| Max| Ultra)?", cpu):
+    if re.fullmatch(r"Apple [A-Z][0-9]+(?: [A-Z][a-z]+)?", cpu):
         return "apple"
     return "intel" if re.match(r"Intel\b", cpu) else UNKNOWN
 
@@ -748,7 +751,7 @@ def plan_rows(t):
         yield i, guide, name, record
 
 
-def report(h, t):
+def report(h, t, override):
     system = h.system
     title = platforms.SUPPORT[system].name if system in platforms.SUPPORT else t[system]
     if system == "windows" and h.windows11:
@@ -767,7 +770,7 @@ def report(h, t):
         t[UNKNOWN] if lang == UNKNOWN else lang,
     )
     if h.language == UNKNOWN:
-        print(t["fallback"])
+        print(t["unknown_language" if override else "fallback"])
     if system == "macos":
         print("Mac", t[h.model])
     keys = ("python", "uv", "docker", "compose", "wechat", "8899", "8080")
@@ -813,11 +816,11 @@ def command(args):
             t = ZH
         if sys.stdout is None or getattr(sys.stdout, "closed", False):
             with redirect_stdout(sys.stderr):
-                report(h, t)
+                report(h, t, args.lang)
                 if not args.check:
                     print(t["again"], "wx-dlh setup")
             return 0
-        report(h, t)
+        report(h, t, args.lang)
         if args.check:
             return 0
         if not all(read(lambda s: s.isatty(), s, default=False) for s in (sys.stdin, sys.stdout)):
@@ -826,7 +829,7 @@ def command(args):
         code = guide(h, t, progress)
     except KeyboardInterrupt:
         code = 130
-    except (EOFError, OSError, ValueError, trust.TrustError, subprocess.SubprocessError):
+    except (EOFError, OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         code = 1
     if code in (1, 130):
         with suppress(OSError, ValueError):
@@ -1234,7 +1237,7 @@ def guide(h, t, progress):
         print(t["panel"], DASHBOARD)
         print("docker compose down")
     if system == "linux":
-        print(t["linux_warning"])
+        print(t["linux_warning"].format(capture=t["capture_stop"] if number == 3 else ""))
         print(t["reset"])
         print("scripts/run-wechat-proxied.sh --reset")
         print(t["linux_off"])

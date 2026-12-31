@@ -67,6 +67,37 @@ def test_cli_isolated(args, status, capsys, monkeypatch):
         assert "--lang {zh,en} override the display language" in " ".join(stdout.split())
 
 
+@pytest.mark.parametrize(
+    "args,expected",
+    [
+        (["--version"], "wx-dlh "),
+        (["setup", "--check"], "System Linux · kernel unknown · CPU unknown · UI language en"),
+    ],
+)
+def test_cli_without_ctypes(tmp_path, args, expected):
+    script = """
+import sys
+sys.modules["_ctypes"] = None
+from wx_dlh.__main__ import main, setup
+setup.platforms.current = lambda: "linux"
+setup.os.uname = lambda: None
+setup.os.geteuid = lambda: 1000
+setup.shutil.which = lambda name: None
+setup.port = lambda number: "free"
+raise SystemExit(main())
+"""
+    result = subprocess.run(
+        [sys.executable, "-B", "-S", "-c", script, *args],
+        cwd=tmp_path,
+        env={"HOME": str(tmp_path), "PYTHONPATH": str(ROOT), "LANGUAGE": "en", "PYTHONUTF8": "1"},
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        encoding="utf-8",
+    )
+    assert result.returncode == 0, result.stderr
+    assert not result.stderr and result.stdout.startswith(expected)
+
+
 def host(system="linux", cpu="x64", release="unknown", *, model="m5", windows11=True, **items):
     tools = dict.fromkeys(
         [
@@ -441,6 +472,11 @@ def mac_info(patch, value):
     patch.setattr(Path, "open", open_info)
 
 
+def windows_language(patch, display_language):
+    api = SimpleNamespace(GetUserDefaultUILanguage=display_language)
+    patch.setitem(sys.modules, "ctypes", SimpleNamespace(windll=SimpleNamespace(kernel32=api)))
+
+
 def windows_api(patch, display_language, major=10, build=26100, kind=1):
     patch.setattr(sys, "platform", "win32")
     patch.setattr(os, "uname", unexpected)
@@ -450,8 +486,7 @@ def windows_api(patch, display_language, major=10, build=26100, kind=1):
         lambda: SimpleNamespace(major=major, minor=0, build=build, product_type=kind),
         raising=False,
     )
-    api = SimpleNamespace(GetUserDefaultUILanguage=display_language)
-    patch.setattr(setup.ctypes, "windll", SimpleNamespace(kernel32=api), raising=False)
+    windows_language(patch, display_language)
     patch.delenv("PROCESSOR_ARCHITEW6432", raising=False)
     patch.setenv("PROCESSOR_ARCHITECTURE", "AMD64")
 
@@ -518,6 +553,14 @@ def test_windows_missing_sources(machine, monkeypatch, number, language):
     assert h.cpu == h.items["wechat"] == "unknown"
 
 
+def test_windows_without_ctypes(machine, monkeypatch):
+    windows_api(monkeypatch, unexpected)
+    monkeypatch.setitem(sys.modules, "ctypes", None)
+    registry(monkeypatch, "4.2.1")
+    h = setup.probe()
+    assert h.language == "unknown" and h.items["wechat"] == "4.2.1"
+
+
 def test_windows_primary_language(machine, monkeypatch):
     number = 0x7804
     windows_api(monkeypatch, lambda: number)
@@ -534,20 +577,27 @@ def test_mac_unquoted_language(machine):
 
 
 @pytest.mark.parametrize(
-    ("model", "cpu", "group"),
+    ("model", "arch", "cpu", "group"),
     [
-        (" Apple M5\n", "arm64", "ready"),
-        ("Apple M4", "arm64", "unsupported"),
-        ("Apple M4 Pro", "arm64", "unsupported"),
-        ("Apple M4 Max", "arm64", "unsupported"),
-        ("Apple M4 Ultra", "arm64", "unsupported"),
-        ("Apple M50", "arm64", "unsupported"),
-        ("Intel(R) Core", "x64", "unsupported"),
-        (subprocess.TimeoutExpired("x", 2), "arm64", "needs"),
-        (PRIVATE, "arm64", "needs"),
+        (" Apple M5\n", "x86_64", "arm64", "ready"),
+        ("Apple M4", "x86_64", "arm64", "unsupported"),
+        ("Apple M4 Pro", "x86_64", "arm64", "unsupported"),
+        ("Apple M4 Max", "x86_64", "arm64", "unsupported"),
+        ("Apple M4 Ultra", "x86_64", "arm64", "unsupported"),
+        ("Apple M5 Pro", "arm64", "arm64", "unsupported"),
+        ("Apple M5 Plus", "arm64", "arm64", "unsupported"),
+        ("Apple M50", "x86_64", "arm64", "unsupported"),
+        ("Apple A18 Pro", "arm64", "arm64", "unsupported"),
+        ("Apple A18 Pro", "x86_64", "arm64", "unsupported"),
+        ("Apple A19", "arm64", "arm64", "unsupported"),
+        ("Apple processor", "arm64", "arm64", "needs"),
+        ("  ", "arm64", "arm64", "needs"),
+        ("Intel(R) Core", "x86_64", "x64", "unsupported"),
+        (subprocess.TimeoutExpired("x", 2), "arm64", "arm64", "needs"),
+        (PRIVATE, "arm64", "arm64", "needs"),
     ],
 )
-def test_mac(machine, monkeypatch, model, cpu, group):
+def test_mac(machine, monkeypatch, model, arch, cpu, group):
     machine.update(
         {
             "defaults read -g AppleLanguages": '(\n "zh-Hans-CN",\n "en-US"\n)',
@@ -556,13 +606,15 @@ def test_mac(machine, monkeypatch, model, cpu, group):
     )
     monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setattr(setup.platform, "mac_ver", lambda: ("26.4.1", (), PRIVATE))
-    if group == "needs":
-        monkeypatch.setattr(os, "uname", lambda: SimpleNamespace(machine="arm64"))
+    monkeypatch.setattr(os, "uname", lambda: SimpleNamespace(machine=arch))
     with monkeypatch.context() as patch:
         mac_info(patch, "4.2.1")
         h = setup.probe()
     assert (h.release, h.language, h.cpu) == ("26.4.1", "zh-Hans-CN", cpu)
-    assert setup.assess(h, 6, setup.EN)[0] == group
+    result, reasons = setup.assess(h, 6, setup.EN)
+    assert result == group
+    if group == "unsupported":
+        assert reasons == [WRONG_MODEL[1]]
 
 
 @pytest.mark.parametrize(
@@ -622,7 +674,7 @@ def test_language_failure(machine, monkeypatch, capsys, failure):
     assert main(["setup"]) == (1 if system == "windows" else 0)
     out, err = capsys.readouterr()
     assert calls == (["win"] if system == "windows" else [])
-    assert "UI language unknown\n" + FALLBACK[1] in out
+    assert "UI language unknown\n" + FALLBACK in out
     assert "8080 busy" in out and NAMES[5][1] in out and CHOOSE[1] in out
     assert not err and "secret-host" not in out
 
@@ -654,6 +706,8 @@ def test_missing_and_late(machine, monkeypatch):
         ("en", "zh", "界面语言"),
         ("zh", "en", "UI language"),
         ("C", "", "UI language"),
+        ("C", "zh", "界面语言"),
+        ("C", "en", "UI language"),
         ("fr", "", "UI language"),
         ("new", "", "UI language"),
         ("or", "zh", "界面语言"),
@@ -663,7 +717,8 @@ def test_missing_and_late(machine, monkeypatch):
 )
 def test_report(machine, monkeypatch, capsys, language, option, heading):
     monkeypatch.setenv("LANGUAGE", language)
-    assert main(["setup", "--check", *(["--lang", option] if option else [])]) == 0
+    args = ["setup", "--check", *(["--lang", option] if option else [])]
+    assert main(args) == 0
     out, err = capsys.readouterr()
     assert not err and heading in out and "6.9.4" in out
     assert "wx-dlh setup" not in out
@@ -673,7 +728,13 @@ def test_report(machine, monkeypatch, capsys, language, option, heading):
     if language != "C":
         assert out.splitlines()[0].endswith(f"{heading} {language}")
     else:
-        assert FALLBACK[1] in out
+        expected = localized(UNKNOWN_LANGUAGE, option) if option else FALLBACK
+        assert out.splitlines()[1] == expected
+        with monkeypatch.context() as patch:
+            fake_ports(patch, {8899: 0, 8080: errno.EADDRINUSE})
+            patch.setattr(sys, "stdout", None)
+            assert main(args) == 0
+        assert capsys.readouterr() == ("", out)
 
 
 PROJECT = "https://github.com/amyteq/at_wxclip"
@@ -754,7 +815,8 @@ LINUX_DOCKER = (
     "Ready, but not verified with real WeChat on Linux",
 )
 UNTESTED = ("可以用，但这款 CPU 未验证", "Ready, but this CPU is unverified")
-FALLBACK = ("无法判断界面语言，默认回退英文。", "UI language unknown. Defaulting to English.")
+UNKNOWN_LANGUAGE = ("无法判断界面语言。", "UI language unknown.")
+FALLBACK = "UI language unknown. Defaulting to English."
 CHOOSE = ("请选择一项 (1–6) ", "Choose one setup (1–6) ")
 AGAIN = ("请在终端重跑 wx-dlh setup", "Rerun in a terminal wx-dlh setup")
 
@@ -859,7 +921,7 @@ def check_cases():
                 "系统 未知 · 版本 未知 · CPU 未知 · 界面语言 未知",
                 "System unknown · version unknown · CPU unknown · UI language unknown",
             ),
-            FALLBACK,
+            UNKNOWN_LANGUAGE,
             (
                 "Python 未知 · uv 未知 · Docker CLI 未知 · Compose v2 未知 · 微信 未知 · "
                 "8899 未知 · 8080 未知",
@@ -1219,6 +1281,7 @@ def terminal(monkeypatch, capsys):
         ("7", 2),
         (EOFError(), 1),
         (OSError(PRIVATE), 1),
+        (RuntimeError("input(): lost sys.stderr"), 1),
         (ValueError(PRIVATE), 1),
         (KeyboardInterrupt(), 130),
     ],
@@ -1421,12 +1484,12 @@ LINUX_PROXY = [
         PROXY,
     ),
 ]
+CAPTURE_WARNING = (
+    "设置会一直生效。capture 存下第一个视频后会自动停止。wx-dlh 没有运行时，微信打不开视频号。",
+    "The settings stay in effect. capture stops automatically after saving the first "
+    "video. When wx-dlh is not running, WeChat cannot open Channels.",
+)
 LINUX_OFF = [
-    (
-        "设置会一直生效。capture 存下第一个视频后会自动停止。wx-dlh 没有运行时，微信打不开视频号。",
-        "The settings stay in effect. capture stops automatically after saving the first "
-        "video. When wx-dlh is not running, WeChat cannot open Channels.",
-    ),
     (
         "恢复直连会清除这个微信的全部用户级 Flatpak 设置，包括你自己加的。",
         "Restoring direct access clears all user-level Flatpak settings for this WeChat "
@@ -1761,7 +1824,7 @@ def stop_cases():
         LINUX_START,
         OPTIONAL_STORE,
         [SYSTEM_CA, OR, LOCAL_CA + " --system"],
-        [START, ".venv/bin/python -m wx_dlh capture", *linux, *LINUX_OFF],
+        [START, ".venv/bin/python -m wx_dlh capture", *linux, CAPTURE_WARNING, *LINUX_OFF],
     )
     compose = [*CHECKOUT, *DOCKER_START, COMPOSE_CHECK]
     yield from ca_cases(
@@ -1802,6 +1865,11 @@ def stop_cases():
                 "scripts/trust-ca.sh",
                 *linux,
                 *down,
+                (
+                    "设置会一直生效。wx-dlh 没有运行时，微信打不开视频号。",
+                    "The settings stay in effect. When wx-dlh is not running, "
+                    "WeChat cannot open Channels.",
+                ),
                 *LINUX_OFF,
             ],
             0,
@@ -2832,8 +2900,7 @@ def test_bootstrap_conflict(tmp_path, bootstrap, kind):
 def test_unknown_system(machine, monkeypatch, capsys):
     monkeypatch.setattr(sys, "platform", "freebsd")
     monkeypatch.setattr(os, "uname", unexpected)
-    api = SimpleNamespace(GetUserDefaultUILanguage=unexpected)
-    monkeypatch.setattr(setup.ctypes, "windll", SimpleNamespace(kernel32=api), raising=False)
+    windows_language(monkeypatch, unexpected)
     assert main(["setup", "--check"]) == 0
     out, err = capsys.readouterr()
     assert out.count(f"[{UNSUPPORTED[1]}]") == 6
