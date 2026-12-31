@@ -32,8 +32,8 @@ owner 在 [#24 的 review](https://github.com/amyteq/at_wxclip/pull/24#discussio
 2. **公开前过一遍 git 历史**：公开的是整个历史，不只是当前文件。确认没有误提交过 token、`.env`、CA 私钥、抓到的媒体或流量（`AGENTS.md` 禁止提交的那几类），例如跑一次 [gitleaks](https://github.com/gitleaks/gitleaks) 的 `gitleaks git`。
 3. **改成公开**：GitHub 仓库 → Settings → General → Danger Zone → Change repository visibility。
 4. **开 donation**：先选平台，再在两处挂上链接。
-   - 平台还没定。GitHub Sponsors 要先用个人账号申请开通、填好收款信息；也可以用 Ko-fi、Buy Me a Coffee、Liberapay，或者任意一个收款页面的 URL。
-   - `.github/FUNDING.yml`：仓库页面上就会出现 Sponsor 按钮。格式见 [GitHub 文档](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/displaying-a-sponsor-button-in-your-repository)，例如 `github: [harrysun2006]`，或 `custom: ["<收款页 URL>"]`。
+   - 2026-12-31 起先用 GitHub Sponsors，收款方是 `amyteq` 组织，资料还没有开通。开通前赞助按钮没有作用。也可以改用 Ko-fi、Buy Me a Coffee、Liberapay，或者任意一个收款页面的 URL。
+   - `.github/FUNDING.yml`：仓库页面上就会出现 Sponsor 按钮。格式见 [GitHub 文档](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/displaying-a-sponsor-button-in-your-repository)，现在是 `github: [amyteq]`，也可以写 `custom: ["<收款页 URL>"]`。
    - `pyproject.toml` 的 `[project.urls]` 加一行 `Funding = "<同一个 URL>"`，PyPI 页面左栏会显示它。改了 `pyproject.toml` 就要发新版本才会生效，所以最好在发 `1.0.0` 之前加好。
 5. **做下一节的「一次性准备」**，然后按「每次发版」发 `1.0.0`。
 
@@ -49,7 +49,7 @@ owner 在 [#24 的 review](https://github.com/amyteq/at_wxclip/pull/24#discussio
 | `license`、`license-files`、`authors` | MIT 许可证（`LICENSE` 进 wheel 和 sdist）和作者，见上面第 2、3 条 |
 | `readme`、`keywords`、`classifiers`、`[project.urls]` | PyPI 页面上的内容。`classifiers` 只列实测过的 Linux、原生 Windows 和 Python 3.11 / 3.12。macOS 验证通过（#11）后再加。开 donation 时在 `[project.urls]` 加 `Funding` |
 
-**pip 装上的只有 `wx_dlh` 包本身，`scripts/` 不在 wheel 里。** 信任 CA 是 `wx-dlh ca --install`，包里就有；`trust-ca.sh` 是它的 shell 版，留给没装 wx-dlh 的机器（例如 Docker 的宿主机；那台机器要有 openssl，子命令不用）。pip 用户还要从仓库拿的只剩 Linux 上带代理启动 WeChat 那一套（`run-wechat-proxied.sh` 和它编译的 preload shim），README 里写明了。
+**pip 装上的只有 `wx_dlh` 包本身，`scripts/` 不在 wheel 里。** 信任 CA 是 `wx-dlh ca --install`，包里就有；`trust-ca.sh` 是它的 shell 版，留给没装 wx-dlh 的机器（例如 Docker 的宿主机；那台机器要有 openssl，子命令不用）。pip 用户还要从仓库拿的只剩 Linux 上带代理启动 WeChat 那一套（`run-wechat-proxied.sh` 和它编译的 preload shim），[Linux 指南](install/linux.md)因此从仓库安装。
 
 ## 一次性准备
 
