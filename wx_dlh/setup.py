@@ -413,17 +413,29 @@ def read(probe, *args, default=UNKNOWN):
         ValueError,
         TypeError,
         AttributeError,
+        LookupError,
+        ExpatError,
         ImportError,
         subprocess.SubprocessError,
-        trust.TrustError,
+        RuntimeError,
     ):
         return default
     return value if time.monotonic() - start <= BUDGET else default
 
 
+def run_query(argv):
+    return trust.run_default(
+        argv,
+        stdin=subprocess.DEVNULL,
+        timeout=BUDGET,
+        env={**os.environ, "LC_ALL": "C"},
+        errors="replace",
+    )
+
+
 def query(*argv):
-    result = trust.run_default(list(argv), stdin=subprocess.DEVNULL, timeout=BUDGET)
-    if result.returncode:
+    result = run_query(list(argv))
+    if result.returncode or "\ufffd" in result.stdout or "\ufffd" in result.stderr:
         raise ValueError
     return result.stdout.strip()
 
@@ -641,7 +653,7 @@ def wechat(system):
             with Path("/Applications/WeChat.app/Contents/Info.plist").open("rb") as stream:
                 try:
                     info = plistlib.load(stream)
-                except (ValueError, ExpatError):
+                except (ValueError, ExpatError, LookupError, AttributeError, TypeError):
                     return FOUND
         except FileNotFoundError:
             return MISSING
@@ -877,14 +889,18 @@ def local_pair(system, docker):
 
 def store_query(argv, *, timeout=None):
     try:
-        result = trust.run_default(argv, timeout=BUDGET, stdin=subprocess.DEVNULL)
+        result = run_query(argv)
     except (OSError, subprocess.SubprocessError):
         # Trust._ask otherwise converts this to an empty answer, allowing a
         # fallback login keychain that we were unable to verify.
         raise trust.TrustError("store unavailable") from None
-    if argv[1] == "login-keychain" and (result.returncode or not result.stdout.strip().strip('"')):
+    if argv[1] == "login-keychain" and (
+        result.returncode or "\ufffd" in result.stdout or not result.stdout.strip().strip('"')
+    ):
         # Trust's fallback path is useful for manual installs but cannot prove absence.
         raise trust.TrustError("login keychain")
+    if re.search(r"sha-?1\b.*:.*\ufffd", result.stdout, re.I):
+        raise trust.TrustError("unreadable fingerprint")
     return result
 
 
@@ -1086,7 +1102,7 @@ def verify_ca(system, docker, t, progress):
             return False
         progress.pending, progress.uncertain = (), changes
         try:
-            result = trust.run_default(INSTALL_CA, stdin=subprocess.DEVNULL)
+            result = trust.run_default(INSTALL_CA, stdin=subprocess.DEVNULL, errors="replace")
         except OSError as error:
             record(*before)
             if isinstance(error, FileNotFoundError):

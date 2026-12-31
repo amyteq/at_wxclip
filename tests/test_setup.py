@@ -85,9 +85,9 @@ def host(system="linux", cpu="x64", release="unknown", *, model="m5", windows11=
     )
     tools.update(
         python="3.11.0",
-        uv="0.8.1",
-        docker="28.0",
-        compose="2.0",
+        uv="0.13.14",
+        docker="29.10.1",
+        compose="2.34.1",
         bash="5.1",
         wechat="found",
         **{"8899": "free", "8080": "free"},
@@ -116,6 +116,7 @@ def test_languages():
         ("zh-HK", "zh-HK"),
         ("zh_Hans_SG@foo", "zh-Hans-SG"),
         ("zh-MO", "zh-MO"),
+        (" es_419 ", "es-419"),
         ("en_US", "en-US"),
         ("ja", "ja"),
         ("C.UTF-8", "unknown"),
@@ -139,7 +140,10 @@ def test_language(monkeypatch, raw, expected):
         ("x64", "x64"),
         ("aarch64", "arm64"),
         ("ARM64", "arm64"),
+        ("x86", "other"),
         ("i686", "other"),
+        ("arm", "other"),
+        ("armv7", "other"),
         ("armv7l", "other"),
         ("x86_32", "other"),
         ("", "unknown"),
@@ -254,6 +258,7 @@ def fake_ports(monkeypatch, errors):
     [
         (":0", stat.S_IFSOCK, "found"),
         (":12.0", stat.S_IFSOCK, "found"),
+        (":000012", stat.S_IFSOCK, "found"),
         (":90", 0, "missing"),
         ("remote:0", 0, "missing"),
         (":0.1", 0, "missing"),
@@ -276,20 +281,36 @@ MAC_INFO = Path("/Applications/WeChat.app/Contents/Info.plist")
 FLATPAK = "flatpak list --app --columns=application,version"
 
 
-def fake_commands(monkeypatch, commands):
+def fake_commands(monkeypatch, commands, stderr=PRIVATE, environments=None):
     calls = []
 
-    def run(argv, *, timeout, stdin):
+    def run(argv, *, timeout, stdin, env=None, errors="strict"):
         assert timeout == 2 and stdin == subprocess.DEVNULL
         key = tuple(argv) if tuple(argv) in commands else " ".join(argv)
         if isinstance(key, str):
             assert argv == key.split()
         calls.append(key)
         value = commands[key]
+        child = os.environ if env is None else env
+        if environments is not None:
+            environments.append((child.get("LC_ALL"), child.get("WX_DLH_PROXY_PORT")))
+        if (
+            key == "bash --version"
+            and child.get("LC_ALL") != "C"
+            and any(
+                child.get(k, "").startswith("zh")
+                for k in ("LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG")
+            )
+        ):
+            value = "GNU bash，版本 5.3.20(1)-release (x86_64-pc-linux-gnu)"
         if isinstance(value, BaseException):
             raise value
         code, text = value if isinstance(value, tuple) else (0, value)
-        return subprocess.CompletedProcess(argv, code, text, PRIVATE)
+        if isinstance(text, bytes):
+            assert errors == "replace"
+            text = text.decode(errors=errors)
+        error = stderr.decode(errors=errors) if isinstance(stderr, bytes) else stderr
+        return subprocess.CompletedProcess(argv, code, text, error)
 
     monkeypatch.setattr(trust, "run_default", run)
     return calls
@@ -298,10 +319,10 @@ def fake_commands(monkeypatch, commands):
 @pytest.fixture
 def machine(monkeypatch):
     commands = {
-        "uv --version": "uv 0.8.6 " + PRIVATE,
-        "docker --version": "Docker version 29.1.0, build " + PRIVATE,
+        "uv --version": "uv 0.13.14 (4cfccfead 2026-12-10 x86_64-unknown-linux-gnu)",
+        "docker --version": "Docker version 29.10.1, build c48360f51c",
         "docker compose version --short": "v2.34.1-desktop.1",
-        "bash --version": "GNU bash, version 5.1.0(1)-release",
+        "bash --version": "GNU bash, version 5.3.20(1)-release (x86_64-pc-linux-gnu)",
         FLATPAK: "other\t" + PRIVATE + "\n\ncom.tencent.WeChat\t4.0.1.11",
     }
     fake_commands(monkeypatch, commands)
@@ -478,11 +499,29 @@ def test_windows_missing_sources(machine, monkeypatch, number, language):
     assert h.cpu == h.items["wechat"] == "unknown"
 
 
+def test_windows_primary_language(machine, monkeypatch):
+    number = 0x7804
+    windows_api(monkeypatch, lambda: number)
+    monkeypatch.setattr(setup.locale, "windows_locale", {number: "ZH_cn"})
+    assert setup.ui_language("windows") == "zh-CN"
+    for bit in range(10):
+        number = 0x7804 ^ (1 << bit)
+        assert setup.ui_language("windows") == "unknown"
+
+
+def test_mac_unquoted_language(machine):
+    machine["defaults read -g AppleLanguages"] = '(\n    en,\n    "zh-Hans"\n)'
+    assert setup.ui_language("macos") == "en"
+
+
 @pytest.mark.parametrize(
     ("model", "cpu", "group"),
     [
         (" Apple M5\n", "arm64", "ready"),
         ("Apple M4", "arm64", "unsupported"),
+        ("Apple M4 Pro", "arm64", "unsupported"),
+        ("Apple M4 Max", "arm64", "unsupported"),
+        ("Apple M4 Ultra", "arm64", "unsupported"),
         ("Apple M50", "arm64", "unsupported"),
         ("Intel(R) Core", "x64", "unsupported"),
         (subprocess.TimeoutExpired("x", 2), "arm64", "needs"),
@@ -512,7 +551,7 @@ def test_mac(machine, monkeypatch, model, cpu, group):
     [
         (2, PRIVATE),
         "xx 9.8.7",
-        b"uv 9.8.7",
+        b"uv 9.8.7 \xff",
         PRIVATE,
         PermissionError(PRIVATE),
         subprocess.TimeoutExpired("uv", 2),
@@ -522,9 +561,16 @@ def test_mac(machine, monkeypatch, model, cpu, group):
 def test_probe_failures(machine, bad):
     machine["uv --version"] = bad
     h = setup.probe()
-    assert h.items["uv"] == "unknown" and h.items["docker"] == "29.1.0"
-    assert h.items["compose"] == "2.34.1" and h.items["bash"] == "5.1.0"
+    assert h.items["uv"] == "unknown" and h.items["docker"] == "29.10.1"
+    assert h.items["compose"] == "2.34.1" and h.items["bash"] == "5.3.20"
     assert h.items["wechat"] == "4.0.1" and h.cpu == "x64"
+
+
+def test_unreadable_diagnostic(machine, monkeypatch, capsys):
+    fake_commands(monkeypatch, machine, stderr=b"private \xff")
+    assert main(["setup", "--check", "--lang", "en"]) == 0
+    out, err = capsys.readouterr()
+    assert not err and "uv unknown" in out and "private \ufffd" not in out
 
 
 @pytest.mark.parametrize(
@@ -578,9 +624,11 @@ def test_missing_and_late(machine, monkeypatch):
     for key in ("uv", "docker", "compose", "bash", "flatpak"):
         assert h.items[key] == "missing"
     assert h.items["wechat"] == "unknown"
-    times = iter([0, 2.01])
+    assert h.items["desktop"] == h.items["runtime"] == "missing"
+    times = iter([0, 2, 0, 2.01])
     with monkeypatch.context() as patch:
         patch.setattr(setup.time, "monotonic", lambda: next(times))
+        assert setup.read(lambda: "found") == "found"
         assert setup.read(lambda: "found") == "unknown"
 
 
@@ -602,7 +650,7 @@ def test_report(machine, monkeypatch, capsys, language, option, heading):
     assert "wx-dlh setup" not in out
     assert re.findall(r"^(\d)\.", out, re.M) == list("123456")
     assert all(s not in out for s in ("secret", "/home", "192.168", "SERIAL", "127.0.", "4.0.1.11"))
-    assert all(s in out for s in ("x64", "8899", "8080", "Python", "Docker CLI", "0.8.6"))
+    assert all(s in out for s in ("x64", "8899", "8080", "Python", "Docker CLI", "0.13.14"))
     assert language in out if language != "C" else FALLBACK[1] in out
 
 
@@ -732,7 +780,7 @@ def check_cases():
 
     def tools(app):
         return join_text(
-            "Python 3.11.0 · uv 0.8.1 · Docker CLI 28.0 · Compose v2 2.0 ·",
+            "Python 3.11.0 · uv 0.13.14 · Docker CLI 29.10.1 · Compose v2 2.34.1 ·",
             app,
             ("· 8899 空闲 · 8080 空闲", "· 8899 free · 8080 free"),
         )
@@ -755,6 +803,7 @@ def check_cases():
         ("私有可写运行目录 (0700) 缺失", "private writable runtime directory (0700) missing"),
     )
     for case, gateway in (
+        ("LANGUAGE", ready),
         ("LANG", ready),
         ("LC_MESSAGES", ready),
         ("LC_ALL", ready),
@@ -985,6 +1034,8 @@ def linux_session(patch, case, language):
     for key in ("LC_ALL", "LC_MESSAGES"):
         patch.delenv(key, raising=False)
     patch.setenv("LANG", language + ".UTF-8")
+    if case == "LANGUAGE":
+        patch.setenv("LANGUAGE", language)
     if case in ("LC_ALL", "LC_MESSAGES"):
         patch.setenv("LANG", "de_DE")
         patch.setenv("LC_MESSAGES", "fr_FR")
@@ -1037,13 +1088,6 @@ def check_machine(machine, patch, case, lang):
         patch.setattr(socket, "socket", unexpected)
         return
     fake_ports(patch, {8899: 0, 8080: 0})
-    machine.update(
-        {
-            "uv --version": "uv 0.8.1",
-            "docker --version": "Docker version 28.0",
-            "docker compose version --short": "v2.0",
-        }
-    )
     if case == "windows":
         windows_api(patch, lambda: 0x804 if lang == "zh" else 0x409)
         if lang == "zh":
@@ -1068,11 +1112,14 @@ def check_machine(machine, patch, case, lang):
 @pytest.mark.parametrize("lang", ["zh", "en"])
 @pytest.mark.parametrize("h,header,groups", list(check_cases()))
 def test_check_screen(machine, monkeypatch, capsys, h, header, groups, lang):
+    environments = []
     if isinstance(h, str):
         with monkeypatch.context() as patch:
             check_machine(machine, patch, h, lang)
-            calls = fake_commands(patch, machine)
+            calls = fake_commands(patch, machine, environments=environments)
+            locale = os.environ.get("LC_ALL")
             assert main(["setup", "--check"]) == 0
+            assert os.environ.get("LC_ALL") == locale
             assert sorted(calls) == sorted(machine)
     else:
         monkeypatch.setattr(setup, "probe", lambda: h)
@@ -1080,6 +1127,7 @@ def test_check_screen(machine, monkeypatch, capsys, h, header, groups, lang):
     out, err = capsys.readouterr()
     assert not err
     assert_screen(out, lang, check_screen(header, groups))
+    assert all(env == ("C", "secret-host") for env in environments)
 
 
 @pytest.mark.parametrize("side", ["stdin", "stdout", "exception", "gone"])
@@ -1135,6 +1183,7 @@ def terminal(monkeypatch, capsys):
     ("answer", "status"),
     [
         ("", 1),
+        ("  ", 1),
         ("0", 2),
         ("01", 2),
         ("2; run", 2),
@@ -1506,7 +1555,7 @@ def ca_cases(system, number, target, later, prior, intro, effect, command, finis
         pair = () if first == new else (PAIR,)
         changes = (CREATE, target) if first == new else (target,)
         offer = [CREATE if first == new else EXISTING, effect, *command]
-        refusals = ("no", "", "ok", EOFError(), KeyboardInterrupt())
+        refusals = ("no", "", "ok", "ye", "yep", "yes please", EOFError(), KeyboardInterrupt())
         if number == 1:
             fallback = [MAC_CA, OR, LOCAL_CA]
             yield stop(
@@ -1816,7 +1865,8 @@ def test_stop_lists(
             raise state
         return state
 
-    def run(argv, *, stdin):
+    def run(argv, *, stdin, errors):
+        assert errors == "replace"
         assert number == 1 and argv == ["wx-dlh", "ca", "--install"]
         assert stdin == subprocess.DEVNULL and not writes and states == reads[2:]
         writes.append(argv)
@@ -1840,7 +1890,8 @@ def test_stop_lists(
 def test_mac_rerun(terminal, monkeypatch):
     writes = []
 
-    def run(argv, *, stdin):
+    def run(argv, *, stdin, errors):
+        assert errors == "replace"
         writes.append(argv)
         return subprocess.CompletedProcess(argv, 0, PRIVATE, PRIVATE)
 
@@ -1977,7 +2028,7 @@ def test_untrusted_source(files, monkeypatch, kind):
 @pytest.mark.parametrize("docker", [False, True])
 @pytest.mark.parametrize("system", ["macos", "windows", "linux"])
 @pytest.mark.parametrize("state", ["match", "missing", "mismatch", "unknown"])
-def test_store_read_only(files, anchors, certificates, monkeypatch, system, docker, state):
+def test_store_read_only(files, anchors, certificates, monkeypatch, capsys, system, docker, state):
     cert = ca.cert_path(files)
     fingerprint = ca.fingerprint(cert)
     assert fingerprint
@@ -1993,17 +2044,20 @@ def test_store_read_only(files, anchors, certificates, monkeypatch, system, dock
             name = "certutil -store Root mitmproxy"
             commands = {}
             tool = "certutil"
+            found = f"Cert Hash(sha1): {sha.lower()}"
         else:
             absent = (trust.MACOS_NOT_FOUND, "")
-            lookup = "security find-certificate -a -Z login"
-            name = "security find-certificate -Z -c mitmproxy login"
-            commands = {"security login-keychain": '"login"'}
+            login = "/Users/name/Library/Keychains/login.keychain-db"
+            lookup = f"security find-certificate -a -Z {login}"
+            name = f"security find-certificate -Z -c mitmproxy {login}"
+            commands = {"security login-keychain": f'    "{login}"\n'}
             tool = "security"
+            found = f"SHA-256 hash: {fingerprint.replace(':', '')}\nSHA-1 hash: {sha}"
         monkeypatch.setattr(shutil, "which", lambda k: {tool: k}[k])
         commands[lookup] = {
             "missing": absent,
             "unknown": (1, PRIVATE),
-            "match": f"SHA-1 hash: {sha}",
+            "match": found,
             "mismatch": absent,
         }[state]
         if state in ("missing", "mismatch"):
@@ -2014,6 +2068,7 @@ def test_store_read_only(files, anchors, certificates, monkeypatch, system, dock
         if state == "unknown":
             fingerprint = ""
     assert setup.certificate(system, docker) == (state, fingerprint)
+    assert capsys.readouterr() == ("", "")
     if system != "linux":
         assert calls == list(commands)
 
@@ -2579,11 +2634,28 @@ def test_store_name_conflict(files, monkeypatch, system, with_pair, result, stat
         assert calls == list(commands)
 
 
+def test_windows_missing_requires_exact_status(monkeypatch):
+    command = "certutil -store Root mitmproxy"
+    commands = {}
+    fake_commands(monkeypatch, commands)
+    for status in (trust.NTE_NOT_FOUND, trust.CRYPT_E_NOT_FOUND):
+        commands[command] = (status - (1 << 32), "")
+        assert setup.check_name("windows") == "missing"
+        for bit in range(32):
+            commands[command] = (status ^ (1 << bit), "")
+            assert setup.check_name("windows") == "unknown"
+
+
 @pytest.mark.parametrize("docker", [True, False])
 @pytest.mark.parametrize(
     "output,code,state",
     [
         ("Cert Hash(sha1): {other}", 0, "mismatch"),
+        ("SHA-1: {other}", 0, "mismatch"),
+        ("\xff (SHA-1): {sha}", 0, "match"),
+        ("\xff (SHA-1): {lower}", 0, "mismatch"),
+        ("Cert Hash(sha1): \xff{sha}", 0, "unknown"),
+        ("SHA-1: {sha}\xff", 0, "unknown"),
         ("SHA-1: {other}", 1, "unknown"),
         ("Serial: {other}\nSHA-1: unfinished", 0, "match"),
     ],
@@ -2593,9 +2665,11 @@ def test_windows_store_hash(files, monkeypatch, docker, output, code, state):
     monkeypatch.setattr(shutil, "which", lambda k: {"certutil": k}[k])
     sha = ca.fingerprint(cert, "sha1", sep="")
     other = ca.digest(b"wrong", "sha1")
-    result = (code, output.format(other=other))
+    text = output.format(other=other, lower=other.lower(), sha=sha.lower())
+    result = (code, text.encode("latin-1"))
     fake_commands(monkeypatch, {f"certutil -store Root {sha}": result})
-    assert setup.certificate("windows", docker) == (state, "" if code else ca.fingerprint(cert))
+    fingerprint = "" if state == "unknown" else ca.fingerprint(cert)
+    assert setup.certificate("windows", docker) == (state, fingerprint)
 
 
 @pytest.mark.parametrize("lang", ["zh", "en"])
@@ -2632,6 +2706,9 @@ def test_missing_output_is_check_only(machine, monkeypatch, capsys, lang, output
         b"<?xml version='1.0'?><plist>",
         b"invalid",
         b"<?xml version='1.0'?><plist><integer>bad</integer></plist>",
+        b"<plist><key>a</key></plist>",
+        b"<plist><date>bad</date></plist>",
+        b"<plist><date>2024Z</date></plist>",
         plistlib.dumps([]),
     ],
 )
@@ -2643,6 +2720,19 @@ def test_invalid_mac_plist_still_found(monkeypatch, data):
     with monkeypatch.context() as p:
         p.setattr(Path, "open", broken)
         assert setup.read(setup.wechat, "macos") == "found"
+
+
+@pytest.mark.parametrize(
+    "data", [b"<plist><dict/></plist>", b"<plist><array/></plist>", b"<plist>"]
+)
+def test_invalid_mac_system_plist(machine, monkeypatch, capsys, data):
+    with monkeypatch.context() as patch:
+        check_machine(machine, patch, "mac-m5", "en")
+        patch.setattr(setup.platform, "mac_ver", lambda: (plistlib.loads(data)["ProductVersion"],))
+        assert main(["setup", "--check"]) == 0
+    out, err = capsys.readouterr()
+    assert not err and "System macOS · version unknown" in out
+    assert "WeChat (standard location) 4.1.15" in out
 
 
 @pytest.mark.parametrize("bad", ["relative", "/home/test/.var/app/com.tencent.WeChat/data"])
@@ -2705,45 +2795,58 @@ def test_cannot_use_another_container_ca(files, monkeypatch, system):
 
 
 @pytest.mark.parametrize(
-    "problem",
+    "target,problem",
     [
-        "root",
-        "dir owner",
-        "file owner",
-        "dir mode",
-        "file mode",
-        "no write",
-        "config",
-        "parent",
-    ],
+        (target, problem)
+        for target in ("config", "parent", "ca", "cert", "key")
+        for problem in ("owner", "group write", "other write")
+    ]
+    + [(target, "no write") for target in ("config", "parent", "ca")]
+    + [("ca", "root")],
 )
-def test_mac_permissions(files, monkeypatch, problem):
+def test_mac_permissions(files, monkeypatch, target, problem):
     if problem == "root":
         monkeypatch.setattr(os, "geteuid", lambda: 0)
     owned = Path.lstat
-    target = ca.cert_path(files) if problem.startswith("file") else files
-    blocked = {"no write": files, "config": files.parent.parent, "parent": files.parent}
+    blocked = {
+        "config": files.parent.parent,
+        "parent": files.parent,
+        "ca": files,
+        "cert": ca.cert_path(files),
+        "key": ca.key_path(files),
+    }[target]
 
     def metadata(path):
         info = owned(path)
         if problem == "root":
             info.st_uid = 0
-        if path == target:
-            if problem.endswith("owner"):
+        if path == blocked:
+            if problem == "owner":
                 info.st_uid += 1
-            if problem.endswith("mode"):
+            if problem == "group write":
+                info.st_mode |= 0o020
+            if problem == "other write":
                 info.st_mode |= 0o002
         return info
 
     def access(path, mode):
         assert mode == os.W_OK | os.X_OK
-        return path != blocked.get(problem)
+        return problem != "no write" or path != blocked
 
     monkeypatch.setattr(Path, "lstat", metadata)
     monkeypatch.setattr(os, "access", access)
     with pytest.raises(trust.TrustError):
         setup.local_pair("macos", False)
     assert setup.certificate("macos", False) == ("unknown", "")
+
+
+def test_unavailable_home(files, monkeypatch, capsys):
+    def missing():
+        raise RuntimeError(PRIVATE)
+
+    monkeypatch.setattr(Path, "home", missing)
+    assert setup.certificate("macos", False) == ("unknown", "")
+    assert capsys.readouterr() == ("", "")
 
 
 def test_non_mac_pair_needs_no_mac_permissions(files, monkeypatch):
@@ -2775,18 +2878,24 @@ def test_mac_accepts_unrelated_dotenv_and_read_only_public_access(files, monkeyp
     [
         (1, "login"),
         (0, ' ""\n'),
+        b'    "/Users/\xff/login.keychain-db"\n',
         PermissionError(PRIVATE),
         subprocess.TimeoutExpired("security", 2),
     ],
 )
-def test_login_keychain_required(files, monkeypatch, result, with_pair):
+def test_login_keychain_required(files, monkeypatch, capsys, result, with_pair):
     if not with_pair:
         ca.cert_path(files).unlink()
         ca.key_path(files).unlink()
     monkeypatch.setattr(shutil, "which", lambda k: {"security": k}[k])
-    calls = fake_commands(monkeypatch, {"security login-keychain": result})
+    environments = []
+    calls = fake_commands(
+        monkeypatch, {"security login-keychain": result}, environments=environments
+    )
     assert setup.certificate("macos", False) == ("unknown", "")
     assert calls == ["security login-keychain"]
+    assert environments == [("C", "secret-host")]
+    assert capsys.readouterr() == ("", "")
 
 
 @pytest.mark.parametrize("docker", [True, False])
@@ -2811,3 +2920,21 @@ def test_mac_trust_readback(files, monkeypatch, docker, login, found, state):
     calls = fake_commands(monkeypatch, commands)
     assert setup.certificate("macos", docker) == (state, ca.fingerprint(cert))
     assert calls == list(commands)
+
+
+@pytest.mark.parametrize("damaged", [True, False])
+def test_mac_store_encoding(files, monkeypatch, damaged):
+    cert = ca.cert_path(files)
+    sha = ca.fingerprint(cert, "sha1", sep="").encode()
+    monkeypatch.setattr(shutil, "which", lambda k: {"security": k}[k])
+    commands = {
+        "security login-keychain": '    "login"\n',
+        "security find-certificate -a -Z login": b"SHA-1 hash: "
+        + sha
+        + (b"\xff" if damaged else b"\n\xff"),
+    }
+    if not damaged:
+        commands[("security", "verify-cert", "-c", str(cert))] = ""
+    fake_commands(monkeypatch, commands)
+    expected = ("unknown", "") if damaged else ("match", ca.fingerprint(cert))
+    assert setup.certificate("macos", False) == expected
