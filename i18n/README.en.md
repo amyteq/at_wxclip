@@ -32,6 +32,24 @@ With the first five setups you have to play a video in WeChat before it can be c
 
 ## Quick start
 
+### Use the setup wizard
+
+If you already have wx-dlh, the first command checks this computer and lists the six setups. The second guides you through one choice in a terminal. Add `--lang zh` or `--lang en` to switch languages.
+
+```bash
+wx-dlh setup --check
+wx-dlh setup
+```
+
+If you do not have the command yet, download the script for your system to a file. Open it, read it and then run it from the directory where you saved it.
+
+- On macOS or Linux, download [install.sh](../scripts/install.sh) and run `bash ./install.sh`.
+- On Windows, download [install.ps1](../scripts/install.ps1) and run `.\install.ps1` in regular PowerShell. If your execution policy blocks it, follow the manual instructions.
+
+The script asks separately before installing missing tools (uv, Python 3.12 and wx-dlh from the main branch on GitHub), then opens the wizard. It locates commands for the current process only and leaves shell profiles unchanged. Only native macOS offers to run the certificate installation command after confirmation. Make all other changes and sign in yourself. The table shows past results for each setup. See [CLI usage](../docs/usage.md#安装向导) (Chinese) for check coverage and exit codes.
+
+### Manual installation
+
 This example is for macOS. For other systems, see the guides in the table above.
 
 ```bash

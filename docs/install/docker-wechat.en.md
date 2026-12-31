@@ -4,6 +4,8 @@
 
 The original WeChat for Linux, its display, the proxy and the dashboard run in four separate containers. The certificate is installed only inside a container, so the computer's certificate store is not changed. **This setup is experimental.** It suits people who know Docker and want WeChat isolated from the computer.
 
+If you have wx-dlh, you can run `wx-dlh setup --check` to check prerequisites and `wx-dlh setup` to choose this setup. The wizard leaves containers stopped. The manual steps below require no Python installation on the host.
+
 | Item | Details |
 |---|---|
 | System and architecture | Linux on amd64 only, with a local X desktop. Wayland-only sessions are untested |

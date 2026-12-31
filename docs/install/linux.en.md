@@ -4,6 +4,8 @@
 
 WeChat runs as a Flatpak and wx-dlh runs from a checkout of this repository. There are more steps than on macOS or Windows because the web component of WeChat for Linux ignores the system's certificates, so a small helper has to be compiled.
 
+If you have wx-dlh, you can run `wx-dlh setup --check` to check prerequisites and `wx-dlh setup` to choose this setup. In a checkout with the development environment ready, use `.venv/bin/python -m wx_dlh setup --check` and `.venv/bin/python -m wx_dlh setup`.
+
 | Item | Details |
 |---|---|
 | System and architecture | Linux on x64 with the Flatpak build of WeChat (`com.tencent.WeChat`). Other packages and architectures are untested |

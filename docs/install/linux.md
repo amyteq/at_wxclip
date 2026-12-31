@@ -4,6 +4,8 @@
 
 微信用 Flatpak 版，wx-dlh 从仓库运行。步骤比 macOS 和 Windows 多，因为 Linux 版微信的网页组件不认系统证书，要另外编译一个小组件。
 
+可选入口。已有 wx-dlh 时，运行 `wx-dlh setup --check` 查看条件，运行 `wx-dlh setup` 选择本方案。在已建好开发环境的仓库里，等价写法是 `.venv/bin/python -m wx_dlh setup --check` 和 `.venv/bin/python -m wx_dlh setup`。
+
 | 项目 | 说明 |
 |---|---|
 | 系统和架构 | Linux，x64，Flatpak 版微信（`com.tencent.WeChat`）。其他安装包和架构未测 |
