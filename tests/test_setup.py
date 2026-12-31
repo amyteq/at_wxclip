@@ -28,7 +28,7 @@ DETECT_OS = trust.detect_os
 
 
 def unexpected(*args, **kwargs):
-    pytest.fail(f"unexpected call {args!r}")
+    raise AssertionError(f"unexpected call {args!r}")
 
 
 @pytest.fixture(autouse=True)
@@ -237,7 +237,9 @@ def fake_ports(monkeypatch, errors):
 
         def bind(self, target):
             events.append(target)
-            assert target[0] == "127.0.0.1"
+            assert len(target) == 2 and target[0] == "127.0.0.1" and target[1] in errors, (
+                f"unexpected bind({target!r})"
+            )
             code = errors.pop(target[1])
             if code == "winerror":
                 error = OSError(PRIVATE)
@@ -287,6 +289,7 @@ def fake_commands(monkeypatch, commands, stderr=PRIVATE, environments=None):
     def run(argv, *, timeout, stdin, env=None, errors="strict"):
         assert timeout == 2 and stdin == subprocess.DEVNULL
         key = tuple(argv) if tuple(argv) in commands else " ".join(argv)
+        assert key in commands, f"unexpected command {key!r}"
         if isinstance(key, str):
             assert argv == key.split()
         calls.append(key)
@@ -316,6 +319,25 @@ def fake_commands(monkeypatch, commands, stderr=PRIVATE, environments=None):
     return calls
 
 
+def fake_which(monkeypatch, *names, missing=False):
+    tools = {
+        "darwin": "security openssl",
+        "win32": "certutil",
+        "linux": "make cc openssl certutil flatpak bash xauth mcookie setsid timeout sha256sum",
+        "freebsd": "",
+    }
+
+    def which(name):
+        allowed = names
+        if not allowed:
+            assert sys.platform in tools, f"unexpected shutil.which({name!r}) on {sys.platform}"
+            allowed = ("uv docker git " + tools[sys.platform]).split()
+        assert name in allowed, f"unexpected shutil.which({name!r})"
+        return None if missing else name
+
+    monkeypatch.setattr(shutil, "which", which)
+
+
 @pytest.fixture
 def machine(monkeypatch):
     commands = {
@@ -336,19 +358,7 @@ def machine(monkeypatch):
         return "6.9.4"
 
     monkeypatch.setattr(Path, "read_text", release)
-
-    tools = {
-        "darwin": "security openssl",
-        "win32": "certutil",
-        "linux": "make cc openssl certutil flatpak bash xauth mcookie setsid timeout sha256sum",
-        "freebsd": "",
-    }
-
-    def which(key):
-        assert key in ("uv docker git " + tools[sys.platform]).split()
-        return key
-
-    monkeypatch.setattr(shutil, "which", which)
+    fake_which(monkeypatch)
     monkeypatch.setattr(
         os,
         "uname",
@@ -377,14 +387,18 @@ def registry(monkeypatch, app, name="微信"):
         return nullcontext(root)
 
     def query_key(root, key):
-        assert key in ("DisplayName", "DisplayVersion")
+        roots = app if isinstance(app, dict) else (1, 2)
+        assert root in roots and key in ("DisplayName", "DisplayVersion"), (
+            f"unexpected QueryValueEx({root!r}, {key!r})"
+        )
         if isinstance(app, Exception):
             raise app
         if key == "DisplayName":
             return name, 1
         assert name in ("微信", "Weixin", "WeChat")
         if isinstance(app, dict):
-            return app[root], 7 if isinstance(app[root], list) else 1
+            value = app[root]
+            return value, 7 if isinstance(value, list) else 1
         if app is None:
             raise FileNotFoundError
         return app, 1
@@ -617,7 +631,7 @@ def test_missing_and_late(machine, monkeypatch):
         raise OSError(PRIVATE)
 
     monkeypatch.setattr(os, "uname", unavailable)
-    monkeypatch.setattr(shutil, "which", lambda k: None)
+    fake_which(monkeypatch, missing=True)
     machine.clear()
     h = setup.probe()
     assert h.release == h.cpu == "unknown"
@@ -1150,7 +1164,7 @@ def test_no_tty(machine, monkeypatch, capsys, side, lang):
 def terminal(monkeypatch, capsys):
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
     monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
-    monkeypatch.setattr(shutil, "which", lambda name: {"wx-dlh": name}[name])
+    fake_which(monkeypatch, "wx-dlh")
     monkeypatch.delenv("WX_DLH_BOOTSTRAP", raising=False)
 
     def session(h, *answers, lang="en"):
@@ -1860,6 +1874,7 @@ def test_stop_lists(
 
     def check(system, docker):
         assert system == h.system and docker == (number == 4)
+        assert states, f"unexpected certificate({system!r}, {docker!r})"
         state = states.pop(0)
         if isinstance(state, KeyboardInterrupt):
             raise state
@@ -1877,7 +1892,7 @@ def test_stop_lists(
     if bootstrapped:
         monkeypatch.setenv("WX_DLH_BOOTSTRAP", "1")
     if result == "not-found":
-        monkeypatch.setattr(shutil, "which", lambda name: None)
+        fake_which(monkeypatch, "wx-dlh", missing=True)
     if result not in (None, "not-found"):
         monkeypatch.setattr(trust, "run_default", run)
     monkeypatch.setattr(setup, "certificate", check)
@@ -1941,7 +1956,7 @@ def anchors(files, monkeypatch):
     directory = files.parent / "anchors"
     directory.mkdir()
     monkeypatch.setattr(trust, "ANCHOR_DIRS", [(str(directory), "update-ca-trust")])
-    monkeypatch.setattr(shutil, "which", lambda name: {"update-ca-trust": name}[name])
+    fake_which(monkeypatch, "update-ca-trust")
     return directory
 
 
@@ -2053,7 +2068,7 @@ def test_store_read_only(files, anchors, certificates, monkeypatch, capsys, syst
             commands = {"security login-keychain": f'    "{login}"\n'}
             tool = "security"
             found = f"SHA-256 hash: {fingerprint.replace(':', '')}\nSHA-1 hash: {sha}"
-        monkeypatch.setattr(shutil, "which", lambda k: {tool: k}[k])
+        fake_which(monkeypatch, tool)
         commands[lookup] = {
             "missing": absent,
             "unknown": (1, PRIVATE),
@@ -2116,7 +2131,7 @@ def test_mac_certificate_replaced_before_install(
         "security find-certificate -Z -c mitmproxy login": absent,
     }
     calls = fake_commands(monkeypatch, commands)
-    monkeypatch.setattr(shutil, "which", lambda k: {"security": k, "wx-dlh": k}[k])
+    fake_which(monkeypatch, "security", "wx-dlh")
 
     def replace():
         assert calls == list(commands)
@@ -2627,7 +2642,7 @@ def test_store_name_conflict(files, monkeypatch, system, with_pair, result, stat
         cert.unlink()
         ca.key_path(files).unlink()
     tool = "security" if system == "macos" else "certutil"
-    monkeypatch.setattr(shutil, "which", lambda k: {tool: k}[k])
+    fake_which(monkeypatch, tool)
     for docker in (False, True) if with_pair else (False,):
         calls = fake_commands(monkeypatch, commands)
         assert setup.certificate(system, docker) == (state, fingerprint)
@@ -2662,7 +2677,7 @@ def test_windows_missing_requires_exact_status(monkeypatch):
 )
 def test_windows_store_hash(files, monkeypatch, docker, output, code, state):
     cert = ca.cert_path(files)
-    monkeypatch.setattr(shutil, "which", lambda k: {"certutil": k}[k])
+    fake_which(monkeypatch, "certutil")
     sha = ca.fingerprint(cert, "sha1", sep="")
     other = ca.digest(b"wrong", "sha1")
     text = output.format(other=other, lower=other.lower(), sha=sha.lower())
@@ -2766,7 +2781,7 @@ def test_system_anchor_must_be_regular(files, anchors, monkeypatch, broken, dock
 
 def test_explicit_user_only_store_cannot_pass(files, monkeypatch):
     cert = ca.cert_path(files)
-    monkeypatch.setattr(shutil, "which", lambda k: {"certutil": k}[k])
+    fake_which(monkeypatch, "certutil")
     sha = ca.fingerprint(cert, "sha1", sep="")
     absent = (trust.NTE_NOT_FOUND, "")
     fake_commands(
@@ -2887,7 +2902,7 @@ def test_login_keychain_required(files, monkeypatch, capsys, result, with_pair):
     if not with_pair:
         ca.cert_path(files).unlink()
         ca.key_path(files).unlink()
-    monkeypatch.setattr(shutil, "which", lambda k: {"security": k}[k])
+    fake_which(monkeypatch, "security")
     environments = []
     calls = fake_commands(
         monkeypatch, {"security login-keychain": result}, environments=environments
@@ -2910,7 +2925,7 @@ def test_login_keychain_required(files, monkeypatch, capsys, result, with_pair):
 def test_mac_trust_readback(files, monkeypatch, docker, login, found, state):
     cert = ca.cert_path(files)
     sha = ca.fingerprint(cert, "sha1", sep="")
-    monkeypatch.setattr(shutil, "which", lambda k: {"security": k}[k])
+    fake_which(monkeypatch, "security")
     commands = {
         "security login-keychain": login,
         ("security", "find-certificate", "-a", "-Z", login): f"SHA-1 hash: {sha}" if found else "",
@@ -2926,7 +2941,7 @@ def test_mac_trust_readback(files, monkeypatch, docker, login, found, state):
 def test_mac_store_encoding(files, monkeypatch, damaged):
     cert = ca.cert_path(files)
     sha = ca.fingerprint(cert, "sha1", sep="").encode()
-    monkeypatch.setattr(shutil, "which", lambda k: {"security": k}[k])
+    fake_which(monkeypatch, "security")
     commands = {
         "security login-keychain": '    "login"\n',
         "security find-certificate -a -Z login": b"SHA-1 hash: "
