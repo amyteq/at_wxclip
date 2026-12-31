@@ -806,12 +806,7 @@ class Screen:
         g = self.gray
         require(0 < undimmed_arrow(g, min_background=210) < 20)
         require(share_icon(g, bright=True))
-        require(fraction(g, SHEET, 20, 1262, 1128, 40) < 1)
-        # Reject a black notice page or a prominent notice glyph over a dark scene.
         require(sum(g[100 * WIDTH : 1570 * WIDTH]) > 3 * 1470 * WIDTH)
-        require(
-            fraction(g, BLACK, 539, 276, 90, 91) > 0.5 or fraction(g, BLACK, 439, 276, 90, 91) < 0.5
-        )
 
     def share_sheet(self):
         if (
@@ -990,7 +985,7 @@ class Tablet:
         return name.split(".")[-1]
 
     def expect(self, page):
-        actual = self.activity()
+        actual = self.last_activity = self.activity()
         if actual == CHAT and page != CHAT and self.entered:
             Screen(self.args).launcher(self.args.conversation)
             raise Takeover
@@ -1004,18 +999,21 @@ class Tablet:
     def arrive(self, page, look, *, retry=SETTLING, on_timeout=None):
         """Read only. Give a page time to open before calling it unknown."""
         start = time.monotonic()
+        reached = False
         while True:
             screen = None
             try:
                 screen = self.screen(page)
+                reached = True
                 return screen, look(screen)
             except Stop as exc:
                 if str(exc) not in retry:
                     raise
-                if screen is None or str(exc) != "unexpected_page":
+                # Takeover OCR can time out after we have already seen a different activity.
+                if reached and (str(exc) == "foreground" or self.last_activity != page):
                     on_timeout = None
                 if time.monotonic() - start > 10:
-                    if on_timeout:
+                    if on_timeout and screen and str(exc) == "unexpected_page":
                         on_timeout(screen)
                         return screen, None
                     raise
@@ -1251,7 +1249,11 @@ class Progress:
         frame = None
         gray = getattr(screen, "gray", None)
         if gray and not notice and len(gray) == WIDTH * HEIGHT:
-            frame = digest(crop(gray, 292, 600, 584, 600))
+            frame = [
+                sum(crop(gray, x, y, 40, 40))
+                for y in range(600, 1200, 40)
+                for x in range(304, 864, 40)
+            ]
         self.frames = [*self.frames[-2:], frame]
         try:
             listing = redroid.scan(tablet.args)
@@ -1279,7 +1281,10 @@ class Progress:
         return notice
 
     def moving(self):
-        return len(self.frames) == 3 and None not in self.frames and len(set(self.frames)) > 1
+        if len(self.frames) != 3 or None in self.frames:
+            return False
+        # Compare block means without rounding at the threshold.
+        return any(max(cell) - min(cell) >= 8 * 40 * 40 for cell in zip(*self.frames, strict=True))
 
     def growing(self, limit, *, initial=False):
         if self.pictures or len(self.samples) != 3:
@@ -1594,7 +1599,9 @@ class Run:
             self.opened = True
             if not progress:
                 progress = Progress()
-            screen, state = tablet.arrive(PLAYER, Screen.player, on_timeout=Screen.bright_player)
+            screen, state = tablet.arrive(
+                PLAYER, Screen.player, on_timeout=None if reopened else Screen.bright_player
+            )
             screen.fresh()
             bright = state is None
             if bright:

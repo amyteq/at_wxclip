@@ -2742,7 +2742,7 @@ class Replay:
             paint(data, (10, 52, 50, 55, beside))
             chevron(data, round(0.45 * 255 + 0.55 * beside))
             if self.moving:
-                paint(data, (460, 730, 240, 400, 50 + self.reads[PLAYER] % 100))
+                paint(data, (320 + 70 * (self.reads[PLAYER] % 7), 730, 60, 60, 180))
             if self.notice:
                 paint(data, (540, 277, 87, 88, 145), (430, 436, 310, 22, 110))
             else:
@@ -3338,6 +3338,112 @@ def test_run_bright_retry(replay, capsys, shade):
             assert row["status"] == "saved" and len(logs()) == 2
 
 
+def check_bright_pair(replay, capsys):
+    replay.pages = [gallery([(12, 270, 700, 65), (590, 270, 700, 120)])]
+    replay.icon = "share"
+    first, second = "tap 295 552", "tap 873 552"
+
+    def open_card(action):
+        if action == second:
+            assert not replay.clip_reads and not replay.saves and not logs()
+            replay.arrow_shade, replay.icon = 190, ""
+            replay.t.add("second")
+
+    replay.on_input = open_card
+    report = batch(replay, capsys)
+    assert replay.inputs == ROUTE + [first, BACK, second, BACK] + [SWIPE] * 3
+    row, older = rows()
+    assert (row["status"], row["reason"], row["attempts"]) == ("failed", "bright_player", 1)
+    assert report["reasons"] == {"bright_player": 1} and older["status"] == "saved"
+    assert report["saved"] == len(replay.saves) == len(logs()) == 1
+
+
+def bright_opening(replay, shade, case):
+    looks = 0
+    stale = {"first_stale": 1, "later_stale": 5, "last_stale": 12}.get(case)
+    notice = {"read": 1, "last_read": 12}.get(case)
+
+    def change(command):
+        nonlocal looks
+        if replay.inputs[-1:] != ["tap 295 552"]:
+            return
+        if command == "dumpsys activity activities":
+            looks += 1
+            replay.page = LIST if case == "list" and looks == 1 else PLAYER
+            if looks == 2 and case in ("away", "takeover", "stale_takeover"):
+                replay.page = "SecurityUI" if case == "away" else CHAT
+            replay.problem = "loading" if case == "loading" and looks == 1 else ""
+            replay.notice = "Expired" if looks == notice else ""
+            replay.arrow_shade = None if replay.notice else shade
+        if command == "ffmpeg" and looks == stale:
+            replay.t.sleep(2.5)
+        if command == "tesseract" and (replay.notice or case == "stale_takeover"):
+            replay.t.sleep(5.1)
+
+    replay.before = change
+
+
+@pytest.mark.parametrize("shade", [215, 230])
+@pytest.mark.parametrize("case", ["list", "first_stale", "later_stale", "loading", "read"])
+def test_run_bright_transition(replay, capsys, shade, case):
+    bright_opening(replay, shade, case)
+    check_bright_pair(replay, capsys)
+
+
+@pytest.mark.parametrize("split", [484, 584])
+def test_run_bright_split(replay, capsys, split):
+    replay.background, replay.arrow_shade = 60, 230
+    screen = replay.screen
+
+    def frame():
+        data = bytearray(screen())
+        if replay.page == PLAYER:
+            paint(data, (split, 100, 1168 - split, 1470, 210))
+        return bytes(data)
+
+    replay.screen = frame
+    check_bright_pair(replay, capsys)
+
+
+@pytest.mark.parametrize(
+    "case,stop",
+    [
+        ("away", "unexpected_page"),
+        ("stale_takeover", "unexpected_page"),
+        ("last_stale", "stale_screen"),
+        ("last_read", "stale_screen"),
+        ("takeover", "count"),
+    ],
+)
+def test_run_bright_interrupted(replay, capsys, case, stop):
+    replay.icon = "share"
+    bright_opening(replay, 230, case)
+    report = batch(replay, capsys, "--count", "1", code=int(case != "takeover"))
+    assert report["stop"] == stop and report["reasons"] == {"interrupted": 1}
+    assert replay.inputs == ROUTE + ["tap 295 552"]
+    assert not replay.clip_reads and not replay.saves and not logs()
+    if case == "takeover":
+        assert replay.t.now >= 120
+
+
+def test_run_bright_reopen(replay, capsys):
+    replay.icon = "share"
+    replay.t.add()
+    replay.t.hole = len(clip()) - 2
+
+    def reopen(action):
+        if action == "tap 295 552" and BACK in replay.inputs:
+            replay.arrow_shade = 230
+
+    replay.on_input = reopen
+    report = batch(replay, capsys, code=1)
+    assert replay.saves == [(3, "video", "hole")] * 2 and not logs()
+    assert replay.inputs == ROUTE + ["tap 295 552", SHARE, COPY, BACK, "tap 295 552"]
+    assert report["stop"] == "unexpected_page" and report["reasons"] == {"interrupted": 1}
+    [row] = rows()
+    assert (row["status"], row["reason"], row["attempts"]) == ("opening", None, 2)
+
+
 @pytest.mark.parametrize("shade", [190, 215, 230])
 def test_run_bright_recovers(replay, capsys, shade):
     replay.icon = "share"
@@ -3401,6 +3507,8 @@ def test_run_bright_keeps_link(replay, capsys):
 )
 def test_run_bright_unsafe(replay, capsys, case):
     replay.icon, replay.arrow_shade = "share", 230
+    if case == "notice":
+        replay.notice = "Expired"
     if case in ("missing", "merged", "heart"):
         replay.icon = case
     screen = replay.screen
@@ -3431,7 +3539,7 @@ def test_run_bright_unsafe(replay, capsys, case):
         if case == "no_arrow":
             paint(data, (10, 52, 50, 55, 230))
         if case == "notice":
-            paint(data, (540, 277, 87, 88, 145), (430, 436, 310, 22, 110))
+            player_icons(data, "share", 0)
         return bytes(data)
 
     replay.screen, replay.on_input = frame, change
@@ -4248,7 +4356,7 @@ def test_run_notice_disappears(replay, capsys, disappears):
         assert len(replay.saves) == 1 and not logs()
 
 
-def growth_replay(replay, monkeypatch, amounts, other=(), *, reverse=False):
+def growth_replay(replay, monkeypatch, amounts, other=(), *, reverse=False, seconds=2460):
     """Advance only on outer observations. A miss costs no time unless using the real save."""
     observed, returned = [], []
     t = replay.t
@@ -4261,7 +4369,7 @@ def growth_replay(replay, monkeypatch, amounts, other=(), *, reverse=False):
             identity="long",
             have=amounts[min(i, len(amounts) - 1)],
             need=40_000_000,
-            duration_s=2460,
+            duration_s=seconds,
             reason="size",
         )
         videos = [current.copy()]
@@ -4274,7 +4382,9 @@ def growth_replay(replay, monkeypatch, amounts, other=(), *, reverse=False):
     def miss(args, temp):
         if other and other[-1] is not None and other[-1] < 3_000_000:
             raise redroid.Stop("multiple_candidates", "video")
-        raise redroid.Stop("size", "video", have=current["have"], need=40_000_000, duration_s=2460)
+        raise redroid.Stop(
+            "size", "video", have=current["have"], need=40_000_000, duration_s=seconds
+        )
 
     def record(action):
         if action == BACK:
@@ -4325,6 +4435,7 @@ def test_run_ambiguous_growth(replay, monkeypatch, capsys, reverse, both):
     assert replay.saves == [(4, "video", "multiple_candidates")] * 6 and not logs()
 
 
+@pytest.mark.parametrize("noise", [False, True], ids=["still", "noise"])
 @pytest.mark.parametrize(
     "amounts",
     [
@@ -4334,7 +4445,7 @@ def test_run_ambiguous_growth(replay, monkeypatch, capsys, reverse, both):
     ],
 )
 @pytest.mark.parametrize("reason", ["multiple_candidates", "size", "hole"])
-def test_run_static_short_match(replay, monkeypatch, capsys, amounts, reason):
+def test_run_static_short_match(replay, monkeypatch, capsys, amounts, reason, noise):
     t = replay.t
     complete = reason != "multiple_candidates"
     short = clip(bytes(3_000_000 - len(clip(b"")))).replace(
@@ -4348,6 +4459,15 @@ def test_run_static_short_match(replay, monkeypatch, capsys, amounts, reason):
     outer, inner = [], []
     saving = False
     save = redroid._save
+    screen = replay.screen
+
+    def noisy_frame():
+        data = bytearray(screen())
+        if replay.page == PLAYER:
+            for y in range(600, 1200):
+                delta = 2 if (y + len(outer)) % 2 else -2
+                paint(data, (292, y, 584, 1, replay.background + delta))
+        return bytes(data)
 
     def listing(args):
         if saving:
@@ -4378,6 +4498,8 @@ def test_run_static_short_match(replay, monkeypatch, capsys, amounts, reason):
 
     monkeypatch.setattr(redroid, "scan", listing)
     monkeypatch.setattr(redroid, "_save", compare)
+    if noise:
+        replay.screen = noisy_frame
     report = batch(replay, capsys)
     assert report["saved"] == 1 and report["skipped"] == report["failed"] == 0
     assert [s - outer[0] for s in outer] == [0, 10, 20, 43, 66]
@@ -4387,6 +4509,29 @@ def test_run_static_short_match(replay, monkeypatch, capsys, amounts, reason):
     [record] = logs()
     assert row["duration_s"] == record["duration_s"] == 60
     assert next(Path("download").glob("*.mp4")).read_bytes() == short
+
+
+@pytest.mark.parametrize("contrast,moving", [(7, False), (8, True)])
+def test_run_growth_small_motion(replay, contrast, moving):
+    replay.page = PLAYER
+    progress = redroid_run.Progress()
+    screen = SimpleNamespace()
+    tablet = SimpleNamespace(args=None, player=lambda: (screen, None, False))
+    with patch.object(redroid, "scan", return_value=None):
+        for x in (454, 484, 514):
+            screen.gray = bytearray(replay.screen())
+            paint(screen.gray, (x, 710, 60, 60, replay.background + contrast))
+            progress.observe(tablet)
+    assert progress.moving() is moving
+
+
+@pytest.mark.parametrize("middle,budget", [(340_000, 300), (510_000, 2 * 1799 + 60)])
+def test_run_single_budget(replay, monkeypatch, capsys, middle, budget):
+    progress = redroid_run.Progress()
+    monkeypatch.setattr(redroid_run, "Progress", lambda: progress)
+    growth_replay(replay, monkeypatch, [170_000, 340_000, middle, 680_000], seconds=1799)
+    assert batch(replay, capsys)["reasons"] == {"size": 1}
+    assert progress.budget == budget
 
 
 @pytest.mark.parametrize("case", ["idle", "unknown", "limit", "identity", "need", "bar", "back"])
@@ -6062,8 +6207,10 @@ def test_run_timeout_guide(run_guide):
         ("接管", "首页或会话", "验名", "超时一次就", "stale_screen", "同一命令"),
         ("possible_long", "不减", "净增长", "下次"),
         ("5,000,000", "第二次", "25 秒", "第三次"),
-        ("中央画面", "静止", "15 秒", "比对"),
+        ("中央画面", "40×40", "平均灰度", "至少 8", "静止", "15 秒", "比对"),
         ("bright_player", "10 秒", "返回", "重试", "失败"),
+        ("重开", "过亮", "unexpected_page", "opening", "interrupted"),
+        ("压暗", "分享菜单", "返回箭头", "四个控件", "画面中央", "无法识别"),
     ):
         assert any(all(term in line for term in terms) for line in run_guide.splitlines()), terms
 
