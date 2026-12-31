@@ -16,7 +16,7 @@ import stat
 import subprocess
 import sys
 import time
-from contextlib import closing, redirect_stdout
+from contextlib import closing, redirect_stdout, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from xml.parsers.expat import ExpatError
@@ -764,7 +764,7 @@ def report(h, t):
         t.get(h.cpu, h.cpu),
         "·",
         t["language"],
-        t.get(lang, lang),
+        t[UNKNOWN] if lang == UNKNOWN else lang,
     )
     if h.language == UNKNOWN:
         print(t["fallback"])
@@ -829,7 +829,8 @@ def command(args):
     except (EOFError, OSError, ValueError, trust.TrustError, subprocess.SubprocessError):
         code = 1
     if code in (1, 130):
-        progress.summary(t)
+        with suppress(OSError, ValueError):
+            progress.summary(t)
     return code
 
 
@@ -1016,8 +1017,13 @@ PROXY = f"{config.DEFAULT_PROXY_HOST} {config.DEFAULT_PROXY_PORT}"
 DASHBOARD = f"http://{config.DEFAULT_SERVER_HOST}:{config.DEFAULT_SERVER_PORT}"
 
 
+def ask(prompt):
+    print(prompt, end=" ", flush=True)
+    return input().strip()
+
+
 def yes(prompt):
-    return input(prompt + " [y/N] ").strip().lower() in ("y", "yes")
+    return ask(prompt + " [y/N]").lower() in ("y", "yes")
 
 
 def manual_command(system, t, command):
@@ -1131,7 +1137,7 @@ def verify_ca(system, docker, t, progress):
 
 
 def guide(h, t, progress):
-    answer = input(t["choose"] + " ").strip()
+    answer = ask(t["choose"])
     if answer not in ("1", "2", "3", "4", "5", "6"):
         print(t["invalid"])
         return 2 if answer else 1

@@ -27,9 +27,9 @@ confirm() {
 
 # A broken command must not be mistaken for a missing one.
 check_version() {
-    local output
+    local output pattern="^$2 [0-9]+[.][0-9]+([.][0-9]+)?((a|b|rc)[0-9]+)?([+ ].*)?$"
     output=$("$1" --version 2>&1) || stop "$?" "$3"
-    [[ "$output" == "$2 "[0-9]*.[0-9]* ]] || stop 1 "$3"
+    [[ "$output" != *$'\n'* && "$output" =~ $pattern ]] || stop 1 "$3"
     printf '%s --version OK\n' "$1"
 }
 
@@ -69,7 +69,7 @@ start_wizard() {
     export PATH="${app%/*}:$PATH"
     check_version wx-dlh wx-dlh "$project"
     help=$(wx-dlh setup --help 2>&1) || stop "$?" "$project"
-    [[ "$help" == *--check* && "$help" == *--lang* ]] || stop 1 "$project"
+    [[ "$help" == *"wx-dlh setup"*--check* && "$help" == *--lang* ]] || stop 1 "$project"
     if ! PATH=$original_path command -v wx-dlh >/dev/null; then
         printf '新终端找不到 wx-dlh。A new terminal will not find wx-dlh.\n'
         if [[ -n $uv_path ]]; then
@@ -123,10 +123,9 @@ UV_NO_MODIFY_PATH=1 sh \"$file\"" "$uv_help"
 fi
 
 find_python=(uv python find --no-python-downloads 3.12)
-if found=$("${find_python[@]}" 2>&1); then
-    [[ -n "$found" ]] || stop 1 "$python_help"
-else
-    code=$?
+code=0
+found=$("${find_python[@]}" 2>&1) || code=$?
+if (( code )); then
     case "$found" in
         *"No interpreter found"*|*"No Python 3.12"*) ;;
         *) stop "$code" "$python_help" ;;
@@ -137,8 +136,8 @@ Download and install Python 3.12 for this user via Astral uv.
 ${python_install[*]}" "$python_help"
     "${python_install[@]}" || stop "$?" "$python_help"
     found=$("${find_python[@]}" 2>&1) || stop "$?" "$python_help"
-    [[ -n "$found" ]] || stop 1 "$python_help"
 fi
+[[ "$found" == /* && "$found" != *$'\n'* ]] || stop 1 "$python_help"
 
 tool_install=(uv tool install --python 3.12 "$source_spec")
 confirm "从 GitHub 为当前用户安装 wx-dlh 和所声明的依赖。

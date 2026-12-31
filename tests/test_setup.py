@@ -18,7 +18,7 @@ from types import SimpleNamespace
 import pytest
 
 from wx_dlh import ca, config, setup, trust
-from wx_dlh.__main__ import main
+from wx_dlh.__main__ import build_parser, main
 
 ROOT = Path(__file__).parents[1]
 WHICH = shutil.which
@@ -50,16 +50,21 @@ def isolate(monkeypatch):
         (["--lang", "fr"], 2),
         (["--lang", "/home/secret-host"], 2),
         (["--check=secret-host"], 2),
+        (["/home/secret-host"], 2),
     ],
 )
-def test_cli_isolated(args, status, capsys):
+def test_cli_isolated(args, status, capsys, monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["wx-dlh", "setup", *args])
     with pytest.raises(SystemExit) as exit_info:
-        main(["setup", *args])
+        main()
     assert exit_info.value.code == status
     stdout, stderr = capsys.readouterr()
     assert "secret-host" not in stdout + stderr
     if status == 0:
-        assert "--check" in stdout and "--lang" in stdout
+        help_text = " ".join(build_parser(config.Settings()).format_help().split())
+        assert "setup check prerequisites and guide setup" in help_text
+        assert "--check only check local prerequisites" in " ".join(stdout.split())
+        assert "--lang {zh,en} override the display language" in " ".join(stdout.split())
 
 
 def host(system="linux", cpu="x64", release="unknown", *, model="m5", windows11=True, **items):
@@ -613,16 +618,12 @@ def test_language_failure(machine, monkeypatch, capsys, failure):
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
     monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
 
-    def choose(prompt):
-        assert prompt == CHOOSE[1]
-        return "6"
-
-    monkeypatch.setattr("builtins.input", choose)
+    monkeypatch.setattr("builtins.input", lambda: "6")
     assert main(["setup"]) == (1 if system == "windows" else 0)
     out, err = capsys.readouterr()
     assert calls == (["win"] if system == "windows" else [])
     assert "UI language unknown\n" + FALLBACK[1] in out
-    assert "8080 busy" in out and NAMES[5][1] in out
+    assert "8080 busy" in out and NAMES[5][1] in out and CHOOSE[1] in out
     assert not err and "secret-host" not in out
 
 
@@ -654,6 +655,10 @@ def test_missing_and_late(machine, monkeypatch):
         ("zh", "en", "UI language"),
         ("C", "", "UI language"),
         ("fr", "", "UI language"),
+        ("new", "", "UI language"),
+        ("or", "zh", "界面语言"),
+        ("old", "", "UI language"),
+        ("off", "", "UI language"),
     ],
 )
 def test_report(machine, monkeypatch, capsys, language, option, heading):
@@ -665,7 +670,10 @@ def test_report(machine, monkeypatch, capsys, language, option, heading):
     assert re.findall(r"^(\d)\.", out, re.M) == list("123456")
     assert all(s not in out for s in ("secret", "/home", "192.168", "SERIAL", "127.0.", "4.0.1.11"))
     assert all(s in out for s in ("x64", "8899", "8080", "Python", "Docker CLI", "0.13.14"))
-    assert language in out if language != "C" else FALLBACK[1] in out
+    if language != "C":
+        assert out.splitlines()[0].endswith(f"{heading} {language}")
+    else:
+        assert FALLBACK[1] in out
 
 
 PROJECT = "https://github.com/amyteq/at_wxclip"
@@ -1170,12 +1178,19 @@ def terminal(monkeypatch, capsys):
     def session(h, *answers, lang="en"):
         monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
         pending = list(answers)
+        first_prompt = ""
+        flushed = []
+        monkeypatch.setattr(sys.stdout, "flush", lambda: flushed.append(True))
 
-        def answer(prompt):
+        def answer():
+            nonlocal first_prompt
+            assert flushed
             if len(pending) == len(answers):
                 report, err = capsys.readouterr()
                 assert not err and "secret" not in report and "SERIAL" not in report
-            print(prompt)
+                first_prompt = report.rpartition("\n")[2]
+            flushed.clear()
+            print()
             assert pending, "unexpected prompt"
             value = pending.pop(0)
             if isinstance(value, BaseException):
@@ -1188,7 +1203,7 @@ def terminal(monkeypatch, capsys):
         assert not pending
         out, err = capsys.readouterr()
         assert not err and "secret" not in out and "SERIAL" not in out
-        return code, out
+        return code, first_prompt + out
 
     return session
 
@@ -2169,7 +2184,7 @@ def bootstrap(tmp_path):
     # Deliberately no inherited PATH, user configuration or real download/install tools.
     bindir = tmp_path / "bin"
     bindir.mkdir()
-    for name in ("rm", "sh"):
+    for name in ("sh", "unlink", "ls"):
         (bindir / name).symlink_to(WHICH(name))
     bash = WHICH("bash")
 
@@ -2182,9 +2197,23 @@ def bootstrap(tmp_path):
         "bin/mktemp",
         r"""
 [ "$#" = 1 ] && [ "$1" = "$TMPDIR/wx-dlh.XXXXXXXX" ] || exit 9
+[ "$FAIL" != mktemp ] || exit 17
+case $(umask) in 077|0077) ;; *) exit 20 ;; esac
 file="$TMPDIR/wx-dlh.12345678"
 (set -C; : > "$file") || exit 1
 echo "$file"
+""",
+    )
+    executable(
+        "bin/rm",
+        r"""
+[ "$#" = 3 ] && [ "$1" = -f ] && [ "$2" = -- ] && [ "$3" = "$TMPDIR/wx-dlh.12345678" ] || exit 9
+if [ "$FAIL" = remove ] && [ ! -f "$HOME/retry" ]; then
+    : > "$HOME/retry"
+    exit 22
+fi
+[ -f "$3" ] || echo "duplicate removal" >> "$HOME/events"
+exec "$HOME/bin/unlink" "$3"
 """,
     )
     executable(
@@ -2192,7 +2221,7 @@ echo "$file"
         '[ "$*" = "--version" ] || exit 9\necho python >> "$HOME/events"\n'
         '[ "$FAIL" != broken ] || exit 18\necho "Python 3.11.2"\n',
     )
-    executable("bin/xcode-select", '[ "$*" = "-p" ] && [ "$FAIL" != broken ]\n')
+    executable("bin/xcode-select", 'echo private >&2\n[ "$*" = "-p" ] && [ "$FAIL" != broken ]\n')
     executable(
         "bin/curl",
         r"""
@@ -2200,6 +2229,8 @@ echo curl >> "$HOME/events"
 [ "$1" = "-fsSL" ] && [ "$2" = "https://astral.sh/uv/install.sh" ] &&
     [ "$3" = "-o" ] && [ "$#" = 4 ] || exit 10
 [ -f "$4" ] && [ ! -L "$4" ] || exit 19
+case $(ls -ld "$4") in -rw-------*) ;; *) exit 20 ;; esac
+[ "$FAIL" != interrupt ] || { kill -INT "$PPID"; exit 0; }
 [ "$FAIL" != curl ] || exit 28
 printf '%s\n' 'echo "astral $UV_NO_MODIFY_PATH" >> "$HOME/events"' \
     '[ "$FAIL" != astral ] || exit 12' \
@@ -2224,14 +2255,21 @@ exec "$HOME/bin/link" "$HOME/fake-uv" "$HOME/.local/bin/uv"
 [ "$UV_PYTHON_DOWNLOADS" = manual ] || exit 11
 echo "uv $*" >> "$HOME/events"
 case "$*" in
-  "--version") [ "$FAIL" != uv ] || exit 21; echo "uv 0.8.5" ;;
+  "--version") [ "$FAIL" != uv ] || exit 21; echo "${UV_VERSION-uv 0.8.5}" >&2 ;;
   "tool dir --bin")
-    [ "$FAIL" != uv-gone ] || rm "$HOME/bin/uv"
-    echo "$HOME/tool bin" ;;
+    echo private >&2
+    [ "$FAIL" != dir ] || exit 25
+    [ "$FAIL" != uv-gone ] || "$HOME/bin/unlink" "$HOME/bin/uv"
+    echo "${TOOL_DIR-$HOME/tool bin}" ;;
   "python find --no-python-downloads 3.12")
     [ "$FAIL" != find ] || exit 24
-    if [ -f "$HOME/py" ]; then echo "$HOME/py"
-    else echo "error: No interpreter found for Python 3.12" >&2; exit 2; fi ;;
+    if [ -f "$HOME/py" ]; then
+        [ "$FAIL" != recheck ] || { echo private >&2; exit 26; }
+        echo "${PYTHON_PATH-$HOME/py}"
+    else
+        echo "${MISSING-error: No interpreter found for Python 3.12}" >&2
+        exit 2
+    fi ;;
   "python install 3.12") [ "$FAIL" != python ] || exit 23; : > "$HOME/py" ;;
   "tool install --python 3.12 "*)
     [ "$#" = 5 ] && [ "$5" = "$ARCHIVE" ] || exit 44
@@ -2247,9 +2285,14 @@ esac
         r"""
 echo "app $*" >> "$HOME/events"
 case "$*" in
-  "--version") echo "wx-dlh 1.0.0" ;;
-  "setup --help") [ "$FAIL" != old ] || exit 15; echo 'usage: wx-dlh setup [--check] [--lang]' ;;
-  "setup") [ "$WX_DLH_BOOTSTRAP" = 1 ] || exit 16; exit "$RESULT" ;;
+  "--version") echo "${APP_VERSION-wx-dlh 1.0.0}" >&2 ;;
+  "setup --help")
+    [ "$FAIL" != old ] || exit 15
+    echo "${APP_HELP-usage: wx-dlh setup [--check] [--lang]}" >&2 ;;
+  "setup")
+    [ "$WX_DLH_BOOTSTRAP" = 1 ] || exit 16
+    [ "$answer/$output/$dir" = "original/original/original" ] || exit 27
+    exit "$RESULT" ;;
   *) exit 92 ;;
 esac
 """,
@@ -2257,12 +2300,14 @@ esac
 
     def run(answers, fail="", result=0, *, placeholder=False, **env):
         log = tmp_path / "events"
-        log.touch()
         log.write_text("")
         script = ROOT / "scripts/install.sh"
+        source = script.read_text()
+        assert source.startswith("#!/usr/bin/env bash\n")
+        assert "set -u" in source.splitlines()
         if placeholder:
             copy = tmp_path / "install.sh"
-            copy.write_text(script.read_text().replace("/usr/bin/python3", str(bindir / "python3")))
+            copy.write_text(source.replace("/usr/bin/python3", str(bindir / "python3")))
             script = copy
         done = subprocess.run(
             [bash, str(script)],
@@ -2274,17 +2319,22 @@ esac
                 "ARCHIVE": ARCHIVE,
                 "FAIL": fail,
                 "RESULT": str(result),
+                "answer": "original",
+                "output": "original",
+                "dir": "original",
                 **env,
             },
             text=True,
             input=answers,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
+            capture_output=True,
+            umask=0o022,
             timeout=5,
         )
         assert not any((tmp_path / name).exists() for name in (".profile", ".zshrc", ".bashrc"))
         assert not list(tmp_path.glob("wx-dlh.*"))
-        return done.returncode, done.stdout, log.read_text().splitlines()
+        assert BOOT_STOP not in done.stdout
+        assert not done.stderr or done.stderr.startswith(BOOT_STOP)
+        return done.returncode, done.stdout + done.stderr, log.read_text().splitlines()
 
     return run
 
@@ -2377,6 +2427,43 @@ def test_bootstrap_path_without_uv(tmp_path, bootstrap):
     assert out == CHECKING + UV_OK + APP_OK + hint
 
 
+def test_bootstrap_existing_after_uv(tmp_path, bootstrap):
+    (tmp_path / "tool bin/wx-dlh").symlink_to(tmp_path / "fake-app")
+    code, out, log = bootstrap(
+        "yes\n",
+        UV_VERSION="uv 0.8.5 (build)",
+        APP_VERSION="wx-dlh 1.0.0rc1+local",
+        APP_HELP="usage: wx-dlh setup [--check] [--lang]\noptions:",
+    )
+    assert code == 0
+    assert log == [
+        "python",
+        "curl",
+        "astral 1",
+        "uv --version",
+        "uv tool dir --bin",
+        "app --version",
+        "app setup --help",
+        "app setup",
+    ]
+    offer = ASK_UV.format(file=tmp_path / "wx-dlh.12345678")
+    assert out == CHECKING + PYTHON_OK + offer + UV_OK + APP_OK + path_hint(
+        tmp_path / ".local/bin/uv"
+    )
+
+
+@pytest.mark.parametrize("fail,code", [("mktemp", 17), ("interrupt", 130)])
+def test_bootstrap_before_installer(bootstrap, tmp_path, fail, code):
+    status, out, log = bootstrap("y\ny\ny\n", fail)
+    assert status == code
+    if fail == "mktemp":
+        assert log == ["python"]
+        assert out == CHECKING + PYTHON_OK + BOOT_STOP + UV_HELP + "\n"
+    else:
+        assert log == ["python", "curl"]
+        assert out == CHECKING + PYTHON_OK + ASK_UV.format(file=tmp_path / "wx-dlh.12345678")
+
+
 def test_bootstrap_mac_python(bootstrap, tmp_path):
     offer = ASK_UV.format(file=tmp_path / "wx-dlh.12345678")
     refusal = offer + BOOT_STOP + UV_HELP + "\n"
@@ -2393,7 +2480,10 @@ def test_bootstrap_mac_python(bootstrap, tmp_path):
 
 @pytest.mark.parametrize(
     ("answers", "forbidden", "steps", "url"),
-    [(a, "curl", "", UV_HELP) for a in ("n\n", "ok\n", "\n", "")]
+    [
+        (a, "curl", "", UV_HELP)
+        for a in ("n\n", "ok\n", "yep\n", "ye\n", "yes please\n", "y\\es\n", "\n", "")
+    ]
     + [
         ("y\nn\n", "uv python install", UV_OK + ASK_PYTHON, PYTHON_HELP),
         ("y\ny\nno\n", "uv tool install", UV_OK + ASK_PYTHON + ASK_TOOL, PROJECT),
@@ -2413,9 +2503,12 @@ def test_bootstrap_refusal(bootstrap, tmp_path, answers, forbidden, steps, url):
         ("astral", 12, "", UV_HELP),
         ("locate", 1, "", REOPEN + UV_HELP),
         ("curl", 28, "", UV_HELP),
+        ("remove", 22, "", UV_HELP),
         ("uv", 21, "", UV_HELP),
+        ("dir", 25, UV_OK, UV_HELP),
         ("find", 24, UV_OK, PYTHON_HELP),
         ("python", 23, UV_OK + ASK_PYTHON, PYTHON_HELP),
+        ("recheck", 26, UV_OK + ASK_PYTHON, PYTHON_HELP),
         ("project", 13, UV_OK + ASK_PYTHON + ASK_TOOL, PROJECT),
         ("missing-app", 1, UV_OK + ASK_PYTHON + ASK_TOOL, REOPEN + PROJECT),
         ("old", 15, UV_OK + ASK_PYTHON + ASK_TOOL + APP_OK, PROJECT),
@@ -2425,10 +2518,51 @@ def test_bootstrap_failure(bootstrap, tmp_path, fail, expected, steps, help_text
     code, out, log = bootstrap("y\ny\ny\n", fail)
     assert code == expected, (out, log)
     assert "app setup" not in log
-    if fail in ("curl", "astral", "locate"):
+    if fail in ("curl", "astral", "locate", "remove"):
         assert "uv --version" not in log
+    if fail == "recheck":
+        assert log[-1] == "uv python find --no-python-downloads 3.12"
     offer = ASK_UV.format(file=tmp_path / "wx-dlh.12345678")
     assert out == CHECKING + PYTHON_OK + offer + steps + BOOT_STOP + help_text + "\n"
+
+
+@pytest.mark.parametrize(
+    "key,reply,steps,url,last",
+    [
+        ("UV_VERSION", value, "", UV_HELP, "uv --version")
+        for value in ("", "other 1.0", "uv 1x.2", "uv 0.8.5\nprivate")
+    ]
+    + [
+        ("TOOL_DIR", value, UV_OK, UV_HELP, "uv tool dir --bin")
+        for value in ("", "relative", "/bin\nprivate")
+    ]
+    + [
+        ("APP_VERSION", value, UV_OK, PROJECT, "app --version")
+        for value in ("", "uv 1.0", "wx-dlh 1.0.0\nprivate")
+    ]
+    + [
+        ("APP_HELP", value, UV_OK + APP_OK, PROJECT, "app setup --help")
+        for value in ("", "unexpected", "wx-dlh setup --check", "--lang", "other --check\n--lang")
+    ],
+)
+def test_bootstrap_bad_probe(tmp_path, bootstrap, key, reply, steps, url, last):
+    (tmp_path / "bin/uv").symlink_to(tmp_path / "fake-uv")
+    (tmp_path / "tool bin/wx-dlh").symlink_to(tmp_path / "fake-app")
+    code, out, log = bootstrap("y\ny\ny\n", **{key: reply})
+    assert code == 1 and log[-1] == last
+    assert out == CHECKING + steps + BOOT_STOP + url + "\n"
+
+
+@pytest.mark.parametrize("path", ["", "relative", "/python\nprivate"])
+@pytest.mark.parametrize("installed", [False, True])
+def test_bootstrap_bad_python_path(tmp_path, bootstrap, path, installed):
+    (tmp_path / "bin/uv").symlink_to(tmp_path / "fake-uv")
+    if installed:
+        (tmp_path / "py").touch()
+    code, out, log = bootstrap("y\ny\n", PYTHON_PATH=path, MISSING="No Python 3.12 found")
+    assert code == 1 and log[-1] == "uv python find --no-python-downloads 3.12"
+    steps = "" if installed else ASK_PYTHON
+    assert out == CHECKING + UV_OK + PYTHON_OK + steps + BOOT_STOP + PYTHON_HELP + "\n"
 
 
 def test_bootstrap_existing(tmp_path, bootstrap):
@@ -2442,113 +2576,224 @@ def test_bootstrap_existing(tmp_path, bootstrap):
 
 
 def test_powershell_static_only():
-    text = (ROOT / "scripts/install.ps1").read_text(encoding="utf-8-sig")
-    assert text.count(ARCHIVE) == 1
-    assert all(
-        token not in text.lower()
-        for token in (
-            "bypass",
-            "invoke-expression",
-            "uvx",
-            "-verb runas",
-            "setexecutionpolicy",
-        )
+    text = (ROOT / "scripts/install.ps1").read_bytes().decode("utf-8")
+    expected = (
+        "\ufeff"
+        rf"""# Run this file in a regular PowerShell window. Do not dot-source it.
+$Source = '{ARCHIVE}'
+$UvHelp = '{UV_HELP}'
+$PythonHelp = '{PYTHON_HELP}'
+$Project = '{PROJECT}'
+$AbsolutePath = '^(?:[a-z]:[\\/]|\\\\)[^\r\n]*\z'
+$OriginalPath = $env:PATH
+$Downloads = $env:UV_PYTHON_DOWNLOADS
+$NoModify = $env:UV_NO_MODIFY_PATH
+$Bootstrap = $env:WX_DLH_BOOTSTRAP
+$env:UV_PYTHON_DOWNLOADS = 'manual'
+
+function Stop-Bootstrap([int]$Code, [string]$HelpUrl) {{
+    Write-Host "{BOOT_STOP}$HelpUrl"
+    if ($Code -eq -1073741510) {{ exit 130 }}
+    exit $Code
+}}
+
+function Find-Application([string]$Name) {{
+    foreach ($entry in Get-Command $Name -CommandType Application -All -ErrorAction SilentlyContinue) {{
+        if ($entry.Path -notmatch '\\WindowsApps\\' -and $entry.Extension -eq '.exe') {{
+            return $entry.Path
+        }}
+    }}
+}}
+
+function Confirm-Install([string]$Description, [string]$HelpUrl) {{
+    Write-Host $Description
+    $answer = [Console]::ReadLine()
+    if ($null -eq $answer -or $answer.Trim() -notin @('y', 'yes')) {{
+        Stop-Bootstrap 1 $HelpUrl
+    }}
+}}
+
+function Invoke-Checked([string]$File, [string[]]$Arguments, [string]$HelpUrl) {{
+    $output = & $File @Arguments 2>&1
+    if ($LASTEXITCODE -ne 0) {{ Stop-Bootstrap $LASTEXITCODE $HelpUrl }}
+    return ($output -join [Environment]::NewLine).Trim()
+}}
+
+function Test-Version([string]$File, [string]$Name, [string]$HelpUrl) {{
+    $version = Invoke-Checked $File @('--version') $HelpUrl
+    if ($version -notmatch "^$Name [0-9]+\.[0-9]+(\.[0-9]+)?((a|b|rc)[0-9]+)?([+ ][^\r\n]*)?$") {{
+        Stop-Bootstrap 1 $HelpUrl
+    }}
+    Write-Host "$Name --version OK"
+}}
+
+function Find-Uv {{
+    $file = Find-Application 'uv.exe'
+    if (!$file) {{
+        foreach ($dir in @($env:UV_INSTALL_DIR, $env:XDG_BIN_HOME, "$HOME\.local\bin")) {{
+            if ($dir -and (Test-Path -LiteralPath "$dir\uv.exe" -PathType Leaf)) {{
+                $env:PATH = "$dir;$env:PATH"
+                $file = (Get-Item -LiteralPath "$dir\uv.exe").FullName
+                break
+            }}
+        }}
+    }}
+    if ($file) {{ Test-Version $file 'uv' $UvHelp }}
+    return $file
+}}
+
+function Find-Wizard {{
+    $entry = Get-Command 'wx-dlh' -ErrorAction SilentlyContinue
+    if ($entry -and ($entry.CommandType -ne 'Application' -or $entry.Extension -ne '.exe')) {{
+        Stop-Bootstrap 1 $Project
+    }}
+    $app = $entry.Path
+    if ($Uv) {{
+        $dir = Invoke-Checked $Uv @('tool', 'dir', '--bin') $UvHelp
+        if ($dir -notmatch $AbsolutePath) {{ Stop-Bootstrap 1 $UvHelp }}
+        $candidate = Join-Path $dir 'wx-dlh.exe'
+        if (Test-Path -LiteralPath $candidate) {{
+            if ($app -and $app -ne $candidate) {{ Stop-Bootstrap 1 $Project }}
+            $app = $candidate
+        }}
+    }}
+    return $app
+}}
+
+function Start-Wizard([string]$App) {{
+    if (!$App) {{ Stop-Bootstrap 1 "{REOPEN}$Project" }}
+    $env:PATH = "$(Split-Path -Parent $App);$env:PATH"
+    Test-Version $App 'wx-dlh' $Project
+    $usage = Invoke-Checked $App @('setup', '--help') $Project
+    if (!$usage.Contains('wx-dlh setup') -or !$usage.Contains('--check') -or !$usage.Contains('--lang')) {{
+        Stop-Bootstrap 1 $Project
+    }}
+    $wizardPath = $env:PATH
+    $env:PATH = $OriginalPath
+    if (!(Find-Application 'wx-dlh.exe')) {{
+        Write-Host '{PATH_WARNING}'
+        if ($Uv) {{
+            Write-Host '可手动运行下行命令修改用户 PATH。Run this yourself to edit your user PATH.'
+            Write-Host ('& "{{0}}" tool update-shell' -f $Uv.Replace('`', '``').Replace('$', '`$'))
+        }} else {{
+            Write-Host "{ADD_FOLDER} $(Split-Path -Parent $App)"
+        }}
+        Write-Host '{RESTART}'
+    }}
+    $env:PATH = $wizardPath
+    $env:WX_DLH_BOOTSTRAP = '1'
+    & $App 'setup'
+    if ($LASTEXITCODE -eq -1073741510) {{ exit 130 }}
+    exit $LASTEXITCODE
+}}
+
+function Find-Python {{
+    $arguments = @('python', 'find', '--no-python-downloads', '3.12')
+    $output = & $Uv @arguments 2>&1
+    $code = $LASTEXITCODE
+    if ($code -eq 0) {{
+        if (($output -join [Environment]::NewLine) -notmatch $AbsolutePath) {{ Stop-Bootstrap 1 $PythonHelp }}
+        return $true
+    }}
+    if (($output -join ' ') -match 'No interpreter found|No Python 3\.12') {{ return $false }}
+    Stop-Bootstrap $code $PythonHelp
+}}
+
+try {{
+    Write-Host '{CHECKING.rstrip()}'
+    $Uv = Find-Uv
+    $App = Find-Wizard
+    if ($App) {{ Start-Wizard $App }}
+    $Python = Find-Application 'python.exe'
+    if ($Python) {{ Test-Version $Python 'Python' $PythonHelp }}
+    else {{ Write-Host '未找到 Python 解释器。Python interpreter not found.' }}
+    if (!$Uv) {{
+        $url = 'https://astral.sh/uv/install.ps1'
+        $file = Join-Path ([IO.Path]::GetTempPath()) ("wx-dlh-" + [guid]::NewGuid() + ".ps1")
+        $shell = (Get-Process -Id $PID).Path
+        Confirm-Install "从 Astral 为当前用户安装 uv，不改配置。Install uv for this user from Astral without profile changes.
+Invoke-WebRequest -UseBasicParsing -Uri '$url' -OutFile '$file'
+UV_NO_MODIFY_PATH=1
+& '$shell' -NoProfile -File '$file'
+{QUESTION}" $UvHelp
+        $temp = [IO.File]::Open($file, 'CreateNew', 'Write', 'None')
+        try {{
+            $temp.Dispose()
+            Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $file -ErrorAction Stop
+            $env:UV_NO_MODIFY_PATH = '1'
+            & $shell -NoProfile -File $file
+            if ($LASTEXITCODE -ne 0) {{ Stop-Bootstrap $LASTEXITCODE $UvHelp }}
+        }} finally {{
+            Remove-Item -LiteralPath $file -Force -ErrorAction Stop
+        }}
+        $Uv = Find-Uv
+        if (!$Uv) {{ Stop-Bootstrap 1 "{REOPEN}$UvHelp" }}
+        $App = Find-Wizard
+        if ($App) {{ Start-Wizard $App }}
+    }}
+
+    if (!(Find-Python)) {{
+        Confirm-Install "通过 Astral uv 为当前用户安装 Python。Install Python for this user via Astral uv.
+uv python install 3.12
+{QUESTION}" $PythonHelp
+        & $Uv python install 3.12
+        if ($LASTEXITCODE -ne 0) {{ Stop-Bootstrap $LASTEXITCODE $PythonHelp }}
+        if (!(Find-Python)) {{ Stop-Bootstrap $LASTEXITCODE $PythonHelp }}
+    }}
+    Confirm-Install "从 GitHub 为当前用户安装 wx-dlh 及依赖。Install wx-dlh from GitHub and its dependencies for this user.
+uv tool install --python 3.12 ""$Source""
+{QUESTION}" $Project
+    & $Uv tool install --python 3.12 $Source
+    if ($LASTEXITCODE -ne 0) {{ Stop-Bootstrap $LASTEXITCODE $Project }}
+    Start-Wizard (Find-Wizard)
+}} catch [System.Management.Automation.PipelineStoppedException] {{
+    exit 130
+}} catch {{
+    Write-Host "检查或安装失败，请手动核对。Check or install failed. $UvHelp $Project"
+    exit 1
+}} finally {{
+    $env:PATH = $OriginalPath
+    $env:UV_PYTHON_DOWNLOADS = $Downloads
+    $env:UV_NO_MODIFY_PATH = $NoModify
+    $env:WX_DLH_BOOTSTRAP = $Bootstrap
+}}
+"""  # noqa: E501
     )
-    assert text.count("update-shell") == 1
-    for message in (
-        f'Write-Host "{BOOT_STOP}$HelpUrl"',
-        "Write-Host $Description",
-        "$answer = [Console]::ReadLine()",
-        'Write-Host "$Name --version OK"',
-        f'Stop-Bootstrap 1 "{REOPEN}$Project"',
-        f'Stop-Bootstrap 1 "{REOPEN}$UvHelp"',
-        f"Write-Host '{PATH_WARNING}'",
-        "Write-Host '可手动运行下行命令修改用户 PATH。Run this yourself to edit your user PATH.'",
-        "Write-Host ('& \"{0}\" tool update-shell' -f $Uv.Replace('`', '``').Replace('$', '`$'))",
-        f'Write-Host "{ADD_FOLDER} $(Split-Path -Parent $App)"',
-        f"Write-Host '{RESTART}'",
-        f"Write-Host '{CHECKING.rstrip()}'",
-        "Write-Host '未找到 Python 解释器。Python interpreter not found.'",
-        'Write-Host "检查或安装失败，请手动核对。Check or install failed. $UvHelp $Project"',
-        'Confirm-Install "从 Astral 为当前用户安装 uv，不改配置。'
-        "Install uv for this user from Astral without profile changes.\n"
-        "Invoke-WebRequest -UseBasicParsing -Uri '$url' -OutFile '$file'\n"
-        "UV_NO_MODIFY_PATH=1\n& '$shell' -NoProfile -File '$file'\n"
-        f'{QUESTION}" $UvHelp',
-        'Confirm-Install "通过 Astral uv 为当前用户安装 Python。'
-        "Install Python for this user via Astral uv.\n"
-        f'uv python install 3.12\n{QUESTION}" $PythonHelp',
-        'Confirm-Install "从 GitHub 为当前用户安装 wx-dlh 及依赖。'
-        "Install wx-dlh from GitHub and its dependencies for this user.\n"
-        f'uv tool install --python 3.12 ""$Source""\n{QUESTION}" $Project',
-    ):
-        assert text.count(message) == 1, message
-    wizard = text.split("function Start-Wizard")[1].split("function Find-Python")[0]
-    assert (
-        wizard.index("$env:PATH = $OriginalPath")
-        < wizard.index("Find-Application 'wx-dlh.exe'")
-        < wizard.index("tool update-shell")
-        < wizard.index("& $App 'setup'")
-    )
-    for command, help_url in (
-        ("python install 3.12", "$PythonHelp"),
-        ("tool install --python 3.12 $Source", "$Project"),
-    ):
-        check = "if ($LASTEXITCODE -ne 0) { Stop-Bootstrap $LASTEXITCODE " + help_url + " }"
-        assert re.search(
-            r"(?m)^\s*& \$Uv " + re.escape(command) + r"\n\s*" + re.escape(check), text
-        )
-    pos = 0
-    for token in (
-        "UV_PYTHON_DOWNLOADS",
-        "manual",
-        "WindowsApps",
-        "Confirm-Install",
-        "$App = Find-Wizard",
-        "if ($App) { Start-Wizard $App }",
-        "$Python = Find-Application 'python.exe'",
-        "https://astral.sh/uv/install.ps1",
-        "Invoke-WebRequest",
-        "UV_NO_MODIFY_PATH",
-        "Find-Python",
-        "Confirm-Install",
-        "& $Uv python install 3.12",
-        "Find-Python",
-        "Confirm-Install",
-        "& $Uv tool install --python 3.12 $Source",
-        "Start-Wizard",
-    ):
-        pos = text.index(token, pos) + len(token)
-    for token in (
-        "--no-python-downloads",
-        "'tool', 'dir', '--bin'",
-        "'setup', '--help'",
-        "--version",
-        "$LASTEXITCODE",
-        "exit 130",
-        "exit 1",
-        "finally",
-        "WX_DLH_BOOTSTRAP",
-    ):
-        assert token in text
+    assert text.splitlines(keepends=True) == expected.splitlines(keepends=True)
+    lowered = text.lower()
+    for forbidden in ("runas", "sudo", "executionpolicy", "bypass", "invoke-expression"):
+        assert forbidden not in lowered
+    assert lowered.count("update-shell") == 1
+    assert """write-host ('& "{0}" tool update-shell'""" in lowered
 
 
 @pytest.mark.parametrize("source", ["UV_INSTALL_DIR", "XDG_BIN_HOME"])
 def test_bootstrap_custom_bin(tmp_path, bootstrap, source):
-    folder = tmp_path / 'uv "$dir"'
+    folder = tmp_path / r'uv "$dir"\`'
     folder.mkdir()
     (folder / "uv").symlink_to(tmp_path / "fake-uv")
+    (tmp_path / ".local/bin/uv").symlink_to(tmp_path / "fake-uv")
     (tmp_path / "py").touch()
-    code, out, events = bootstrap("yes\n", **{source: str(folder)})
+    env = {"UV_INSTALL_DIR": "missing", source: f"./{folder.name}"}
+    code, out, events = bootstrap("yes\n", **env)
     assert code == 0 and "curl" not in events and "uv python install 3.12" not in events
-    hint = path_hint(rf"{tmp_path}/uv \"\$dir\"/uv")
+    hint = path_hint(rf"{tmp_path}/./uv \"\$dir\"\\\`/uv")
     assert out == CHECKING + UV_OK + PYTHON_OK + ASK_TOOL + APP_OK + hint
 
 
-def test_bootstrap_conflict(tmp_path, bootstrap):
+@pytest.mark.parametrize("kind", ["conflict", "non-executable", "dangling", "directory"])
+def test_bootstrap_conflict(tmp_path, bootstrap, kind):
     (tmp_path / "bin/uv").symlink_to(tmp_path / "fake-uv")
-    (tmp_path / "bin/wx-dlh").symlink_to(tmp_path / "fake-app")
-    (tmp_path / "tool bin/wx-dlh").symlink_to(tmp_path / "fake-uv")
+    candidate = tmp_path / "tool bin/wx-dlh"
+    if kind == "conflict":
+        (tmp_path / "bin/wx-dlh").symlink_to(tmp_path / "fake-app")
+        candidate.symlink_to(tmp_path / "fake-uv")
+    elif kind == "non-executable":
+        candidate.touch()
+    elif kind == "dangling":
+        candidate.symlink_to(tmp_path / "missing")
+    else:
+        candidate.mkdir()
     code, out, events = bootstrap("yes\n")
     assert out == CHECKING + UV_OK + BOOT_STOP + PROJECT + "\n"
     assert code == 1 and events == ["uv --version", "uv tool dir --bin"]
@@ -2692,13 +2937,18 @@ def test_windows_store_hash(files, monkeypatch, docker, output, code, state):
 @pytest.mark.parametrize("check", [True, False])
 def test_missing_output_is_check_only(machine, monkeypatch, capsys, lang, output, check):
     case, header, groups = next(row.values for row in check_cases() if row.id == "linux-LANG")
-    stream = io.StringIO()
+    stream = io.TextIOWrapper(io.BytesIO())
+    settings = []
     if output == "closed":
         stream.close()
     elif output == "gone":
         stream = None
     else:
-        stream = SimpleNamespace(write=sys.stdout.write, isatty=lambda: False)
+        stream = SimpleNamespace(
+            write=sys.stdout.write,
+            isatty=lambda: False,
+            reconfigure=lambda **kw: settings.append(kw),
+        )
     with monkeypatch.context() as p:
         check_machine(machine, p, case, lang)
         p.setattr(sys, "stdout", stream)
@@ -2708,11 +2958,45 @@ def test_missing_output_is_check_only(machine, monkeypatch, capsys, lang, output
     if not check:
         expected.append(AGAIN)
     if output == "write-only":
+        assert settings == [{"errors": "replace"}]
         assert not error
         assert_screen(out, lang, expected)
     else:
         assert not out
         assert_screen(error, lang, expected)
+
+
+@pytest.mark.parametrize(
+    "failure,code", [(BrokenPipeError, 1), (ValueError, 1), (KeyboardInterrupt, 130)]
+)
+def test_broken_output(machine, monkeypatch, capsys, failure, code):
+    writes = []
+
+    def fail(text):
+        writes.append(text)
+        if len(writes) == 1 or failure is ValueError:
+            raise failure(PRIVATE)
+        raise BrokenPipeError(PRIVATE)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sys.stdout, "write", fail)
+        assert main(["setup", "--check", "--lang", "en"]) == code
+    assert writes == ["System", STOP[1]]
+    assert capsys.readouterr() == ("", "")
+
+
+def test_broken_output_after_refusal(terminal, monkeypatch):
+    write = sys.stdout.write
+
+    def fail_on_stop(text):
+        if text == STOP[1]:
+            raise BrokenPipeError(PRIVATE)
+        return write(text)
+
+    monkeypatch.setattr(sys.stdout, "write", fail_on_stop)
+    code, out = terminal(host(), "")
+    assert code == 1
+    assert_screen(out, "en", [CHOOSE, INVALID])
 
 
 @pytest.mark.parametrize(
