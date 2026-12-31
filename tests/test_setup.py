@@ -2219,7 +2219,7 @@ exec "$HOME/bin/unlink" "$3"
     executable(
         "bin/python3",
         '[ "$*" = "--version" ] || exit 9\necho python >> "$HOME/events"\n'
-        '[ "$FAIL" != broken ] || exit 18\necho "Python 3.11.2"\n',
+        '[ "$FAIL" != broken ] || exit 18\necho "${PYTHON_VERSION-Python 3.11.2}"\n',
     )
     executable("bin/xcode-select", 'echo private >&2\n[ "$*" = "-p" ] && [ "$FAIL" != broken ]\n')
     executable(
@@ -2265,6 +2265,7 @@ case "$*" in
     [ "$FAIL" != find ] || exit 24
     if [ -f "$HOME/py" ]; then
         [ "$FAIL" != recheck ] || { echo private >&2; exit 26; }
+        [ -z "$FIND_WARNING" ] || echo "$FIND_WARNING" >&2
         echo "${PYTHON_PATH-$HOME/py}"
     else
         echo "${MISSING-error: No interpreter found for Python 3.12}" >&2
@@ -2433,7 +2434,7 @@ def test_bootstrap_existing_after_uv(tmp_path, bootstrap):
         "yes\n",
         UV_VERSION="uv 0.8.5 (build)",
         APP_VERSION="wx-dlh 1.0.0rc1+local",
-        APP_HELP="usage: wx-dlh setup [--check] [--lang]\noptions:",
+        APP_HELP="options:\n  --lang {zh,en}\n  --check",
     )
     assert code == 0
     assert log == [
@@ -2530,7 +2531,7 @@ def test_bootstrap_failure(bootstrap, tmp_path, fail, expected, steps, help_text
     "key,reply,steps,url,last",
     [
         ("UV_VERSION", value, "", UV_HELP, "uv --version")
-        for value in ("", "other 1.0", "uv 1x.2", "uv 0.8.5\nprivate")
+        for value in ("", "other 1.0", "uv unknown")
     ]
     + [
         ("TOOL_DIR", value, UV_OK, UV_HELP, "uv tool dir --bin")
@@ -2538,11 +2539,11 @@ def test_bootstrap_failure(bootstrap, tmp_path, fail, expected, steps, help_text
     ]
     + [
         ("APP_VERSION", value, UV_OK, PROJECT, "app --version")
-        for value in ("", "uv 1.0", "wx-dlh 1.0.0\nprivate")
+        for value in ("", "uv 1.0", "wx-dlh unknown")
     ]
     + [
         ("APP_HELP", value, UV_OK + APP_OK, PROJECT, "app setup --help")
-        for value in ("", "unexpected", "wx-dlh setup --check", "--lang", "other --check\n--lang")
+        for value in ("", "unexpected", "wx-dlh setup --check", "wx-dlh setup --lang")
     ],
 )
 def test_bootstrap_bad_probe(tmp_path, bootstrap, key, reply, steps, url, last):
@@ -2553,13 +2554,47 @@ def test_bootstrap_bad_probe(tmp_path, bootstrap, key, reply, steps, url, last):
     assert out == CHECKING + steps + BOOT_STOP + url + "\n"
 
 
-@pytest.mark.parametrize("path", ["", "relative", "/python\nprivate"])
+@pytest.mark.parametrize("version", ["", "other 3.12", "Python unknown"])
+def test_bootstrap_bad_python_version(bootstrap, version):
+    code, out, log = bootstrap("y\n", PYTHON_VERSION=version)
+    assert code == 1 and log == ["python"]
+    assert out == CHECKING + BOOT_STOP + PYTHON_HELP + "\n"
+
+
+@pytest.mark.parametrize(
+    "key,version",
+    [
+        (
+            "PYTHON_VERSION",
+            "Python 3.10.14 (39dc8d3c85a7, Aug 27 2026, 10:00:00)\n[PyPy 7.3.17 with GCC 10.2.1]",
+        ),
+        ("APP_VERSION", "wx-dlh 1.0.1.dev0"),
+        ("APP_VERSION", "wx-dlh 1.0.0.post1"),
+    ],
+)
+def test_bootstrap_valid_versions(bootstrap, key, version):
+    code, out, log = bootstrap("y\ny\ny\n", **{key: version})
+    assert code == 0 and log[-1] == "app setup"
+    assert out.startswith(CHECKING + PYTHON_OK)
+
+
 @pytest.mark.parametrize("installed", [False, True])
-def test_bootstrap_bad_python_path(tmp_path, bootstrap, path, installed):
+def test_bootstrap_python_find_warning(tmp_path, bootstrap, installed):
     (tmp_path / "bin/uv").symlink_to(tmp_path / "fake-uv")
     if installed:
         (tmp_path / "py").touch()
-    code, out, log = bootstrap("y\ny\n", PYTHON_PATH=path, MISSING="No Python 3.12 found")
+    code, out, log = bootstrap("y\ny\n", FIND_WARNING="warning: Ignoring unknown setting")
+    assert code == 0 and log[-1] == "app setup"
+    assert ("uv python install 3.12" in log) is not installed
+    assert "warning:" not in out
+
+
+@pytest.mark.parametrize("installed", [False, True])
+def test_bootstrap_empty_python_find(tmp_path, bootstrap, installed):
+    (tmp_path / "bin/uv").symlink_to(tmp_path / "fake-uv")
+    if installed:
+        (tmp_path / "py").touch()
+    code, out, log = bootstrap("y\ny\n", PYTHON_PATH="", MISSING="No Python 3.12 found")
     assert code == 1 and log[-1] == "uv python find --no-python-downloads 3.12"
     steps = "" if installed else ASK_PYTHON
     assert out == CHECKING + UV_OK + PYTHON_OK + steps + BOOT_STOP + PYTHON_HELP + "\n"
@@ -2584,7 +2619,6 @@ $Source = '{ARCHIVE}'
 $UvHelp = '{UV_HELP}'
 $PythonHelp = '{PYTHON_HELP}'
 $Project = '{PROJECT}'
-$AbsolutePath = '^(?:[a-z]:[\\/]|\\\\)[^\r\n]*\z'
 $OriginalPath = $env:PATH
 $Downloads = $env:UV_PYTHON_DOWNLOADS
 $NoModify = $env:UV_NO_MODIFY_PATH
@@ -2614,16 +2648,14 @@ function Confirm-Install([string]$Description, [string]$HelpUrl) {{
 }}
 
 function Invoke-Checked([string]$File, [string[]]$Arguments, [string]$HelpUrl) {{
-    $output = & $File @Arguments 2>&1
+    $output = if ($Arguments[0] -eq 'tool') {{ & $File @Arguments 2>$null }} else {{ & $File @Arguments 2>&1 }}
     if ($LASTEXITCODE -ne 0) {{ Stop-Bootstrap $LASTEXITCODE $HelpUrl }}
     return ($output -join [Environment]::NewLine).Trim()
 }}
 
 function Test-Version([string]$File, [string]$Name, [string]$HelpUrl) {{
     $version = Invoke-Checked $File @('--version') $HelpUrl
-    if ($version -notmatch "^$Name [0-9]+\.[0-9]+(\.[0-9]+)?((a|b|rc)[0-9]+)?([+ ][^\r\n]*)?$") {{
-        Stop-Bootstrap 1 $HelpUrl
-    }}
+    if ($version -notmatch "^$Name [0-9]+\.[0-9]+") {{ Stop-Bootstrap 1 $HelpUrl }}
     Write-Host "$Name --version OK"
 }}
 
@@ -2650,7 +2682,7 @@ function Find-Wizard {{
     $app = $entry.Path
     if ($Uv) {{
         $dir = Invoke-Checked $Uv @('tool', 'dir', '--bin') $UvHelp
-        if ($dir -notmatch $AbsolutePath) {{ Stop-Bootstrap 1 $UvHelp }}
+        if (!$dir -or ![IO.Path]::IsPathRooted($dir)) {{ Stop-Bootstrap 1 $UvHelp }}
         $candidate = Join-Path $dir 'wx-dlh.exe'
         if (Test-Path -LiteralPath $candidate) {{
             if ($app -and $app -ne $candidate) {{ Stop-Bootstrap 1 $Project }}
@@ -2665,9 +2697,7 @@ function Start-Wizard([string]$App) {{
     $env:PATH = "$(Split-Path -Parent $App);$env:PATH"
     Test-Version $App 'wx-dlh' $Project
     $usage = Invoke-Checked $App @('setup', '--help') $Project
-    if (!$usage.Contains('wx-dlh setup') -or !$usage.Contains('--check') -or !$usage.Contains('--lang')) {{
-        Stop-Bootstrap 1 $Project
-    }}
+    if (!$usage.Contains('--check') -or !$usage.Contains('--lang')) {{ Stop-Bootstrap 1 $Project }}
     $wizardPath = $env:PATH
     $env:PATH = $OriginalPath
     if (!(Find-Application 'wx-dlh.exe')) {{
@@ -2692,7 +2722,7 @@ function Find-Python {{
     $output = & $Uv @arguments 2>&1
     $code = $LASTEXITCODE
     if ($code -eq 0) {{
-        if (($output -join [Environment]::NewLine) -notmatch $AbsolutePath) {{ Stop-Bootstrap 1 $PythonHelp }}
+        if (!$output) {{ Stop-Bootstrap 1 $PythonHelp }}
         return $true
     }}
     if (($output -join ' ') -match 'No interpreter found|No Python 3\.12') {{ return $false }}
@@ -2724,7 +2754,7 @@ UV_NO_MODIFY_PATH=1
             & $shell -NoProfile -File $file
             if ($LASTEXITCODE -ne 0) {{ Stop-Bootstrap $LASTEXITCODE $UvHelp }}
         }} finally {{
-            Remove-Item -LiteralPath $file -Force -ErrorAction Stop
+            Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
         }}
         $Uv = Find-Uv
         if (!$Uv) {{ Stop-Bootstrap 1 "{REOPEN}$UvHelp" }}

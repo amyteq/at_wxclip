@@ -27,9 +27,9 @@ confirm() {
 
 # A broken command must not be mistaken for a missing one.
 check_version() {
-    local output pattern="^$2 [0-9]+[.][0-9]+([.][0-9]+)?((a|b|rc)[0-9]+)?([+ ].*)?$"
+    local output
     output=$("$1" --version 2>&1) || stop "$?" "$3"
-    [[ "$output" != *$'\n'* && "$output" =~ $pattern ]] || stop 1 "$3"
+    [[ "$output" == "$2 "[0-9]*.[0-9]* ]] || stop 1 "$3"
     printf '%s --version OK\n' "$1"
 }
 
@@ -69,7 +69,7 @@ start_wizard() {
     export PATH="${app%/*}:$PATH"
     check_version wx-dlh wx-dlh "$project"
     help=$(wx-dlh setup --help 2>&1) || stop "$?" "$project"
-    [[ "$help" == *"wx-dlh setup"*--check* && "$help" == *--lang* ]] || stop 1 "$project"
+    [[ "$help" == *--check* && "$help" == *--lang* ]] || stop 1 "$project"
     if ! PATH=$original_path command -v wx-dlh >/dev/null; then
         printf '新终端找不到 wx-dlh。A new terminal will not find wx-dlh.\n'
         if [[ -n $uv_path ]]; then
@@ -137,7 +137,7 @@ ${python_install[*]}" "$python_help"
     "${python_install[@]}" || stop "$?" "$python_help"
     found=$("${find_python[@]}" 2>&1) || stop "$?" "$python_help"
 fi
-[[ "$found" == /* && "$found" != *$'\n'* ]] || stop 1 "$python_help"
+[[ -n "$found" ]] || stop 1 "$python_help"
 
 tool_install=(uv tool install --python 3.12 "$source_spec")
 confirm "从 GitHub 为当前用户安装 wx-dlh 和所声明的依赖。

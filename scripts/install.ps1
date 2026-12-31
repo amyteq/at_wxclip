@@ -3,7 +3,6 @@ $Source = 'wx-dlh @ https://github.com/amyteq/at_wxclip/archive/refs/heads/main.
 $UvHelp = 'https://docs.astral.sh/uv/getting-started/installation/'
 $PythonHelp = 'https://www.python.org/downloads/'
 $Project = 'https://github.com/amyteq/at_wxclip'
-$AbsolutePath = '^(?:[a-z]:[\\/]|\\\\)[^\r\n]*\z'
 $OriginalPath = $env:PATH
 $Downloads = $env:UV_PYTHON_DOWNLOADS
 $NoModify = $env:UV_NO_MODIFY_PATH
@@ -33,16 +32,14 @@ function Confirm-Install([string]$Description, [string]$HelpUrl) {
 }
 
 function Invoke-Checked([string]$File, [string[]]$Arguments, [string]$HelpUrl) {
-    $output = & $File @Arguments 2>&1
+    $output = if ($Arguments[0] -eq 'tool') { & $File @Arguments 2>$null } else { & $File @Arguments 2>&1 }
     if ($LASTEXITCODE -ne 0) { Stop-Bootstrap $LASTEXITCODE $HelpUrl }
     return ($output -join [Environment]::NewLine).Trim()
 }
 
 function Test-Version([string]$File, [string]$Name, [string]$HelpUrl) {
     $version = Invoke-Checked $File @('--version') $HelpUrl
-    if ($version -notmatch "^$Name [0-9]+\.[0-9]+(\.[0-9]+)?((a|b|rc)[0-9]+)?([+ ][^\r\n]*)?$") {
-        Stop-Bootstrap 1 $HelpUrl
-    }
+    if ($version -notmatch "^$Name [0-9]+\.[0-9]+") { Stop-Bootstrap 1 $HelpUrl }
     Write-Host "$Name --version OK"
 }
 
@@ -69,7 +66,7 @@ function Find-Wizard {
     $app = $entry.Path
     if ($Uv) {
         $dir = Invoke-Checked $Uv @('tool', 'dir', '--bin') $UvHelp
-        if ($dir -notmatch $AbsolutePath) { Stop-Bootstrap 1 $UvHelp }
+        if (!$dir -or ![IO.Path]::IsPathRooted($dir)) { Stop-Bootstrap 1 $UvHelp }
         $candidate = Join-Path $dir 'wx-dlh.exe'
         if (Test-Path -LiteralPath $candidate) {
             if ($app -and $app -ne $candidate) { Stop-Bootstrap 1 $Project }
@@ -84,9 +81,7 @@ function Start-Wizard([string]$App) {
     $env:PATH = "$(Split-Path -Parent $App);$env:PATH"
     Test-Version $App 'wx-dlh' $Project
     $usage = Invoke-Checked $App @('setup', '--help') $Project
-    if (!$usage.Contains('wx-dlh setup') -or !$usage.Contains('--check') -or !$usage.Contains('--lang')) {
-        Stop-Bootstrap 1 $Project
-    }
+    if (!$usage.Contains('--check') -or !$usage.Contains('--lang')) { Stop-Bootstrap 1 $Project }
     $wizardPath = $env:PATH
     $env:PATH = $OriginalPath
     if (!(Find-Application 'wx-dlh.exe')) {
@@ -111,7 +106,7 @@ function Find-Python {
     $output = & $Uv @arguments 2>&1
     $code = $LASTEXITCODE
     if ($code -eq 0) {
-        if (($output -join [Environment]::NewLine) -notmatch $AbsolutePath) { Stop-Bootstrap 1 $PythonHelp }
+        if (!$output) { Stop-Bootstrap 1 $PythonHelp }
         return $true
     }
     if (($output -join ' ') -match 'No interpreter found|No Python 3\.12') { return $false }
@@ -143,7 +138,7 @@ UV_NO_MODIFY_PATH=1
             & $shell -NoProfile -File $file
             if ($LASTEXITCODE -ne 0) { Stop-Bootstrap $LASTEXITCODE $UvHelp }
         } finally {
-            Remove-Item -LiteralPath $file -Force -ErrorAction Stop
+            Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
         }
         $Uv = Find-Uv
         if (!$Uv) { Stop-Bootstrap 1 "请重开终端。Reopen your terminal. $UvHelp" }
