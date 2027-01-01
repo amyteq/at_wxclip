@@ -3324,6 +3324,53 @@ def test_closed_before_window(tablet):
     assert_no_video()
 
 
+@pytest.mark.parametrize("win", [False, True])
+def test_closed_inactive_bad_picture(tablet, win):
+    page = tablet.picture(1)
+    page.write_bytes(b"broken")
+    stamp(page, OPENED)
+    tablet.links = [OTHER_LINK]
+    args = batch_args()
+    original = redroid.save_result(args)
+    assert original[0] == 5 and original[1]["reason"] == "no_active_media"
+    closed_clip(tablet)
+    tablet.scores[clip()] = 0.9 if win else 0.1
+    result = redroid.save_result(args)
+    assert tablet.compared == [clip()] * 9
+    if win:
+        assert_video(result, clip())
+    else:
+        assert result == original
+        assert_no_video()
+
+
+def test_closed_inactive_old_picture(tablet):
+    old = stamp(tablet.picture(1), OPENED - 1)
+    tablet.links = [OTHER_LINK]
+    closed_clip(tablet)
+    tablet.scores = {old: 0.45, clip(): 0.50}
+    args = batch_args()
+    args.recent_only = False
+    code, result = redroid.save_result(args)
+    assert code == 5 and result["reason"] == "no_active_media"
+    assert old in tablet.compared and clip() in tablet.compared
+    assert_no_video()
+
+
+def test_closed_inactive_picture_timeout(replay):
+    t = replay.t
+    broken_picture(t, "timeout-then-png", recent=True)
+    t.picture(2)
+    t.links = [OTHER_LINK]
+    closed_clip(t)
+    t.scores[clip()] = 0.1
+    args = batch_args()
+    args.recent_only = False
+    code, result = redroid.save_result(args)
+    assert code == 1 and result["reason"] == "tool_error"
+    assert_no_video()
+
+
 def test_closed_neighbor_first(tablet):
     path = tablet.add(data=clip()[:-2])
     neighbor = closed_clip(tablet, data=clip(b"neighbor")).read_bytes()
@@ -3427,10 +3474,58 @@ def test_closed_skips_conflicts_and_posts(tablet, case):
         assert_no_video()
 
 
-@pytest.mark.parametrize("failure", ["probe", "empty", "decode", "timeout"])
+@pytest.mark.parametrize("missing", ["first", "last"])
+def test_closed_post_without_open_files(tablet, missing):
+    for page in picture_post(tablet):
+        stamp(page, OPENED)
+    closed_clip(tablet)
+    tablet.links = [] if missing == "first" else [OTHER_LINK]
+
+    def change(n):
+        if n == 2:
+            tablet.links = [OTHER_LINK] if missing == "first" else []
+
+    tablet.on_screen = change
+    code, result = redroid.save_result(batch_args())
+    if missing == "first":
+        assert code == 4 and result["reason"] == "order_unconfirmed"
+    else:
+        assert code == 1 and result["reason"] == "source_changed"
+    assert not tablet.transfers and not tablet.compared
+    assert_no_video()
+
+
+def test_run_closed_post_retries(replay, capsys):
+    t = replay.t
+    pages = picture_post(t, order=(1, 2, 3) * 2)
+    t.links.clear()
+    closed_clip(t, when=OPENED + 3)
+
+    def restore(n):
+        if len(replay.saves) == 2:
+            t.links = [OTHER_LINK]
+
+    t.on_screen = restore
+    assert batch(replay, capsys)["saved"] == 1
+    assert replay.saves == [(4, "pictures", "order_unconfirmed")] * 2 + [(0, "pictures", None)]
+    assert len(t.transfers) == 3 and clip() not in t.compared
+    [bundle] = Path("process").iterdir()
+    assert [p.read_bytes() for p in sorted(bundle.glob("*.png"))] == [p.read_bytes() for p in pages]
+
+
+def test_closed_optional_tail(tablet):
+    closed_clip(tablet)
+    tablet.tools.rules.append(("-show_frames", subprocess.CompletedProcess([], 1, "", "")))
+    assert_video(redroid.save_result(batch_args()), clip())
+    assert len(tablet.tools.calls_matching("-show_frames")) == 1
+
+
+@pytest.mark.parametrize("failure", ["probe", "empty", "decode", "timeout", "missing", "launch"])
 def test_closed_decoder_failure(tablet, monkeypatch, failure):
     data = closed_clip(tablet, data=clip(b"bad")).read_bytes()
     closed_clip(tablet, "good")
+    if failure == "missing":
+        monkeypatch.setattr(shutil, "which", lambda name: None if name == "ffprobe" else name)
 
     def reject(argv, **kwargs):
         if "-show_streams" in argv and Path(argv[-1]).read_bytes() == data:
@@ -3440,6 +3535,8 @@ def test_closed_decoder_failure(tablet, monkeypatch, failure):
                 return subprocess.CompletedProcess(argv, 0, "{}", "")
             if failure == "timeout":
                 raise subprocess.TimeoutExpired(argv, 1)
+            if failure == "launch":
+                raise OSError
         if (
             failure == "decode"
             and "-filter_complex" in argv
@@ -3450,7 +3547,7 @@ def test_closed_decoder_failure(tablet, monkeypatch, failure):
 
     monkeypatch.setattr(subprocess, "run", reject)
     result = redroid.save_result(batch_args())
-    if failure == "timeout":
+    if failure in ("timeout", "missing", "launch"):
         assert result[0] == 1 and result[1]["reason"] == "tool_error"
         assert_no_video()
     else:
@@ -3500,8 +3597,19 @@ def test_run_closed_rejected(replay, capsys, case):
         assert report["skipped"] == 1 and row["reason"] == case
         if case == "removed":
             assert replay.saves == [(5, None, "no_active_media")] and not t.transfers
+            assert len(replay.scans) == 4
         else:
             assert row["duration_s"] == 1801 and len(t.transfers) == 1
+    assert_no_video()
+
+
+def test_run_closed_notice_with_partial(replay, capsys):
+    replay.notice = "Removed"
+    replay.t.add(data=clip()[:-1])
+    closed_clip(replay.t, when=OPENED + 3)
+    report = batch(replay, capsys)
+    assert report["stop"] == "bottom" and report["reasons"] == {"size": 1}
+    assert not replay.t.transfers
     assert_no_video()
 
 
@@ -3660,6 +3768,25 @@ def test_run_closed_reopen(replay, capsys):
     assert copied == [windows[0], *windows]
     assert Counter(t.compared) == {clip(): 18, current: 9}
     assert next(Path("download").glob("*.mp4")).read_bytes() == current
+
+
+def test_run_closed_reopen_long(replay, capsys):
+    t = replay.t
+    path = t.add()
+    t.holes[path.stat().st_ino] = len(clip()) - 1
+    closed_clip(t, when=OPENED + 3)
+    t.scores[clip()] = 0.1
+
+    def reopen(action):
+        if action == BACK and replay.events.count("stamp") == 1:
+            t.links.clear()
+            growing_preload(replay)
+
+    replay.on_input = reopen
+    report = batch(replay, capsys)
+    assert report["reasons"] == {"possible_long": 1} and rows()[0]["attempts"] == 2
+    assert replay.saves == [(3, "video", "hole")] * 2 and len(t.transfers) == 2
+    assert_no_video()
 
 
 def test_run_five_closed_then_sixth(replay, capsys):

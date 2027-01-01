@@ -1250,7 +1250,7 @@ def observe(args, temp):
             start = captured
             listing = scan(args)
         if bar:
-            if not listing or count and count != bar[0]:
+            if not listing or listing.get("root_from_dir") or count and count != bar[0]:
                 raise Stop("order_unconfirmed", "pictures")
             count, page = bar
             if page:
@@ -1271,7 +1271,7 @@ def observe(args, temp):
             break
         time.sleep(min(1, 7 * count + 4 - elapsed) if count else 1)
     inactive = not listing or not count and not listing["media_open"]
-    if inactive and args.command != "redroid-run":
+    if inactive and (args.command != "redroid-run" or getattr(args, "notice", None)):
         raise Stop("no_active_media")
     if inactive or count or listing["pictures"] or args.opened_at_ns is not None:
         latest = scan(args)
@@ -1279,7 +1279,7 @@ def observe(args, temp):
             raise Stop("no_active_media")
         if not listing:
             listing = dict(latest, media_open=False)
-        if not latest or latest["root"] != listing["root"]:
+        if not latest or latest["root"] != listing["root"] or count and latest.get("root_from_dir"):
             raise Stop("source_changed")
         # Directory lookup skips originals. Otherwise listed versions must still be present.
         if not latest.get("root_from_dir") and not {i["token"] for i in listing["pictures"]} <= {
@@ -1338,7 +1338,7 @@ def decode_image(source, png, *, run=text_run):
         raise Stop("unsupported", "pictures")
 
 
-def picture_candidates(args, items, directory, *, strict):
+def picture_candidates(args, items, directory, *, strict, error=None):
     batch = hasattr(args, "before_publish")
 
     def run(argv, **kwargs):
@@ -1347,7 +1347,6 @@ def picture_candidates(args, items, directory, *, strict):
         return result
 
     pictures = []
-    error = None
     for item in sorted(items, key=lambda p: p["token"]):
         raw = directory / f"{item['token']}.raw"
         digest = receive(args, item, raw)
@@ -1440,7 +1439,7 @@ def video_candidates(args, items, stack, *, late_root=None):
                 continue
             raise
         try:
-            info = media.probe(path, run=late_run if late else text_run)
+            info = media.probe(path, run=text_run)
             if not math.isfinite(info.duration) or info.duration <= 0:
                 raise Stop("unsupported", "video")
             if late:
@@ -1471,7 +1470,7 @@ def picture_rounds(args, items, stack, *, strict):
     yield pictures, error
     # A run opened this post itself, so it asks for the slow comparison only when needed.
     if older and not args.recent_only:
-        extra, error = picture_candidates(args, older, directory, strict=strict)
+        extra, error = picture_candidates(args, older, directory, strict=strict, error=error)
         # Replay the whole comparison in the same token order as an unfiltered scan.
         yield sorted(pictures + extra, key=lambda c: c.info.path), error
 
@@ -1482,16 +1481,12 @@ def _save(args, temp):
     if batch:
         args.late_videos = listing.get("late", ())
     inactive = not count and not listing["media_open"]
-    if inactive and getattr(args, "notice", None):
-        # Let playback confirm the same unavailability notice after this attempt.
-        raise Stop("no_active_media")
     if unread_bar and len(set(pages.values())) < count:
         raise Stop("order_unconfirmed", "pictures")
     # Only whole screenshot comparisons overlap. Join workers before removing staged files.
     with ExitStack() as stack, ThreadPoolExecutor(max_workers=5) as pool:
-        rounds = picture_rounds(
-            args, listing["pictures"], stack, strict=bool(count) or not listing["videos"]
-        )
+        strict = bool(count) or (not inactive and not listing["videos"])
+        rounds = picture_rounds(args, listing["pictures"], stack, strict=strict)
         if count:
             for pictures, _ in rounds:
                 selected = choose_pages(pool, pictures, pages)
@@ -1507,7 +1502,7 @@ def _save(args, temp):
         videos, partial = video_candidates(args, listing["videos"], stack)
         for pictures, error in rounds:
             if inactive:
-                break
+                continue
             try:
                 winner, moments = match_screens(
                     pool, screens, pictures, videos, unread_bar, error, batch=batch

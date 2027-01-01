@@ -1467,7 +1467,7 @@ def playback(tablet, progress, reopened):
             seconds = None if reason == "unsupported" else progress.growing(args.max_seconds)
             if skipped := long(seconds):
                 return skipped
-            if seconds and 0 < seconds <= args.max_seconds and len(progress.samples[-1][1]) == 1:
+            if seconds and len(progress.samples[-1][1]) == 1:
                 progress.budget = max(180, seconds * 2 + 60)
     return outcome("failed", reason, **info)
 
