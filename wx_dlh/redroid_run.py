@@ -547,7 +547,7 @@ class Card:
                 require(fraction(gray, PAGE, self.x + offset, self.y, 18, h) < 0.5, "card_layout")
         if self.top_known and self.end < END:
             require(h >= SHORT, "card_layout")
-            self.fingerprint(gray)
+            self.fingerprint(gray, self.cover_top(gray))
             sample = self.cover
         else:
             self.text, self.cover = "", None
@@ -555,14 +555,17 @@ class Card:
             sample = crop(gray, self.x + 20, self.y, 512, visible)[::17]
         self.plain = bool(sample) and max(sample) - min(sample) < 4
 
-    def fingerprint(self, gray):
+    def cover_top(self, gray):
+        return next(y for y in range(self.y, self.end) if not gray_row(gray, self.x, y))
+
+    def fingerprint(self, gray, top):
         mask = crop(gray, self.x + 52, self.end - 136, 480, 130).translate(BLACK)
         require(any(mask[-40 * 480 :]), "card_layout")
         self.text = digest(mask)
         # Keep the moving right edge and the lower-right like counter out of the sample.
-        dy = (self.end - 136 - self.y - 80) // 8
+        dy = (self.end - 136 - top - 80) // 8
         self.cover = [
-            sum(crop(gray, self.x + 20 + i * 32, self.y + 8 + j * dy, 32, dy)) // (32 * dy)
+            sum(crop(gray, self.x + 20 + i * 32, top + 8 + j * dy, 32, dy)) // (32 * dy)
             for j in range(8)
             for i in range(16)
         ]
@@ -618,7 +621,7 @@ class Gallery:
         if top != b.y:
             # Compare the same visible slice before restoring a possibly clipped top.
             visible = Card(a.x, b.y + dy, a.end)
-            visible.fingerprint(self.gray)
+            visible.fingerprint(self.gray, b.cover_top(new.gray) + dy)
             return visible.matches(b)
         return a.matches(b, aligned=not swiped or a.plain)
 
