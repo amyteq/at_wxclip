@@ -16,7 +16,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from statistics import pstdev
-from threading import Event, Lock
+from threading import Barrier, Event, Lock
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -24,7 +24,7 @@ import pytest
 
 from tests.conftest import PROBE_OUTPUT, SCENE_OUTPUT, FakeRunner, write_still
 from wx_dlh import media, pipeline, redroid, redroid_run
-from wx_dlh.__main__ import main
+from wx_dlh.__main__ import build_parser, main
 
 DATE = "2024-02-29"
 OPENED = 1_700_000_000_000_000_001
@@ -100,6 +100,7 @@ class Tablet:
         self.image.mkdir()
         self.links = []
         self.hole = None
+        self.holes = {}
         self.transfers = []
         self.decoded = []
         self.compared = []
@@ -138,6 +139,8 @@ class Tablet:
     def add(self, name="xWT111", data=None):
         path = self.video / name
         path.write_bytes(clip() if data is None else data)
+        # Keep preloaded fixtures on the synthetic guest's clock, even after BACK.
+        os.utime(path, ns=(OPENED - 1, OPENED - 1))
         self.links.append("/data/" + CACHE + "/video/" + name)
         return path
 
@@ -180,6 +183,8 @@ class Tablet:
 
         def seek(fd, offset, whence):
             if whence == os.SEEK_HOLE:
+                if self.holes and os.fstat(fd).st_ino in self.holes:
+                    return self.holes[os.fstat(fd).st_ino]
                 if self.hole is not None and offset > self.hole >= 0:
                     return os.fstat(fd).st_size
                 if self.hole == -1:
@@ -2903,7 +2908,7 @@ class Replay:
             if name == "ffmpeg" and "crop=1168:25:0:1618,format=gray" in argv:
                 self.t.screens.append(int(self.t.now))
                 self.t.on_screen(len(self.t.screens))
-            if name == "limactl" and argv[-1] == "scan":
+            if name == "limactl" and argv[10] == "scan":
                 self.scans.append(self.t.now)
             return self.t.run(argv, **kw)
         if isinstance(data, str):
@@ -2950,6 +2955,748 @@ def batch(ui, capsys, *options, code=0):
 def rows():
     assert "Synthetic" not in BOOK.read_text()
     return [json.loads(line) for line in BOOK.read_text().splitlines()]
+
+
+def batch_args():
+    args = build_parser().parse_args(RUN)
+    args.opened_at_ns = OPENED
+    args.before_publish = lambda: None
+    args.title = args.author = ""
+    args.card_date = DATE
+    args.recent_only = True
+    return args
+
+
+def closed_clip(t, name="late", data=None, when=OPENED):
+    path = t.add(name, data)
+    t.links.pop()
+    stamp(path, when)
+    return path
+
+
+def assert_video(result, data):
+    code, saved = result
+    assert code == 0 and saved["status"] == "saved" and saved["kind"] == "video"
+    [video] = Path("download").glob("*.mp4")
+    [row] = logs()
+    assert video == Path(saved["path"]).relative_to(Path.cwd()) and video.read_bytes() == data
+    assert row["sha256"] == saved["sha256"] == hashlib.sha256(data).hexdigest()
+
+
+def assert_no_video():
+    assert not logs() and not list(Path("download").glob("*"))
+
+
+@pytest.mark.parametrize("case", ["partial", "equal", "newer", "preload", "last", "during"])
+def test_batch_closed_completion(tablet, case, monkeypatch):
+    args = batch_args()
+    data = clip(b"current")
+    if case == "partial":
+        path = tablet.add(data=data[:-2])
+    elif case != "during":
+        path = closed_clip(tablet, data=data, when=OPENED + int(case == "newer"))
+    if case == "last":
+        stamp(tablet.picture(1), OPENED - 1)
+        tablet.links.pop()
+        tablet.add("preload", clip()[:-1])
+        args.recent_only = False
+    if case == "equal":
+        tablet.links.append(OTHER_LINK)
+
+    def finish(n):
+        if n != 2:
+            return
+        if case == "partial":
+            path.write_bytes(data)
+            stamp(path, OPENED + 1)
+        if case in ("partial", "last"):
+            tablet.links.clear()
+        if case == "preload":
+            tablet.add("preload", clip()[:-1])
+        if case == "during":
+            closed_clip(tablet, data=data)
+
+    listings = []
+    scan = redroid.scan
+
+    def record(args):
+        result = scan(args)
+        listings.append(json.loads(json.dumps(result)))
+        return result
+
+    tablet.on_screen = finish
+    monkeypatch.setattr(redroid, "scan", record)
+    assert_video(redroid.save_result(args), data)
+    first, last = listings
+    [item] = last["late"]
+    if case == "during":
+        assert first is None
+    elif case == "partial":
+        [initial] = first["videos"]
+        assert initial["identity"] == item["identity"] and initial["token"] != item["token"]
+        assert initial["have"] == len(data) - 2 and "late" not in first
+    else:
+        assert first["late"] == [item] and first["root"] == last["root"]
+    if case == "last":
+        assert first["pictures"] and not last["pictures"]
+        assert "root_from_dir" not in first and last["root_from_dir"] is True
+    assert last["media_open"] == (case == "preload")
+    assert len(last["videos"]) == int(case == "preload")
+    assert tablet.transfers == [item["token"]] and tablet.compared == [data] * 9
+    calls = [a[10:] for a in tablet.calls if Path(a[0]).name == "limactl"]
+    assert calls == [["scan", str(OPENED)]] * 2 + [[item["token"], str(OPENED), last["root"]]]
+
+
+@pytest.mark.parametrize("case", ["null", "root", "missing", "missing_with_late"])
+def test_batch_inactive_with_cached_picture(tablet, case):
+    page = tablet.picture(1)
+    tablet.links = [OTHER_LINK]
+
+    def change(n):
+        if n != 2:
+            return
+        if case == "null":
+            tablet.links.clear()
+        elif case == "root":
+            root = tablet.finder.parent
+            root.rename(root.with_name("b" * 32))
+            tablet.links = [OTHER_LINK.replace("a" * 32, "b" * 32)]
+        else:
+            page.unlink()
+            if case == "missing_with_late":
+                closed_clip(tablet)
+
+    tablet.on_screen = change
+    code, result = redroid.save_result(batch_args())
+    if case == "missing_with_late":
+        assert code == 1 and result["reason"] == "source_changed"
+    else:
+        assert code == 5 and result["reason"] == "no_active_media"
+    assert not tablet.transfers and not tablet.compared
+    assert_no_video()
+
+
+@pytest.mark.parametrize("complete", [True, False])
+def test_closed_first_version_priority(tablet, complete):
+    data = clip(b"current")
+    path = tablet.add(data=data if complete else data[:-2])
+    stamp(path, OPENED)
+
+    def finish(n):
+        if n == 2:
+            if not complete:
+                path.write_bytes(data)
+                stamp(path, OPENED + 1)
+            tablet.links.clear()
+
+    tablet.on_screen = finish
+    tablet.scores[data] = 0.1
+    code, result = redroid.save_result(batch_args())
+    assert tablet.compared == [data] * 9 and len(tablet.transfers) == 1
+    if complete:
+        assert code == 4 and result["reason"] == "no_match"
+    else:
+        assert code == 3 and result["reason"] == "size"
+        assert (result["have"], result["need"], result["duration_s"]) == (
+            len(data) - 2,
+            len(data),
+            12.5,
+        )
+    assert_no_video()
+
+
+def test_closed_account_scope(tablet, monkeypatch):
+    cache = tablet.finder.parent.parent
+    sentinel = tablet.finder / "sidebranch"
+    sentinel.mkdir()
+    secret = sentinel / "secret"
+    secret.write_bytes(clip(b"secret"))
+    (cache / ("b" * 32)).symlink_to(tablet.finder.parent, target_is_directory=True)
+    (cache / ("c" * 32)).mkdir()
+    (cache / ("c" * 32) / "finder").symlink_to(tablet.finder, target_is_directory=True)
+    linked = cache / ("D" * 32) / "finder"
+    linked.mkdir(parents=True)
+    (linked / "video").symlink_to(sentinel, target_is_directory=True)
+    for name in ("abc", "g" * 32, "e" * 33):
+        video = cache / name / "finder/video"
+        video.mkdir(parents=True)
+        (video / "private").write_bytes(clip())
+    tablet.picture(1)
+    tablet.links.clear()
+    script = redroid.vm_script()
+    opened = []
+    original = os.open
+
+    def track(name, flags, *, dir_fd=None):
+        assert flags & os.O_NOFOLLOW and not flags & (os.O_CREAT | os.O_WRONLY | os.O_RDWR)
+        fd = original(name, flags, dir_fd=dir_fd)
+        opened.append(name)
+        return fd
+
+    def read(request="scan"):
+        return tablet.execute(script, ["-", "tablet", request, str(OPENED)])
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "open", track)
+        assert read() == (0, b"null")
+        assert read("video-" + "0" * 64) == (22, b"")
+        closed_clip(tablet, "current")
+        code, raw = read()
+        assert code == 0 and all(s not in raw for s in (b"/", b"current", b"a" * 32, b"secret"))
+        listing = json.loads(raw)
+        assert not listing["media_open"] and listing["pictures"] == listing["videos"] == []
+        [item] = listing["late"]
+        token = item["token"]
+        assert read(token) == (0, clip() + hashlib.sha256(clip()).digest())
+        second = cache / ("f" * 32) / "finder/video"
+        second.mkdir(parents=True)
+        (second / "neighbor").write_bytes(clip(b"another"))
+        assert read(token) == (22, b"") and read() == (0, b"null")
+        tablet.links.append(OTHER_LINK)
+        assert json.loads(read()[1])["late"] == [item]
+        assert read(token)[0] == 0
+        tablet.links.append(OTHER_LINK.replace("a" * 32, "f" * 32))
+        assert read() == read(token) == (24, b"")
+    assert {"sidebranch", "secret", "private", "abc", "g" * 32, "e" * 33}.isdisjoint(opened)
+    assert opened.count("image") == 1  # Only the active-root scan.
+
+
+@pytest.mark.parametrize("opened", [False, True])
+def test_closed_invalid_neighbors(tablet, monkeypatch, opened):
+    current = tablet.add() if opened else closed_clip(tablet)
+    closed_clip(tablet, "finder_video_img_bgm_track")
+    closed_clip(tablet, "partial", clip()[:-1])
+    closed_clip(tablet, "bad", b"bad box")
+    closed_clip(tablet, "old", when=OPENED - 1)
+    gone = closed_clip(tablet, "gone")
+    tablet.holes[closed_clip(tablet, "hole").stat().st_ino] = len(clip()) - 1
+    (tablet.video / "dir").mkdir()
+    (tablet.video / "link").symlink_to(current)
+    (tablet.video / "another").hardlink_to(closed_clip(tablet, "hard"))
+    original_list = os.listdir
+    original_open = os.open
+    reads = []
+
+    def listing(fd):
+        names = original_list(fd)
+        if gone.name in names:
+            gone.unlink()
+        return sorted(names, key=lambda n: n == current.name)
+
+    def record(name, flags, *, dir_fd=None):
+        if not flags & os.O_DIRECTORY:
+            reads.append(name)
+        return original_open(name, flags, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "listdir", listing)
+    execute = tablet.execute
+
+    def tracked(script, argv):
+        with patch.object(os, "open", record):
+            return execute(script, argv)
+
+    monkeypatch.setattr(tablet, "execute", tracked)
+    assert_video(redroid.save_result(batch_args()), clip())
+    assert set(reads) == {current.name, "partial", "bad", "hole"}
+    assert len(tablet.transfers) == 1
+
+
+@pytest.mark.parametrize("change", ["gone", "replace", "partial", "during", "hash"])
+def test_closed_transfer_changes(tablet, monkeypatch, change):
+    path = closed_clip(tablet)
+    pread = os.pread
+
+    def vanish(fd, n, offset):
+        data = pread(fd, n, offset)
+        if n == len(clip()):
+            path.unlink()
+        return data
+
+    def mutate():
+        if change == "gone":
+            path.unlink()
+        elif change == "replace":
+            closed_clip(tablet, "replacement").replace(path)
+        elif change == "partial":
+            path.write_bytes(clip()[:-1])
+        elif change == "during":
+            monkeypatch.setattr(os, "pread", vanish)
+        else:
+            tablet.alter = lambda b: b[:-1] + bytes([b[-1] ^ 1])
+
+    tablet.before_copy = mutate
+    code, result = redroid.save_result(batch_args())
+    assert (code, result["reason"]) == (
+        (1, "hash_mismatch") if change == "hash" else (5, "no_active_media")
+    )
+    assert len(tablet.transfers) == 1 and not tablet.compared
+    assert_no_video()
+
+
+@pytest.mark.parametrize("failure", ["symlink", "bad", "version", "picture", "root", "copy"])
+def test_batch_preserves_source_guards(tablet, failure):
+    path = tablet.add()
+    neighbor = closed_clip(tablet)
+    if failure == "symlink":
+        path.unlink()
+        path.symlink_to(neighbor)
+    elif failure == "bad":
+        path.write_bytes(b"invalid")
+    elif failure == "version":
+        tablet.before_copy = lambda: stamp(path, OPENED + 1)
+    elif failure == "picture":
+        page = tablet.picture(1)
+        tablet.on_screen = lambda n: page.write_bytes(PNG + b"changed") if n == 2 else None
+    else:
+        other = tablet.finder.parent.parent / ("B" * 32) / "finder/video"
+        other.mkdir(parents=True)
+
+        def switch(n):
+            if n == 2:
+                tablet.links = [OTHER_LINK.replace("a" * 32, "B" * 32)]
+
+        if failure == "copy":
+            tablet.links = [OTHER_LINK]
+            tablet.before_copy = lambda: switch(2)
+        else:
+            tablet.on_screen = switch
+    code, result = redroid.save_result(batch_args())
+    reason = {"symlink": "unsafe_path", "bad": "unsupported"}.get(failure, "source_changed")
+    assert code == 1 and result["reason"] == reason
+    assert not tablet.compared
+    assert_no_video()
+
+
+@pytest.mark.parametrize("options", [(), FILTER])
+def test_closed_single_card_isolation(tablet, capsys, options):
+    closed_clip(tablet)
+    assert invoke(capsys, 5, *options)["reason"] == "no_active_media"
+    assert not tablet.transfers and not tablet.compared
+    old = stamp(tablet.picture(1), OPENED - 1)
+    recent = stamp(tablet.picture(2), OPENED)
+    tablet.scores.update({old: 0.90, recent: 0.10})
+    assert invoke(capsys, 0, *options)["kind"] == "pictures"
+    assert Counter(tablet.compared) == {recent: 18 if options else 9, old: 9}
+    requests = [a[10:] for a in tablet.calls if Path(a[0]).name == "limactl"]
+    assert requests == [["scan"]] * 3 + [[token] for token in tablet.transfers]
+    assert len(tablet.transfers) == 2 and all(t.startswith("image-") for t in tablet.transfers)
+
+
+@pytest.mark.parametrize("win", [False, True])
+@pytest.mark.parametrize("reason", ["size", "hole", "no_match", "no_active_media", "multiple"])
+def test_closed_retry_result(tablet, reason, win):
+    data = clip(b"opening video")
+    if reason == "no_match":
+        tablet.add(data=data)
+        tablet.scores[data] = 0.1
+    elif reason != "no_active_media":
+        opened = tablet.add(data=data if reason == "hole" else data[:-2])
+        if reason == "hole":
+            tablet.holes[opened.stat().st_ino] = len(data) - 2
+        if reason == "multiple":
+            tablet.add("another", clip()[:-1])
+    args = batch_args()
+    original = redroid.save_result(args)
+    code, result = original
+    assert code == {"size": 3, "hole": 3, "no_active_media": 5}.get(reason, 4)
+    assert result["reason"] == ("multiple_candidates" if reason == "multiple" else reason)
+    assert_no_video()
+    tablet.transfers.clear()
+    closed_clip(tablet)
+    tablet.scores[clip()] = 0.90 if win else 0.1
+    retry = redroid.save_result(args)
+    assert len(tablet.transfers) == 1 + int(reason == "no_match")
+    assert tablet.compared.count(clip()) == 9 and len(tablet.screens) == 18
+    if win:
+        assert_video(retry, clip())
+    else:
+        assert retry == original
+        assert_no_video()
+
+
+def test_closed_before_window(tablet):
+    closed_clip(tablet, when=OPENED - 1)
+    args = batch_args()
+    assert redroid.scan(args) is None
+    code, result = redroid.save_result(args)
+    assert code == 5 and result["reason"] == "no_active_media"
+    assert not tablet.transfers and not tablet.compared
+    assert_no_video()
+
+
+def test_closed_neighbor_first(tablet):
+    path = tablet.add(data=clip()[:-2])
+    neighbor = closed_clip(tablet, data=clip(b"neighbor")).read_bytes()
+    tablet.scores[neighbor] = 0.12
+    args = batch_args()
+    code, result = redroid.save_result(args)
+    assert code == 3 and result["reason"] == "size" and len(tablet.transfers) == 1
+    assert_no_video()
+    path.write_bytes(clip())
+    stamp(path, OPENED + 1)
+    tablet.links.clear()
+    assert_video(redroid.save_result(args), clip())
+    assert len(tablet.transfers) == 3 and Counter(tablet.compared) == {neighbor: 18, clip(): 9}
+
+
+@pytest.mark.parametrize("competitor", ["open", "picture"])
+@pytest.mark.parametrize("score", [0.41, 0.40])
+def test_closed_competition(tablet, competitor, score):
+    closed_clip(tablet)
+    if competitor == "picture":
+        other = stamp(tablet.picture(1), OPENED)
+    else:
+        other = tablet.add(data=clip(b"other")).read_bytes()
+    tablet.picture(2)
+    tablet.scores = {other: score, clip(): 0.50}
+    result = redroid.save_result(batch_args())
+    # A close score can cancel outstanding comparisons in the second round.
+    retries = tablet.compared.count(clip())
+    assert 1 <= retries <= 9 and Counter(tablet.compared) == {other: 9 + retries, clip(): retries}
+    assert len(tablet.transfers) == 2 and len(tablet.screens) == 9
+    if score == 0.40:
+        assert retries == 9
+        assert_video(result, clip())
+    else:
+        assert result[0] == 4 and result[1]["reason"] == "no_match"
+        assert_no_video()
+
+
+def test_closed_too_close_preserves_miss(tablet, monkeypatch):
+    tablet.add(data=clip()[:-1])
+    first = closed_clip(tablet).read_bytes()
+    second = closed_clip(tablet, "other", clip(b"other")).read_bytes()
+    tablet.scores = {first: 0.72, second: 0.65}
+    match = redroid.match_screens
+    reasons = []
+
+    def record(*args, **kwargs):
+        try:
+            return match(*args, **kwargs)
+        except redroid.Stop as exc:
+            reasons.append(exc.reason)
+            raise
+
+    monkeypatch.setattr(redroid, "match_screens", record)
+    code, result = redroid.save_result(batch_args())
+    assert reasons == ["close_scores"] and code == 3 and result["reason"] == "size"
+    assert len(tablet.transfers) == 2
+    assert_no_video()
+
+
+def test_closed_wrong_clock(tablet):
+    video_moments(tablet, [{0}, {2.7}, {4.7}, {6.7}, {1.223991}])
+    tablet.links.clear()
+    stamp(tablet.video / "xWT111", OPENED)
+    code, result = redroid.save_result(batch_args())
+    assert code == 5 and result["reason"] == "no_active_media"
+    assert tablet.screens == [0, 2, 4, 6, 8] and tablet.compared == [clip()] * 5
+    assert_no_video()
+
+
+@pytest.mark.parametrize("case", ["close", "screens", "picture", "pages", "missing"])
+def test_closed_skips_conflicts_and_posts(tablet, case):
+    data = closed_clip(tablet, data=clip(b"neighbor")).read_bytes()
+    if case in ("pages", "missing"):
+        for page in picture_post(tablet):
+            stamp(page, OPENED)
+        if case == "missing":
+            tablet.scores[PNG + b"\2"] = 0.1
+    else:
+        tablet.add()
+        if case == "picture":
+            stamp(tablet.picture(1), OPENED)
+            tablet.scores[clip()] = 0.6
+        else:
+            other = tablet.add("second", clip(b"second")).read_bytes()
+            if case == "screens":
+                tablet.scores = {clip(): [0.9] + [0.1] * 8, other: [0.1] + [0.9] * 8}
+    code, result = redroid.save_result(batch_args())
+    assert data not in tablet.compared
+    assert len(tablet.transfers) == (3 if case in ("pages", "missing") else 2)
+    if case == "pages":
+        assert code == 0 and result["kind"] == "pictures"
+        assert [p.read_bytes() for p in sorted(Path(result["path"]).glob("*.png"))] == [
+            PNG + bytes([i]) for i in (1, 2, 3)
+        ]
+    else:
+        assert code == (3 if case == "missing" else 4)
+        assert result["reason"] == {"close": "close_scores", "missing": "missing_pages"}.get(
+            case, "multiple_candidates"
+        )
+        assert_no_video()
+
+
+@pytest.mark.parametrize("failure", ["probe", "empty", "decode", "timeout"])
+def test_closed_decoder_failure(tablet, monkeypatch, failure):
+    data = closed_clip(tablet, data=clip(b"bad")).read_bytes()
+    closed_clip(tablet, "good")
+
+    def reject(argv, **kwargs):
+        if "-show_streams" in argv and Path(argv[-1]).read_bytes() == data:
+            if failure == "probe":
+                return subprocess.CompletedProcess(argv, 1, "", "")
+            if failure == "empty":
+                return subprocess.CompletedProcess(argv, 0, "{}", "")
+            if failure == "timeout":
+                raise subprocess.TimeoutExpired(argv, 1)
+        if (
+            failure == "decode"
+            and "-filter_complex" in argv
+            and Path(argv[argv.index("-i") + 1]).read_bytes() == data
+        ):
+            return subprocess.CompletedProcess(argv, 1, "", "")
+        return tablet.run(argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", reject)
+    result = redroid.save_result(batch_args())
+    if failure == "timeout":
+        assert result[0] == 1 and result[1]["reason"] == "tool_error"
+        assert_no_video()
+    else:
+        assert_video(result, clip())
+
+
+@pytest.mark.parametrize("neighbors", [0, 1, 2])
+@pytest.mark.parametrize("reuse", [False, True])
+def test_run_open_first(replay, capsys, neighbors, reuse):
+    t = replay.t
+    t.add()
+    if reuse:
+        invoke(capsys)
+        replay.scans.clear()
+        t.transfers.clear()
+        t.compared.clear()
+    for i in range(neighbors):
+        closed_clip(t, f"late-{i}", clip(bytes([i])), OPENED + 3)
+    report = batch(replay, capsys)
+    assert report["already_saved" if reuse else "saved"] == 1 and len(logs()) == 1
+    assert len(t.transfers) == 1 and t.compared == [clip()] * 9
+    start = replay.scans[0] - 10
+    assert replay.save_times == [(start + 30, start + 38)]
+    assert replay.scans == [start + i for i in (10, 20, 30, 30, 38)]
+
+
+@pytest.mark.parametrize("case", ["removed", "too_long", "intro"])
+def test_run_closed_rejected(replay, capsys, case):
+    t = replay.t
+    closed_clip(t, when=OPENED + 3)
+    if case == "removed":
+        replay.notice = "This video has been deleted"
+    if case == "too_long":
+        t.tools.rules[0] = ("-show_streams", PROBE_OUTPUT.replace("7.476009", "1801"))
+        t.times = list(range(64))
+    if case == "intro":
+        t.add("other", clip(b"other"))
+        t.scores = {clip(b"other"): 0.1, clip(): ([0.90] + [0.10] * 8) * 10}
+        t.details = dict.fromkeys(range(90), bytes([0, 255]) * (146 * 142 // 2))
+    report = batch(replay, capsys)
+    [row] = rows()
+    if case == "intro":
+        assert report["failed"] == 1 and row["reason"] == "no_match"
+        assert len(replay.saves) > 1 and set(replay.saves) == {(4, "video", "no_match")}
+        assert t.compared.count(clip()) == len(replay.saves) * 9
+    else:
+        assert report["skipped"] == 1 and row["reason"] == case
+        if case == "removed":
+            assert replay.saves == [(5, None, "no_active_media")] and not t.transfers
+        else:
+            assert row["duration_s"] == 1801 and len(t.transfers) == 1
+    assert_no_video()
+
+
+def test_run_closed_same_pool(replay, capsys, monkeypatch):
+    t = replay.t
+    t.add("open", clip(b"open"))
+    t.scores[clip(b"open")] = 0.10
+    closed_clip(t, when=OPENED + 3)
+    pools, completed = [], []
+    synchronize = Barrier(5, timeout=5)
+    match = redroid.match_screens
+    tool = replay.tool
+
+    def compare(pool, *args, **kwargs):
+        assert replay.active == 0 and len(completed) == len(pools)
+        pools.append(pool)
+        result = match(pool, *args, **kwargs)
+        assert replay.active == 0
+        completed.append(len(t.compared))
+        return result
+
+    def count(argv, **kwargs):
+        if "-filter_complex" in argv and len(t.compared) in (0, 9):
+            synchronize.wait()
+        if Path(argv[0]).name == "limactl" and len(argv) == 13:
+            assert completed == [9] and replay.active == 0
+        return tool(argv, **kwargs)
+
+    monkeypatch.setattr(redroid, "match_screens", compare)
+    replay.tool = count
+    assert batch(replay, capsys)["saved"] == 1
+    assert completed == [9, 27] and pools[0] is pools[1]
+    assert replay.peak == 5 and replay.active == 0
+    assert len(t.screens) == 9 and len(set(t.transfers)) == len(t.transfers) == 2
+
+
+def growing_preload(replay):
+    data = clip(b"").replace(struct.pack(">I", 12500), struct.pack(">I", 2_460_000))
+    path = replay.t.add("long", data[:-8] + struct.pack(">I4s", 40_000_000, b"mdat"))
+
+    def grow(command):
+        if command == "limactl" and replay.page == PLAYER:
+            os.truncate(path, 6_000_000 + len(replay.scans) * 1000)
+
+    replay.before = grow
+
+
+@pytest.mark.parametrize("case", ["first", "retry", "moving", "still"])
+def test_run_closed_with_growing_preload(replay, capsys, case):
+    t = replay.t
+    replay.moving = case != "still"
+    growing_preload(replay)
+    closed_clip(t, when=OPENED + 3)
+    if case == "retry":
+        t.scores[clip()] = [0.1] * 9 + [0.9] * 9
+    elif case != "first":
+        t.scores[clip()] = 0.1
+    report = batch(replay, capsys)
+    start = replay.scans[0] - 10
+    assert replay.save_times[0] == (start + 30, start + 38)
+    if case != "first":
+        assert replay.save_times[1] == (start + 53, start + 61)
+    assert len(t.transfers) == len(replay.saves)
+    if case in ("first", "retry"):
+        assert report["saved"] == 1 and len(replay.saves) == (1 if case == "first" else 2)
+        assert next(Path("download").glob("*.mp4")).read_bytes() == clip()
+    else:
+        assert set(replay.saves) == {(3, "video", "size")}
+        if case == "moving":
+            assert len(replay.saves) == 2 and report["reasons"] == {"possible_long": 1}
+        else:
+            assert report["failed"] == 1 and report["reasons"] == {"size": 1}
+            assert replay.save_times[-1][1] >= start + 285
+        assert_no_video()
+
+
+@pytest.mark.parametrize("seconds,budget", [(600, 1260), (2460, 300)])
+def test_run_closed_budget(replay, monkeypatch, capsys, seconds, budget):
+    progress = redroid_run.Progress()
+    monkeypatch.setattr(redroid_run, "Progress", lambda: progress)
+    growth_replay(replay, monkeypatch, [1, 2, 3, 4], seconds=seconds)
+    scan = redroid.scan
+
+    def listing(args):
+        return dict(scan(args), late=[dict(identity="late", have=200, need=200)])
+
+    monkeypatch.setattr(redroid, "scan", listing)
+    assert batch(replay, capsys)["reasons"] == {"size": 1}
+    assert progress.budget == budget and progress.seen_late == {"late"}
+
+
+def test_closed_progress_thresholds(replay):
+    progress = redroid_run.Progress()
+    replay.page, replay.moving = PLAYER, True
+    tablet = SimpleNamespace(
+        args=None, player=lambda: (SimpleNamespace(gray=replay.screen()), None, False)
+    )
+    late = dict(identity="late", have=100, need=100)
+    video = dict(identity="long", have=4_000_000, need=30_000_000, duration_s=2460)
+    with patch.object(redroid, "scan", return_value=dict(videos=[video], late=[late])):
+        for _ in range(3):
+            progress.observe(tablet)
+    assert progress.moving()
+    miss = dict(reason="size", need=30_000_000, duration_s=2460)
+    for gap, have, expected in [
+        (0, 5_000_000, None),
+        (15, 5_000_001, None),
+        (14, 5_000_002, None),
+        (15, 5_000_003, 2460),
+    ]:
+        replay.t.sleep(gap)
+        assert progress.unfinished(dict(miss, have=have)) == expected
+    progress.note_late([dict(late, identity="another")])
+    replay.t.sleep(15)
+    assert progress.unfinished(dict(miss, have=6_000_000)) is None
+
+
+def test_closed_idle_once(replay):
+    progress = redroid_run.Progress()
+    args = batch_args()
+    tablet = SimpleNamespace(args=args, player=lambda: (None, None, False))
+    replay.t.sleep(60)
+    path = closed_clip(replay.t)
+    progress.observe(tablet)
+    assert progress.left() == 90
+    replay.t.sleep(30)
+    stamp(path, OPENED + 1)
+    progress.observe(tablet)
+    assert progress.left() == 60
+    replay.t.sleep(60)
+    progress.observe(tablet)
+    assert progress.left() == 0
+
+
+def test_run_closed_reopen(replay, capsys):
+    t = replay.t
+    path = t.add("open", clip(b"opening"))
+    t.holes[path.stat().st_ino] = len(clip()) - 1
+    first = closed_clip(t, when=OPENED + 3)
+    t.scores[clip()] = [0.10] * 18 + [0.90] * 9
+    current = clip(b"new")
+    windows = []
+
+    def opened(action):
+        if replay.page == PLAYER:
+            windows.append(OPENED + len(replay.inputs) - 1)
+            if len(windows) == 2:
+                assert first.stat().st_mtime_ns < windows[-1]
+                closed_clip(t, "current", current, windows[-1])
+
+    replay.on_input = opened
+    assert batch(replay, capsys, "--min-pause", "20", "--max-pause", "20")["saved"] == 1
+    assert replay.saves == [(3, "video", "hole")] * 2 + [(0, "video", None)]
+    assert rows()[0]["attempts"] == len(windows) == 2
+    copied = [int(a[11]) for a in t.calls if Path(a[0]).name == "limactl" and len(a) == 13]
+    assert copied == [windows[0], *windows]
+    assert Counter(t.compared) == {clip(): 18, current: 9}
+    assert next(Path("download").glob("*.mp4")).read_bytes() == current
+
+
+def test_run_five_closed_then_sixth(replay, capsys):
+    t = replay.t
+    replay.pages = six_cards()
+    clips = [clip(bytes([i])) for i in range(5)]
+    actions = []
+
+    def play(action):
+        if action == BACK:
+            t.links.clear()
+            replay.before = lambda command: None
+        if replay.page != PLAYER:
+            return
+        n = len(actions)
+        actions.append(action)
+        if n == 5:
+            replay.notice = "Removed"
+            return
+        closed_clip(t, f"current-{n}", clips[n], OPENED + len(replay.inputs) - 1)
+        if n == 1:
+            growing_preload(replay)
+        elif n > 1:
+            t.links.append(OTHER_LINK)
+
+    replay.on_input = play
+    report = batch(replay, capsys, "--min-pause", "0", "--max-pause", "0")
+    assert report["bottom"] and report["saved"] == 5 and report["failed"] == 0
+    assert report["seen"] == 6 and report["reasons"] == {"removed": 1}
+    assert len(actions) == 6 and actions[-1] == "tap 873 836"
+    assert replay.saves == [(0, "video", None)] * 5 + [(5, None, "no_active_media")]
+    records = {r["sha256"]: r for r in logs()}
+    assert len(records) == len(list(Path("download").glob("*.mp4"))) == 5
+    for row, data in zip(rows()[:5], clips, strict=True):
+        assert row["status"] == "saved" and row["sha256"] == hashlib.sha256(data).hexdigest()
+        assert (Path("download") / records[row["sha256"]]["name"]).read_bytes() == data
+    assert len(t.transfers) == 5 and replay.active == 0 and replay.peak <= 5
 
 
 @pytest.mark.parametrize(
@@ -5765,7 +6512,7 @@ def test_run_card_preload_hole(replay, capsys):
 
     def hole(argv, **kw):
         result = replay.run(argv, **kw)
-        if argv[-1] == "scan":
+        if argv[10:11] == ["scan"]:
             listing = json.loads(result.stdout)
             for video in listing["videos"]:
                 if video["have"] < video["need"]:
