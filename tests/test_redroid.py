@@ -29,6 +29,7 @@ from wx_dlh.__main__ import build_parser, main
 DATE = "2024-02-29"
 OPENED = 1_700_000_000_000_000_001
 FILTER = ("--opened-at-ns", str(OPENED))
+BAR_CROP = "crop=1168:59:0:1584,format=gray"
 LINK = "https://weixin.qq.com/sph/OfflineTest"
 
 
@@ -260,7 +261,8 @@ class Tablet:
                 index = Path(argv[argv.index("-i") + 1]).read_bytes()[-1] - 1
                 data = self.details[index]
             else:
-                data = self.frames[min(len(self.screens) - 1, len(self.frames) - 1)]
+                assert filters == BAR_CROP
+                data = bar_band(self.frames[min(len(self.screens) - 1, len(self.frames) - 1)])
         elif tool in {"ffmpeg", "ffprobe", "tesseract"}:
             assert kw["text"]
             if "--list-langs" in argv:
@@ -1455,6 +1457,69 @@ def bar(count, page, fraction=0.25, gap=13):
     return bytes(strip)
 
 
+def bar_band(strip, top=1618):
+    """Keep single-strip fixtures, padding only at the screen/crop boundary."""
+    if len(strip) == 1168 * 59:
+        return strip
+    assert len(strip) == 1168 * 25
+    return bytes(1168 * (top - 1584)) + strip + bytes(1168 * (1618 - top))
+
+
+@pytest.mark.parametrize(
+    "top,count,page", [(1618, 10, 10), (1618, 12, 3), (1618, 5, 1), (1610, 9, 5), (1584, 8, 7)]
+)
+def test_three_position_bar(replay, top, count, page):
+    replay.page = PLAYER
+    replay.t.frames = [bar_band(bar(count, page), top)] * 2
+    with patch.object(redroid, "_gray_crop", wraps=redroid._gray_crop) as crop:
+        screen = redroid_run.Screen(SimpleNamespace(serial="test", tablet_date=DATE))
+        assert screen.player() == (None, True)
+        assert crop.call_count == 1 and crop.call_args.args[1] == "format=gray"
+    assert redroid.read_screen_bar(screen.gray[1584 * 1168 : 1643 * 1168]) == (count, page)
+
+
+def combine_bars(*strips):
+    # Only the seven sampled rows carry ink, even in the overlapping windows.
+    band = bytearray([100]) * (1168 * 59)
+    for offset, strip in zip((0, 26, 34), strips, strict=True):
+        if strip:
+            band[(offset + 9) * 1168 : (offset + 16) * 1168] = strip[9 * 1168 : 16 * 1168]
+    return bytes(band)
+
+
+@pytest.mark.parametrize(
+    "strips,expected",
+    [
+        ((1, "suspect", None), (4, 1)),
+        (("suspect", None, "transition"), (4, None)),
+        ((1, None, 1), "suspect"),
+        ((None, 2, 3), "suspect"),
+        ((1, 2, 3), "suspect"),
+        ((None, "suspect", None), "suspect"),
+        ((None, None, None), None),
+    ],
+)
+def test_bar_screen_consensus(strips, expected):
+    samples = {p: bar(4, p) for p in (1, 2, 3)}
+    samples.update(suspect=unreadable_bar(), transition=bar(4, 1, 1))
+    band = combine_bars(*(samples.get(key) for key in strips))
+    if expected == "suspect":
+        with pytest.raises(redroid.Stop, match="order_unconfirmed") as error:
+            redroid.read_screen_bar(band)
+        assert error.value.kind == "pictures"
+    else:
+        assert redroid.read_screen_bar(band) == expected
+
+
+def test_bar_same_prior_at_exactly_three_positions():
+    band = bar_band(double_border(), 1614)
+    with patch.object(redroid, "read_bar", wraps=redroid.read_bar) as read:
+        assert redroid.read_screen_bar(band, 8) is None
+    assert [call.args for call in read.call_args_list] == [
+        (band[y * 1168 : (y + 25) * 1168], 8) for y in (0, 26, 34)
+    ]
+
+
 @pytest.mark.parametrize("count", [2, 4, 6, 15])
 def test_bar_position(count):
     for page in (1, 2, count):
@@ -1478,6 +1543,36 @@ def test_bar_brightness_follows_background(background):
         for v in map(levels.get, bar(6, 3))
     )
     assert redroid.read_bar(strip) == (6, 3)
+
+
+@pytest.mark.parametrize("top", [1584, 1610, 1618])
+@pytest.mark.parametrize("background", [150, 153, 160, 171])
+def test_bar_light_footer(top, background):
+    scale = bytes.maketrans(
+        bytes([100, 157, 116]),
+        bytes(round(background + a * (255 - background)) for a in (0, 0.37, 0.10)),
+    )
+    assert redroid.read_screen_bar(bar_band(bar(6, 3).translate(scale), top)) == (6, 3)
+
+
+@pytest.mark.parametrize(
+    "top,played,unplayed,space",
+    [
+        (
+            1618,
+            [167, 175, 200, 199, 199, 175, 165],
+            [167, 169, 176, 175, 175, 167, 165],
+            [167, 167, 167, 166, 166, 165, 165],
+        ),
+        (1610, [156, 166, 193, 193, 193, 165, 155], [156, 159, 165, 165, 165, 157, 154], [156] * 7),
+    ],
+)
+def test_bar_blended_edges(top, played, unplayed, space):
+    strip = bytearray(bar(9, 5))
+    for x, ink in enumerate(strip[11 * 1168 : 12 * 1168]):
+        for y, value in enumerate({157: played, 116: unplayed, 100: space}[ink], 9):
+            strip[y * 1168 + x] = value
+    assert redroid.read_screen_bar(bar_band(strip, top)) == (9, 5)
 
 
 @pytest.mark.parametrize("base,seed", [(247, 24), (250, 2)])
@@ -1514,6 +1609,32 @@ def cover(strip, start, end, value=100):
     for y in (11, 12, 13):
         damaged[y * 1168 + start : y * 1168 + end] = bytes([value]) * (end - start)
     return bytes(damaged)
+
+
+def test_bar_half_the_midpoints_under_footer_text():
+    strip = bar(8, 1).translate(bytes.maketrans(bytes([100, 157, 116]), bytes([160, 195, 170])))
+    for left, right in [(66, 151), (363, 383), (645, 665), (898, 990)]:
+        strip = cover(strip, left, right, 180)
+    row = strip[12 * 1168 + 27 : 12 * 1168 + 1142]
+    assert row.count(180) == 217
+    assert all(160 in row[x - 13 : x] for x in range(141, 1115, 141))
+    assert sum(row[x] in (195, 170) for x in range(64, 1115, 141)) == 4
+    assert redroid.read_bar(strip) == (8, 1)
+    for left, right in [(222, 242), (155, 168)]:
+        with pytest.raises(redroid.Stop, match="order_unconfirmed"):
+            redroid.read_bar(cover(strip, left, right, 180))
+
+
+@pytest.mark.parametrize("total,multiple,possible", [(4, 2, True), (6, 2, False), (4, 3, True)])
+def test_bar_half_threshold_only_for_three_or_more_midpoints(total, multiple, possible):
+    levels = [0.1] * 1115
+    n = total * multiple
+    # Obscure half the extra gaps of just this subdivision.
+    extra = [i for i in range(1, n) if i % multiple]
+    for i in extra[::2]:
+        right = round(i * 1128 / n)
+        levels[right - 13 : right] = [-1] * 13
+    assert redroid._finer_possible(levels, total, 13, n) is possible
 
 
 def crossed(strip, start, end):
@@ -1616,6 +1737,30 @@ def test_crossed_bar_rejects_contradictory_progress():
 
 def test_unbroken_progress_line():
     assert redroid.read_bar(bar(1, 1)) is None
+
+
+def double_border():
+    strip = bytearray([160]) * (1168 * 25)
+    for x, ink in enumerate(bar(2, 1)[11 * 1168 : 12 * 1168]):
+        if ink != 100:
+            strip[14 * 1168 + x] = strip[15 * 1168 + x] = 140
+    return bytes(strip)
+
+
+def test_bar_double_border_is_suspect():
+    with pytest.raises(redroid.Stop, match="order_unconfirmed"):
+        redroid.read_bar(double_border())
+
+
+@pytest.mark.parametrize("top", [1584, 1610, 1618])
+def test_bar_negative_screens(top):
+    rng = random.Random(135)
+    video = rng.randbytes(1168 * 25)
+    caption = crossed(bytes([100]) * (1168 * 25), 100, 350)
+    for strip in (bar(1, 1), caption, video):
+        assert redroid.read_screen_bar(bar_band(strip, top)) is None
+    with pytest.raises(redroid.Stop, match="order_unconfirmed"):
+        redroid.read_screen_bar(bar_band(double_border(), top))
 
 
 @pytest.mark.parametrize("kind", ["pictures", "video"])
@@ -1785,7 +1930,7 @@ def test_redroid_real_bar_crop(tmp_path):
         timeout=20,
     )
     strip = redroid.bar_crop(path)
-    assert len(strip) == 1168 * 25 and redroid.read_bar(strip) == (6, 3)
+    assert len(strip) == 1168 * 59 and redroid.read_screen_bar(strip) == (6, 3)
 
 
 def picture_scores(t, order):
@@ -1801,6 +1946,27 @@ def picture_post(t, order=(2, 3, 1), times=(1, 2, 3)):
     t.add("finder_video_img_bgm_audio", b"invalid")
     (t.image / "finder_image_thumb_image_1").write_bytes(b"invalid")
     return originals
+
+
+def test_picture_bar_moves_between_pages(tablet, capsys):
+    originals = picture_post(tablet)
+    tablet.frames = [
+        bar_band(strip, y) for strip, y in zip(tablet.frames, (1584, 1610, 1618), strict=True)
+    ]
+    result = invoke(capsys)
+    assert result["status"] == "saved" and result["kind"] == "pictures"
+    assert sum(BAR_CROP in call for call in tablet.calls) == len(tablet.screens) == 3
+    assert [p.read_bytes() for p in sorted(Path(result["path"]).glob("*.png"))] == [
+        p.read_bytes() for p in originals
+    ]
+
+
+def test_picture_bar_conflict_counts_as_one_suspect_screen(tablet, capsys):
+    tablet.picture(1)
+    conflict = combine_bars(bar(4, 2), bar(4, 3), unreadable_bar())
+    tablet.frames = [bar(4, 1), conflict, bar(4, 4)]
+    assert invoke(capsys, 4)["reason"] == "order_unconfirmed"
+    assert len(tablet.screens) == 3 and not tablet.transfers and not logs()
 
 
 def test_picture_post_without_open_media(tablet, capsys):
@@ -2408,9 +2574,10 @@ def unreadable_bar():
     return bytes(damaged)
 
 
-def test_redroid_missed_segments(tablet, capsys):
+@pytest.mark.parametrize("top", [1584, 1610, 1618])
+def test_redroid_missed_segments(tablet, capsys, top):
     tablet.picture(1)
-    tablet.frames = [unreadable_bar()]
+    tablet.frames = [bar_band(unreadable_bar(), top)]
     assert invoke(capsys, 4)["reason"] == "order_unconfirmed"
     assert not logs()
 
@@ -2754,7 +2921,7 @@ class Replay:
                 paint(data, (540, 277, 87, 88, 145), (430, 436, 310, 22, 110))
             else:
                 if len(self.t.frames) > 1:
-                    data[1618 * 1168 : 1643 * 1168] = self.t.frames[0]
+                    data[1584 * 1168 : 1643 * 1168] = bar_band(self.t.frames[0])
                 if self.icon:
                     player_icons(data, self.icon, self.icon_shift)
                 else:
@@ -2912,7 +3079,7 @@ class Replay:
             self.events.append("stamp")
             data = str(OPENED + len(self.inputs))
         else:
-            if name == "ffmpeg" and "crop=1168:25:0:1618,format=gray" in argv:
+            if name == "ffmpeg" and BAR_CROP in argv:
                 self.t.screens.append(int(self.t.now))
                 self.t.on_screen(len(self.t.screens))
             if name == "limactl" and argv[10] == "scan":
@@ -3057,6 +3224,8 @@ def test_batch_closed_completion(tablet, case, monkeypatch):
 @pytest.mark.parametrize("case", ["null", "root", "missing", "missing_with_late"])
 def test_batch_inactive_with_cached_picture(tablet, case):
     page = tablet.picture(1)
+    stamp(page, OPENED)
+    stamp(tablet.picture(2), OPENED)
     tablet.links = [OTHER_LINK]
 
     def change(n):
@@ -3081,6 +3250,188 @@ def test_batch_inactive_with_cached_picture(tablet, case):
         assert code == 5 and result["reason"] == "no_active_media"
     assert not tablet.transfers and not tablet.compared
     assert_no_video()
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["equal", "one", "two", "old", "miss", "prior", "close", "grid", "no-root", "notice-after"],
+)
+def test_run_inactive_picture_last_attempt(replay, capsys, case):
+    t = replay.t
+    opened = OPENED + len(ROUTE)
+    page = stamp(t.picture(1), opened - int(case == "old"))
+    if case in ("two", "close"):
+        other = stamp(t.picture(2), opened + 1)
+        if case == "two":
+            picture_scores(t, [1, 2, 0] * 12)
+        else:
+            t.scores[other] = 0.85
+    if case == "one":
+        t.scores[page] = [0.1] * 35 + [0.9]
+    if case == "prior":
+        t.scores[page] = [0.9] * 27 + [0.1] * 9
+    if case == "miss":
+        t.scores[page] = 0.49
+    if case == "grid":
+        t.fine_cells = dict.fromkeys(range(36), [0.1] * 81)
+    if case == "notice-after":
+
+        def appear(command):
+            if len(replay.saves) == 4:
+                replay.notice = "Expired"
+
+        replay.before = appear
+    t.links = [] if case == "no-root" else [OTHER_LINK]
+    report = batch(replay, capsys)
+    [row] = rows()
+    hit = case in ("equal", "one", "two")
+    reason = "order_unconfirmed" if hit else "no_active_media"
+    assert (row["status"], row["kind"], row["reason"]) == (
+        "failed",
+        "pictures" if hit else None,
+        reason,
+    )
+    assert report["bottom"] and report["failed"] == 1 and report["reasons"] == {reason: 1}
+    assert report["items"] == [dict(card=1, month="2024-02", reason=reason)]
+    assert replay.saves == [(5, None, "no_active_media")] * 4
+    start = replay.scans[0] - 10
+    assert replay.save_times == [(start + s, start + s + 8) for s in (30, 53, 76, 99)]
+    assert row["attempts"] == 1 and not list(Path("process").glob("*"))
+    if case in ("no-root", "old"):
+        assert not t.transfers
+    else:
+        assert t.compared.count(page) == 36
+    assert_no_video()
+
+
+@pytest.mark.parametrize("fresh", [True, False])
+def test_inactive_picture_uses_final_listing(tablet, fresh):
+    page = tablet.picture(1)
+    stamp(page, OPENED - int(fresh))
+    tablet.links = [OTHER_LINK]
+    tablet.on_screen = lambda n: stamp(page, OPENED - int(not fresh)) if n == 2 else None
+    args = batch_args()
+    args.recent_only = False
+    args.picture_hit = True
+    code, result = redroid.save_result(args)
+    assert code == 5 and result["reason"] == "no_active_media"
+    assert args.picture_hit is fresh and len(tablet.transfers) == int(fresh)
+    assert not logs()
+
+
+def test_inactive_picture_single_card(tablet, capsys):
+    stamp(tablet.picture(1), OPENED)
+    tablet.links = [OTHER_LINK]
+    assert invoke(capsys, 5, *FILTER)["reason"] == "no_active_media"
+    assert not tablet.transfers and not tablet.compared and not logs()
+
+
+def test_run_inactive_picture_new_card(replay, capsys):
+    replay.pages = [gallery([(12, 270, 700, 65), (590, 270, 700, 95)])]
+    stamp(replay.t.picture(1), OPENED + len(ROUTE))
+    replay.t.links = [OTHER_LINK]
+    report = batch(replay, capsys)
+    assert report["failed"] == 2 and report["reasons"] == {
+        "order_unconfirmed": 1,
+        "no_active_media": 1,
+    }
+    assert [(row["kind"], row["reason"]) for row in rows()] == [
+        ("pictures", "order_unconfirmed"),
+        (None, "no_active_media"),
+    ]
+    assert len(replay.t.transfers) == 4 and not logs()
+
+
+def test_run_inactive_picture_total_budget(replay, capsys):
+    t = replay.t
+    stamp(t.picture(1), OPENED + 3)
+    t.links = [OTHER_LINK]
+    t.before_copy = lambda: t.sleep(270)
+    report = batch(replay, capsys)
+    start = replay.scans[0] - 10
+    assert replay.save_times == [(start + 30, start + 308)]
+    assert report["failed"] == 1 and report["reasons"] == {"order_unconfirmed": 1}
+    assert not logs()
+
+
+@pytest.mark.parametrize("failure", ["transfer", "decode", "timeout", "match"])
+def test_run_inactive_picture_errors_continue(replay, capsys, failure):
+    replay.pages = [gallery([(12, 270, 700, 65), (590, 270, 700, 95)])]
+    t = replay.t
+    stamp(t.picture(1), OPENED + len(ROUTE))
+    t.links = [OTHER_LINK]
+    run = t.run
+    failures = []
+
+    def fail(argv, **kwargs):
+        if failure == "transfer" and argv[-2].startswith("image-"):
+            failures.append(failure)
+            return subprocess.CompletedProcess(argv, 22, b"", b"")
+        if "-xerror" in argv and argv[-1].endswith(".png") and failure in ("decode", "timeout"):
+            failures.append(failure)
+            if failure == "timeout":
+                raise subprocess.TimeoutExpired(argv, 1)
+            return subprocess.CompletedProcess(argv, 1, "", "")
+        if failure == "match" and "-filter_complex" in argv:
+            failures.append(failure)
+            raise subprocess.TimeoutExpired(argv, 1)
+        return run(argv, **kwargs)
+
+    def next_card(action):
+        if action == BACK and replay.inputs.count(BACK) == 1:
+            t.run = run
+            t.add()
+
+    t.run = fail
+    replay.on_input = next_card
+    report = batch(replay, capsys)
+    assert failures and report["bottom"] and report["saved"] == report["failed"] == 1
+    assert report["reasons"] == {"no_active_media": 1}
+    assert replay.saves == [(5, None, "no_active_media")] * 4 + [(0, "video", None)]
+    assert not list(Path("process").glob("*"))
+
+
+@pytest.mark.parametrize("case", ["wins", "miss", "vanished", "cover"])
+def test_run_closed_video_before_inactive_picture(replay, capsys, case):
+    t = replay.t
+    page = stamp(t.picture(1), OPENED + 3)
+    t.links = [OTHER_LINK]
+    if case == "cover":
+
+        def load(command):
+            if len(replay.saves) == 1 and len(t.links) == 1:
+                t.add()
+
+        replay.before = load
+    else:
+        closed_clip(t, when=OPENED + 3)
+    if case == "vanished":
+        run = t.run
+
+        def vanish(argv, **kwargs):
+            if len(argv) == 13 and argv[10].startswith("video-"):
+                return subprocess.CompletedProcess(argv, 22, b"", b"")
+            return run(argv, **kwargs)
+
+        t.run = vanish
+    t.scores = {page: 0.6, clip(): 0.1 if case == "miss" else 0.9}
+    report = batch(replay, capsys)
+    [row] = rows()
+    start = replay.scans[0] - 10
+    assert replay.save_times[0] == (start + 30, start + 38)
+    if case in ("wins", "cover"):
+        assert report["saved"] == 1 and (row["kind"], row["reason"]) == ("video", None)
+        assert replay.saves == [(5, None, "no_active_media")] * int(case == "cover") + [
+            (0, "video", None)
+        ]
+        assert t.compared.count(page) == (18 if case == "cover" else 9)
+        assert len(logs()) == 1
+    else:
+        assert report["failed"] == 1 and report["reasons"] == {"order_unconfirmed": 1}
+        assert row["kind"] == "pictures" and replay.saves == [(5, None, "no_active_media")] * 5
+        assert t.compared.count(page) == (90 if case == "miss" else 45)
+        assert_no_video()
+    assert not list(Path("process").glob("*"))
 
 
 @pytest.mark.parametrize("complete", [True, False])
@@ -3575,10 +3926,22 @@ def test_run_open_first(replay, capsys, neighbors, reuse):
         closed_clip(t, f"late-{i}", clip(bytes([i])), OPENED + 3)
     report = batch(replay, capsys)
     assert report["already_saved" if reuse else "saved"] == 1 and len(logs()) == 1
+    assert replay.saves == [(0, "video", None)] and rows()[0]["reason"] is None
     assert len(t.transfers) == 1 and t.compared == [clip()] * 9
     start = replay.scans[0] - 10
     assert replay.save_times == [(start + 30, start + 38)]
     assert replay.scans == [start + i for i in (10, 20, 30, 30, 38)]
+
+
+def test_run_video_without_bar_no_match(replay, capsys):
+    replay.t.add()
+    replay.t.scores[clip()] = 0.41
+    report = batch(replay, capsys)
+    start = replay.scans[0] - 10
+    assert replay.save_times == [(start + s, start + s + 8) for s in (30, 53, 76, 99, 122)]
+    assert replay.saves == [(4, "video", "no_match")] * 5
+    assert report["failed"] == 1 and report["reasons"] == {"no_match": 1}
+    assert_no_video()
 
 
 @pytest.mark.parametrize("case", ["removed", "too_long", "intro"])
@@ -3617,6 +3980,46 @@ def test_run_closed_notice_with_partial(replay, capsys):
     report = batch(replay, capsys)
     assert report["stop"] == "bottom" and report["reasons"] == {"size": 1}
     assert not replay.t.transfers
+    assert_no_video()
+
+
+def test_closed_inactive_picture_same_pool(replay, monkeypatch):
+    t = replay.t
+    stamp(t.picture(1), OPENED)
+    t.links = [OTHER_LINK]
+    closed_clip(t)
+    t.scores[clip()] = 0.7  # The picture competes with video on every screen.
+    completed, checked = [], []
+    synchronize = Barrier(5, timeout=5)
+    match, tool = redroid.match, replay.tool
+
+    def compare(screen, **kwargs):
+        if kwargs.get("videos"):
+            try:
+                return match(screen, **kwargs)
+            finally:
+                completed.append(screen)
+        assert len(completed) == 9
+        result = match(screen, **kwargs)
+        assert screen.is_file() and result.info.path.is_file()
+        checked.append(screen)
+        return result
+
+    def count(argv, **kwargs):
+        if "-filter_complex" in argv and len(completed) == 9 and len(t.compared) == 18:
+            synchronize.wait()
+        return tool(argv, **kwargs)
+
+    replay.tool = count
+    monkeypatch.setattr(redroid, "match", compare)
+    args = batch_args()
+    with patch.object(redroid, "ThreadPoolExecutor", wraps=redroid.ThreadPoolExecutor) as pools:
+        code, result = redroid.save_result(args)
+    assert (code, result["status"], result["reason"]) == (5, "nothing_playing", "no_active_media")
+    assert args.picture_hit and Counter(checked) == Counter(completed)
+    assert pools.call_count == 1 and replay.peak == 5 and replay.active == 0
+    assert len(t.transfers) == 2 and len(t.screens) == 9 and not any(p.exists() for p in checked)
+    assert not list(Path("process").glob("*"))
     assert_no_video()
 
 
@@ -3682,6 +4085,7 @@ def test_run_closed_with_growing_preload(replay, capsys, case):
     assert len(t.transfers) == len(replay.saves)
     if case in ("first", "retry"):
         assert report["saved"] == 1 and len(replay.saves) == (1 if case == "first" else 2)
+        assert replay.saves[-1] == (0, "video", None) and rows()[0]["reason"] is None
         assert next(Path("download").glob("*.mp4")).read_bytes() == clip()
     else:
         assert set(replay.saves) == {(3, "video", "size")}
@@ -5049,6 +5453,8 @@ def test_run_suspect_bar(replay, capsys, monkeypatch, suspect_bar, state):
     assert report["bottom"] and report["seen"] == 1
     assert row["attempts"] == replay.inputs.count(BACK) == (2 if state == "hole" else 1)
     assert replay.saves[0] == (4, None, "no_match")
+    start = replay.scans[0] - 10
+    assert replay.save_times[:3] == [(start + s, start + s + 8) for s in (30, 53, 76)]
     assert suspect_bar and not any(suspect_bar)
     assert not list(Path("process").glob("*"))
     if state == "hole":
@@ -5107,7 +5513,8 @@ def preload_video(replay, preload):
     [(state, check) for state in ("hole", "long") for check in ("observe", "before", "after")]
     + [("pictures", "observe")],
 )
-def test_run_player_bar(replay, capsys, state, check):
+@pytest.mark.parametrize("top", [1584, 1610, 1618])
+def test_run_player_bar(replay, capsys, state, check, top):
     preload_video(replay, "long" if state == "long" else "hole")
     strip = bar(4, 1) if state == "pictures" else unreadable_bar()
     # Arrival, three observations and two extra icon checks before the first save.
@@ -5119,7 +5526,7 @@ def test_run_player_bar(replay, capsys, state, check):
         pixels = screen()
         if replay.page == PLAYER and replay.reads[PLAYER] == index:
             shown.append((len(replay.scans), len(replay.saves)))
-            return pixels[: 1618 * 1168] + strip + pixels[1643 * 1168 :]
+            return pixels[: top * 1168] + strip + pixels[(top + 25) * 1168 :]
         return pixels
 
     def finish(action):
@@ -5216,8 +5623,11 @@ def test_run_card_failures(replay, capsys, mode):
 )
 def test_run_card_notice(replay, capsys, message, reason):
     replay.notice = message
+    stamp(replay.t.picture(1), OPENED + 3)
+    replay.t.links = [OTHER_LINK]
     assert batch(replay, capsys)["skipped"] == 1
-    assert rows()[0]["reason"] == reason
+    assert replay.saves == [(5, None, "no_active_media")] and not replay.t.transfers
+    assert (rows()[0]["status"], rows()[0]["reason"]) == ("skipped", reason)
     replay.page = CHAT
     replay.inputs.clear()
     assert batch(replay, capsys)["skipped"] == 1
