@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from operator import mul, sub
 from pathlib import Path
-from statistics import median_low, pstdev
+from statistics import median, median_low, pstdev
 from tempfile import TemporaryDirectory
 
 from wx_dlh import downloader, extract, frames, media, pipeline, postprocess
@@ -1190,13 +1190,14 @@ def read_bar(strip, count=0):
     if len(confirmed) == 1:
         count = confirmed[0]
     if count in best:
-        # A pair of dark bottom borders can lower the mean without any bright bar.
-        # Keep the columns for gap detection and suspect strips, even on white cards.
-        if count == 2 and not any(
-            sum(column[4:]) > 3 * max(column[:2])
+        # Dark bottom borders can mimic ink. Check typical contrast above the bar
+        # only after finding gaps, so near-white strips still count as suspect.
+        lift = median(
+            sum(column[4:]) / 3 - sum(column[:2]) / 2
             for ink, column in zip(columns, zip(*rows, strict=True), strict=True)
             if ink in "PU"
-        ):
+        )
+        if lift < 0.9:
             raise Stop("order_unconfirmed", "pictures")
         complete = len(confirmed) == 1
         page = _bar_progress(best[count][2], complete=complete)

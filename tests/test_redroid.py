@@ -1512,7 +1512,7 @@ def test_bar_screen_consensus(strips, expected):
 
 
 def test_bar_same_prior_at_exactly_three_positions():
-    band = bar_band(double_border(), 1614)
+    band = bar_band(dark_borders(), 1614)
     with patch.object(redroid, "read_bar", wraps=redroid.read_bar) as read:
         assert redroid.read_screen_bar(band, 8) is None
     assert [call.args for call in read.call_args_list] == [
@@ -1739,17 +1739,26 @@ def test_unbroken_progress_line():
     assert redroid.read_bar(bar(1, 1)) is None
 
 
-def double_border():
+def dark_borders(count=2, noise=None):
     strip = bytearray([160]) * (1168 * 25)
-    for x, ink in enumerate(bar(2, 1)[11 * 1168 : 12 * 1168]):
+    for x, ink in enumerate(bar(count, 1)[11 * 1168 : 12 * 1168]):
         if ink != 100:
             strip[14 * 1168 + x] = strip[15 * 1168 + x] = 140
+    if noise == "pixel":
+        strip[12 * 1168 + 100] += 1
+    elif noise is not None:
+        rng = random.Random(noise)
+        return bytes(value + rng.randint(-1, 1) for value in strip)
     return bytes(strip)
 
 
-def test_bar_double_border_is_suspect():
-    with pytest.raises(redroid.Stop, match="order_unconfirmed"):
-        redroid.read_bar(double_border())
+@pytest.mark.parametrize(
+    "count,noise", [(n, None) for n in range(2, 9)] + [(2, seed) for seed in ("pixel", 0, 1, 2)]
+)
+def test_bar_dark_borders_are_suspect(count, noise):
+    with pytest.raises(redroid.Stop, match="order_unconfirmed") as error:
+        redroid.read_bar(dark_borders(count, noise))
+    assert error.value.kind == "pictures"
 
 
 @pytest.mark.parametrize("top", [1584, 1610, 1618])
@@ -1760,7 +1769,7 @@ def test_bar_negative_screens(top):
     for strip in (bar(1, 1), caption, video):
         assert redroid.read_screen_bar(bar_band(strip, top)) is None
     with pytest.raises(redroid.Stop, match="order_unconfirmed"):
-        redroid.read_screen_bar(bar_band(double_border(), top))
+        redroid.read_screen_bar(bar_band(dark_borders(), top))
 
 
 @pytest.mark.parametrize("kind", ["pictures", "video"])
@@ -2582,12 +2591,18 @@ def test_redroid_missed_segments(tablet, capsys, top):
     assert not logs()
 
 
-def test_video_with_progress_line_over_text(tablet, capsys):
+@pytest.mark.parametrize(
+    "strip",
+    [unreadable_bar(), bar_band(dark_borders(), 1610), bar_band(dark_borders(noise=0), 1610)],
+    ids=["text", "double_border", "noisy_double_border"],
+)
+def test_video_with_progress_line_over_text(tablet, capsys, strip):
     tablet.picture(1)
     tablet.scores[PNG + b"\1"] = 0.1
     tablet.add()
-    tablet.frames = [unreadable_bar()]
-    assert invoke(capsys)["kind"] == "video"
+    tablet.frames = [strip]
+    result = invoke(capsys)
+    assert result["kind"] == "video" and result["status"] == "saved"
 
 
 def test_unreadable_bar_with_matching_original_refuses_video(tablet, capsys):
@@ -3304,12 +3319,28 @@ def test_run_inactive_picture_last_attempt(replay, capsys, case):
     assert_no_video()
 
 
-@pytest.mark.parametrize("fresh", [True, False])
-def test_inactive_picture_uses_final_listing(tablet, fresh):
+@pytest.mark.parametrize("case", ["fresh", "old", "opened", "directory"])
+def test_inactive_picture_uses_final_listing(tablet, case):
+    fresh = case == "fresh"
     page = tablet.picture(1)
     stamp(page, OPENED - int(fresh))
     tablet.links = [OTHER_LINK]
-    tablet.on_screen = lambda n: stamp(page, OPENED - int(not fresh)) if n == 2 else None
+    if case == "directory":
+        tablet.links.clear()
+        late = closed_clip(tablet)
+
+    def change(n):
+        if n != 2:
+            return
+        if case == "directory":
+            late.unlink()
+            tablet.links.append(OTHER_LINK)
+        elif case == "opened":
+            tablet.add()
+        else:
+            stamp(page, OPENED - int(not fresh))
+
+    tablet.on_screen = change
     args = batch_args()
     args.recent_only = False
     args.picture_hit = True
@@ -3354,7 +3385,7 @@ def test_run_inactive_picture_total_budget(replay, capsys):
     assert not logs()
 
 
-@pytest.mark.parametrize("failure", ["transfer", "decode", "timeout", "match"])
+@pytest.mark.parametrize("failure", ["transfer", "fetch-timeout", "decode", "timeout", "match"])
 def test_run_inactive_picture_errors_continue(replay, capsys, failure):
     replay.pages = [gallery([(12, 270, 700, 65), (590, 270, 700, 95)])]
     t = replay.t
@@ -3364,8 +3395,10 @@ def test_run_inactive_picture_errors_continue(replay, capsys, failure):
     failures = []
 
     def fail(argv, **kwargs):
-        if failure == "transfer" and argv[-2].startswith("image-"):
+        if failure in ("transfer", "fetch-timeout") and argv[-2].startswith("image-"):
             failures.append(failure)
+            if failure == "fetch-timeout":
+                raise subprocess.TimeoutExpired(argv, 1)
             return subprocess.CompletedProcess(argv, 22, b"", b"")
         if "-xerror" in argv and argv[-1].endswith(".png") and failure in ("decode", "timeout"):
             failures.append(failure)
@@ -3702,16 +3735,22 @@ def test_closed_inactive_bad_picture(tablet, win):
         assert_no_video()
 
 
-def test_closed_inactive_old_picture(tablet):
+@pytest.mark.parametrize("old_matches", [False, True])
+def test_closed_inactive_old_picture(tablet, old_matches):
     old = stamp(tablet.picture(1), OPENED - 1)
+    if old_matches:
+        recent = stamp(tablet.picture(2), OPENED)
+        tablet.scores = {old: 0.9, recent: 0.1, clip(): 0.1}
+    else:
+        tablet.scores = {old: 0.45, clip(): 0.50}
     tablet.links = [OTHER_LINK]
     closed_clip(tablet)
-    tablet.scores = {old: 0.45, clip(): 0.50}
     args = batch_args()
     args.recent_only = False
     code, result = redroid.save_result(args)
     assert code == 5 and result["reason"] == "no_active_media"
     assert old in tablet.compared and clip() in tablet.compared
+    assert not args.picture_hit
     assert_no_video()
 
 
