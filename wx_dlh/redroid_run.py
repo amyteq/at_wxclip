@@ -32,6 +32,9 @@ PLAYER = "OccupyFinderUI25"
 WIDTH, HEIGHT = 1168, 1866
 TOP, END = 254, 1780
 SHORT, TALL = 560, 960
+CARD_WIDTH = 566
+GRAY_ROW = bytes([237]) * CARD_WIDTH
+RIGHT_GRAY_ROW = GRAY_ROW[:-30]  # The scroll thumb can cover the rightmost 30 pixels.
 MIN_FREE = 5_000_000_000
 PERMANENT = {"private", "expired", "removed"}
 SUCCESS = {"saved", "already_saved"}
@@ -288,6 +291,19 @@ def library(settings):
     return by_hash
 
 
+def uncertain_month(row):
+    # Older journals didn't distinguish relative headings. Keep the writer's offset.
+    written = datetime.fromisoformat(row["updated_at"]).date()
+    return row["date_precision"] == "month_assumed" or (
+        written.replace(day=1).isoformat() == row["card_date"]
+    )
+
+
+def month_number(value):
+    day = date.fromisoformat(value)
+    return day.year * 12 + day.month
+
+
 class Journal:
     def __init__(self, args):
         self.path = args.settings.capture_dir / ".redroid-run.jsonl"
@@ -332,6 +348,30 @@ class Journal:
         matches = [r for r in self.siblings(key) if r["occurrence"] == key["occurrence"]]
         require(len(matches) <= 1, "duplicate")
         return matches[0] if matches else None
+
+    def adjacent(self, key, precision, used):
+        month = month_number(key["card_date"])
+        candidates = [
+            row
+            for row in self.rows
+            if id(row) not in used
+            and row["conversation"] == key["conversation"]
+            and row["text"] == key["text"]
+            and abs(month_number(row["card_date"]) - month) == 1
+            and (
+                row["status"] in SUCCESS
+                or row["status"] == "skipped"
+                and row["reason"] in PERMANENT
+            )
+            and (precision == "month_assumed" or uncertain_month(row))
+            and similar(row["cover"], key["cover"])
+        ]
+        if len({r["card_date"] for r in candidates}) != 1:
+            return None
+        # Similarity isn't transitive. Two groups may both match at the same ordinal.
+        first = min(r["occurrence"] for r in candidates)
+        matches = [r for r in candidates if r["occurrence"] == first]
+        return matches[0] if len(matches) == 1 else None
 
     def append(self, row, *, reading=False):
         siblings = self.siblings(row)
@@ -389,7 +429,7 @@ def crop(gray, x, y, w, h):
 DARK = bytes(int(v < 190) for v in range(256))
 BLACK = bytes(int(v < 120) for v in range(256))
 BG = bytes(int(abs(v - 237) <= 2) for v in range(256))
-# The page between two cards has exactly this gray. A pale cover only comes near it.
+# The page between cards and parts of a cover can have exactly the same gray.
 PAGE = bytes(int(v == 237) for v in range(256))
 WHITE = bytes(int(v >= 248) for v in range(256))
 ICON = bytes(int(v >= 200) for v in range(256))
@@ -492,19 +532,41 @@ class Card:
     prior_cover: list | None = None
     prior_month: str = ""
     handled: bool = False
+    top_known: bool = False
 
     @property
     def complete(self):
-        return self.y >= 258 and self.end < END and bool(self.text)
+        return self.top_known and self.end < END and bool(self.text) and self.cover is not None
 
-    def fingerprint(self, gray):
+    def measure(self, gray, *, top_known):
+        self.top_known = top_known
+        h = self.end - self.y
+        require(h <= TALL, "card_layout")
+        if h >= 50:
+            for offset in (6, 530):
+                require(fraction(gray, PAGE, self.x + offset, self.y, 18, h) < 0.5, "card_layout")
+        if self.top_known and self.end < END:
+            require(h >= SHORT, "card_layout")
+            self.fingerprint(gray, self.cover_top(gray))
+            sample = self.cover
+        else:
+            self.text, self.cover = "", None
+            visible = min(h, SHORT - 136) if self.end == END else max(0, h - 136)
+            sample = crop(gray, self.x + 20, self.y, 512, visible)[::17]
+        self.plain = bool(sample) and max(sample) - min(sample) < 4
+
+    def cover_top(self, gray):
+        rows = range(self.y, self.end)
+        return next(y for y in rows if not gray.startswith(RIGHT_GRAY_ROW, y * WIDTH + self.x))
+
+    def fingerprint(self, gray, top):
         mask = crop(gray, self.x + 52, self.end - 136, 480, 130).translate(BLACK)
         require(any(mask[-40 * 480 :]), "card_layout")
         self.text = digest(mask)
         # Keep the moving right edge and the lower-right like counter out of the sample.
-        dy = (self.end - 136 - self.y - 80) // 8
+        dy = (self.end - 136 - top - 80) // 8
         self.cover = [
-            sum(crop(gray, self.x + 20 + i * 32, self.y + 8 + j * dy, 32, dy)) // (32 * dy)
+            sum(crop(gray, self.x + 20 + i * 32, top + 8 + j * dy, 32, dy)) // (32 * dy)
             for j in range(8)
             for i in range(16)
         ]
@@ -531,7 +593,7 @@ class Gallery:
         for a, b in zip(self.cards, other.cards, strict=True):
             if (a.x, a.y, a.end) != (b.x, b.y, b.end):
                 return False
-            if a.complete and (not b.complete or not a.matches(b)):
+            if a.complete != b.complete or a.complete and not a.matches(b):
                 return False
         return self.samples(0, END - TOP) == other.samples(0, END - TOP)
 
@@ -542,6 +604,27 @@ class Gallery:
             self.gray[i + 32 : i + 435 : 9] + self.gray[i + 610 : i + 1013 : 9]
             for i in range(start, start + height * WIDTH, WIDTH * 7)
         )
+
+    def gray_overlap(self, new, x, dy, start, stop):
+        """Check a forward interval in new coordinates against both frames."""
+        return start <= stop and all(
+            gray_row(self.gray, x, y + dy) and gray_row(new.gray, x, y) for y in range(start, stop)
+        )
+
+    def aligned_pair(self, a, new, b, dy, swiped):
+        if a.x != b.x or a.end - dy != min(END - dy, b.end):
+            return False
+        top = max(TOP, a.y - dy)
+        if not self.gray_overlap(new, b.x, dy, top, b.y):
+            return False
+        if not (a.complete and b.complete):
+            return True
+        if top != b.y:
+            # Compare the same visible slice before restoring a possibly clipped top.
+            visible = Card(a.x, b.y + dy, a.end)
+            visible.fingerprint(self.gray, b.cover_top(new.gray) + dy)
+            return visible.matches(b)
+        return a.matches(b, aligned=not swiped or a.plain)
 
     def shift_to(self, new, *, swiped=False):
         """Align both columns, including clipped cards. Never join on just one duplicate."""
@@ -560,17 +643,19 @@ class Gallery:
             if dy < 0 or dy > (END - TOP - SHORT if swiped else 0):
                 continue
             old = sorted((a for a in self.cards if a.end > TOP + dy), key=lambda c: c.x)
-            current = sorted((b for b in new.cards if b.y < END - dy), key=lambda c: c.x)
+            # A new card may have shown only gray at the very bottom of the old frame.
+            current = sorted(
+                (
+                    b
+                    for b in new.cards
+                    if b.y < END - dy and not self.gray_overlap(new, b.x, dy, b.y, END - dy)
+                ),
+                key=lambda c: c.x,
+            )
             if not old or len(old) != len(current):
                 continue
             pairs = list(zip(old, current, strict=True))
-            if all(
-                a.x == b.x
-                and max(TOP, a.y - dy) == b.y
-                and a.end - dy == min(END - dy, b.end)
-                and (not (a.complete and b.complete) or a.matches(b, aligned=not swiped or a.plain))
-                for a, b in pairs
-            ):
+            if all(self.aligned_pair(a, new, b, dy, swiped) for a, b in pairs):
                 matches = [self.shared(a, new, b, dy) for a, b in pairs if swiped or not b.plain]
                 if False not in matches:
                     valid.append((dy, pairs, any(matches)))
@@ -578,7 +663,17 @@ class Gallery:
         dy, pairs, anchored = valid[0]
         require((anchored or not swiped) and dy <= END - TOP - 894, "lost_overlap")
         for a, b in pairs:
-            if not a.complete:
+            # Clamping to TOP established overlap, not the actual top of this card.
+            top = max(TOP, a.y - dy)
+            known = a.top_known and a.y - dy == top
+            if top != b.y or (known and not b.top_known):
+                b.y = top
+                b.measure(new.gray, top_known=known)
+                if a.complete and b.complete:
+                    require(a.matches(b, aligned=not swiped or a.plain), "lost_overlap")
+        new.cards.sort(key=lambda c: (c.y, c.x))
+        for a, b in pairs:
+            if not (a.complete and b.complete):
                 continue
             if b.plain:
                 b.prior_cover = a.prior_cover if a.plain else a.cover
@@ -587,7 +682,7 @@ class Gallery:
             # A closer match across positions can reveal a swap despite identical text.
             change = distance(a.cover, b.cover)
             for c, d in pairs:
-                if a.text == c.text and a.plain == d.plain:
+                if c.complete and d.complete and a.text == c.text and a.plain == d.plain:
                     moved = distance(a.cover, d.cover)
                     require(moved >= min(change, distance(c.cover, d.cover)), "lost_overlap")
         return dy, pairs
@@ -609,77 +704,112 @@ class Gallery:
         return True if all(max(s) - min(s) >= 4 for s in (before, after)) else None
 
 
-def geometry(gray):
+def gray_row(gray, x, y):
+    return gray.startswith(RIGHT_GRAY_ROW if x == 590 else GRAY_ROW, y * WIDTH + x)
+
+
+def title_panel(gray, x, end):
+    h = min(10, end - TOP)
+    return h > 0 and fraction(gray, WHITE, x, end - h, CARD_WIDTH, h) >= 0.9
+
+
+def column_segments(gray, x, ink, top):
+    """Find visible runs, setting aside small month glyphs in the left margin."""
+    beside_label = GRAY_ROW[165 - 12 :]
+    end = TOP
+    visible = []
+    for y in range(TOP, END):
+        occupied = not gray_row(gray, x, y)
+        if x == 12 and (occupied or ink[y - top]):
+            # Without a preceding title panel, dark pixels along the left edge
+            # of a mostly gray cover are still part of the card.
+            beside = gray.startswith(beside_label, y * WIDTH + 165) and (
+                end == TOP or title_panel(gray, x, end)
+            )
+            ink[y - top] = ink[y - top] and beside
+            occupied = occupied and not beside
+        if occupied:
+            end = y + 1
+        visible.append(occupied)
+    return [(TOP + a, TOP + b) for a, b in spans(visible)]
+
+
+def geometry(gray, *, first=False):
     require(fraction(gray, BG, 580, TOP, 8, END - TOP) >= 0.999, "column_gap")
-    cards = []
-    for x in (12, 590):
-        # Leave the month column out. A cover can have a few gray scan lines.
-        body = crop(gray, x + 175, TOP, 360, END - TOP).translate(PAGE)
-        lines = [body.count(1, i, i + 360) < 360 for i in range(0, len(body), 360)]
-        for start, stop in spans(not line for line in lines):
-            if start and stop < len(lines) and stop - start < 8:
-                lines[start:stop] = [True] * (stop - start)
-        for start, stop in spans(lines):
-            y, end = TOP + start, TOP + stop
-            h = end - y
-            if y > TOP and end < END:
-                require(SHORT <= h <= TALL, "card_layout")
-            require(h <= TALL, "card_layout")
-            if h >= 50:
-                require(fraction(gray, PAGE, x + 6, y, 18, h) < 0.5, "card_layout")
-                require(fraction(gray, PAGE, x + 530, y, 18, h) < 0.5, "card_layout")
-            card = Card(x, y, end)
-            if y >= 258 and end < END:
-                card.fingerprint(gray)
-                sample = card.cover
-            else:
-                visible = min(h, SHORT - 136) if end == END else max(0, h - 136)
-                sample = crop(gray, x + 20, y, 512, visible)[::17]
-            card.plain = bool(sample) and max(sample) - min(sample) < 4
-            cards.append(card)
-    cards.sort(key=lambda c: (c.y, c.x))
-    require(cards, "empty_gallery")
-    # Small glyphs can occupy only a few pixels per line, even in a legible label.
     top = 195
     margin = crop(gray, 10, top, 155, END - top).translate(DARK)
     ink = [margin.count(1, i, i + 155) >= 2 for i in range(0, len(margin), 155)]
-    for card in cards:
-        if card.x == 12:
-            ink[card.y - top : card.end - top] = [False] * (card.end - card.y)
+    columns = {x: column_segments(gray, x, ink, top) for x in (12, 590)}
+    segments = sorted(segment for column in columns.values() for segment in column)
+    require(segments, "empty_gallery")
     fixed = None
     labels = []
     for start, stop in spans(ink):
         y = top + start
         # The incoming month pushes the pinned one up. Only the lowest whole line applies.
-        if y < cards[0].y:
+        if y < segments[0][0]:
             if start and 15 <= stop - start <= 20:
                 require(fixed or y <= 275, "month")
                 fixed = y
             continue
         if labels and y - labels[-1] < 32:
             continue
-        require(stop - start <= 42 and not any(c.y <= y < c.end for c in cards), "month")
+        require(stop - start <= 42 and not any(a <= y < b for a, b in segments), "month")
         labels.append(y)
     if labels and ink[-1] and END - labels[-1] <= 42:
         labels.pop()
     require(fixed, "month")
+
+    cards = []
+    for x, column in columns.items():
+        current = None
+        for start, stop in column:
+            end = current.end if current else TOP
+            label = next((y for y in reversed(labels) if end <= y < start), None)
+            if current:
+                panel = title_panel(gray, x, end)
+                if label is not None:
+                    require(panel, "card_layout")
+                elif panel and start - end >= 12:
+                    # Exactly twelve rows belong to the gap, even under a gray cover.
+                    start = end + 12
+                    # No month label here: check the left margin too.
+                    require(all(gray_row(gray, x, y) for y in range(end, start)), "card_layout")
+                else:
+                    current.end = stop
+                    continue
+            if label is not None:
+                # A new month starts both columns together. Either cover can start gray.
+                start = next(a for a, _ in segments if a > label)
+            elif first and current is None and stop < END:
+                start = segments[0][0]
+            current = Card(x, start, stop)
+            cards.append(current)
+        # Without a title panel the last visible run may end inside a gray cover.
+        if current and not title_panel(gray, x, current.end):
+            current.end = END
+    for card in cards:
+        card.measure(gray, top_known=card.y > TOP and gray_row(gray, card.x, card.y - 1))
+    cards.sort(key=lambda c: (c.y, c.x))
     return Gallery(gray, cards, labels, fixed=fixed)
 
 
 def month_label(value, current):
     value = value.strip("".join(c for c in value if c.isspace() or category(c).startswith("P")))
     if value in ("This week", "This month"):
-        return current
+        # Any of the preceding six days could be part of the visible week.
+        assumed = value == "This week" and current.day <= 6
+        return current.replace(day=1).isoformat(), "month_assumed" if assumed else "month"
     if re.fullmatch(r"[0-9]{4}-(0[1-9]|1[0-2])", value) and not value.startswith("0000"):
-        return value + "-01"
+        return value + "-01", "month"
     if not value or any(c.isdigit() for c in value):
-        return ""
+        return None
     raise Stop("month")
 
 
 class Screen:
     def __init__(self, args):
-        self.current = args.run_month
+        self.current = args.tablet_date
         with TemporaryDirectory() as temp:
             path = Path(temp) / "screen.png"
             redroid.screenshot(args, path)
@@ -758,10 +888,10 @@ class Screen:
             require(fraction(self.gray, DARK, x, 411, w, 40) > 0.03)
             require(self.read(x, 406, w, 47) == title)
 
-    def gallery(self):
+    def gallery(self, *, first=False):
         self.header()
         require(fraction(self.gray, WHITE, 100, 140, 950, 40) > 0.8)
-        layout = geometry(self.gray)
+        layout = geometry(self.gray, first=first)
         self.fresh(2)
         require(self.read(492, 54, 130, 38) == "Channels")
         require(self.read(1015, 48, 148, 54) == "Select")
@@ -1048,6 +1178,7 @@ class Tablet:
     def enter(self):
         self.entered = False
         self.last_month = ""
+        self.args.tablet_date = None
         title = self.args.conversation
         s, page = self.arrive(CHAT, lambda s: s.launcher(title))
         require(page == "chat")
@@ -1057,30 +1188,35 @@ class Tablet:
         self.send(INFO, s, "tap", 150, 368)
         s, _ = self.arrive(FILTERS, Screen.filters)
         self.send(FILTERS, s, "tap", 584, 429)
-
-    def gallery(self):
-        screen = self.screen(GALLERY)
-        return screen, *screen.gallery()
+        value = self.shell("date", "+%Y-%m-%d")
+        try:
+            day = date.fromisoformat(value)
+        except ValueError:
+            raise Stop("month") from None
+        require(day.isoformat() == value, "month")
+        self.args.tablet_date = day
 
     def date_cards(self, layout, months, last, pairs):
         for a, b in pairs:
             b.prior_month = a.month if a.precision == "month" else a.prior_month
             b.handled = a.handled
         previous = self.last_month
-        latest = self.args.run_month
-        for index, value in enumerate(months):
+        latest = self.args.tablet_date.replace(day=1).isoformat()
+        for index, reading in enumerate(months):
+            value, precision = reading or ("", "month_assumed")
             cards = [c for c in layout.cards if sum(y < c.y for y in layout.labels) == index]
             known = [a for a, b in pairs if b in cards]
             overlap = next((c.prior_month for c in cards if c.prior_month), "")
             if value > latest or overlap and value != overlap:
-                months[index] = value = ""
+                months[index] = None
+                value, precision = "", "month_assumed"
             confirmed = overlap or value
             latest = confirmed or latest
-            previous = confirmed or last[index] or previous
+            previous = confirmed or (last[index][0] if last[index] else previous)
             month = confirmed or (known[0].month if known else previous)
             for card in cards:
                 card.month = month
-                card.precision = "month" if value else "month_assumed"
+                card.precision = precision
         for a, b in pairs:
             if a.handled and a.precision == "month_assumed":
                 b.month, b.precision = a.month, a.precision
@@ -1091,20 +1227,27 @@ class Tablet:
     def stable(self, prior=None, *, swiped=False):
         start = time.monotonic()
         old = last = None
+        view = slice(TOP * WIDTH, END * WIDTH)
         while True:
             reason = "loading"
-            waiting = False
             try:
-                screen, new, months = self.gallery()
+                screen = self.screen(GALLERY)
+                # A gray top can leave less than SHORT visible before shift_to can restore it.
+                first = prior is None or (
+                    prior.origin == 0 and (not swiped or prior.gray[view] == screen.gray[view])
+                )
+                new, months = screen.gallery(first=first)
+                # Align each reading first so both frames have the same top evidence
+                # and compare complete fingerprints even at the first visible row.
+                dy, pairs = prior.shift_to(new, swiped=swiped) if prior else (0, [])
                 same = old and old.stable(new)
-                if not same:
-                    last, unclear = [""] * len(months), 0
+                if not same or last is None:
+                    last, unclear = [None] * len(months), 0
                 plain = [c for c in new.cards if c.plain]
                 waiting = bool(plain) and time.monotonic() - start < 15
-                dy, pairs = prior.shift_to(new, swiped=swiped) if prior else (0, [])
                 new.origin = prior.origin + dy if prior else 0
                 previous = self.date_cards(new, months, last, pairs)
-                unclear = unclear + 1 if "" in months else 0
+                unclear = unclear + 1 if None in months else 0
                 if (
                     same
                     and (not unclear or unclear >= 3)
@@ -1124,10 +1267,13 @@ class Tablet:
                 old, last = new, [m or last[i] for i, m in enumerate(months)]
             except Stop as exc:
                 reason = str(exc)
-                if reason == "lost_overlap" and (not same or waiting):
-                    old = new
+                if reason == "lost_overlap":
+                    waiting = time.monotonic() - start < 15 and any(c.plain for c in new.cards)
+                    if old and old.stable(new) and not waiting:
+                        raise
+                    old, last = new, None
                 elif reason in SETTLING:
-                    old = None
+                    old = last = None
                 else:
                     raise
             require(time.monotonic() - start < 45, reason)
@@ -1475,8 +1621,8 @@ def playback(tablet, progress, reopened):
 class Run:
     def __init__(self, args):
         self.args = args
-        args.run_month = local_time().strftime("%Y-%m-01")
         self.results = {}
+        self.assumed = set()
         self.failures = 0
         self.opened = False
         self.pending = None
@@ -1491,7 +1637,10 @@ class Run:
             counts[status] += 1
             if "share_reason" in row:
                 links[row["share_reason"] or "copied"] += 1
-            for reason in dict.fromkeys((result["reason"], row.get("review"), result["review"])):
+            flags = [result["reason"], row.get("review"), result["review"]]
+            if row["date_precision"] == "month_assumed" or id(row) in self.assumed:
+                flags.append("month_assumed")
+            for reason in dict.fromkeys(flags):
                 if not reason:
                     continue
                 reasons[reason] += 1
@@ -1516,44 +1665,50 @@ class Run:
 
     def identify(self, card):
         cover = card.prior_cover or card.cover
-        matches = [
-            r
-            for r in self.ordered
+        taken = {
+            r["occurrence"]
+            for r in self.assigned.values()
             if r["card_date"] == card.month
             and r["text"] == card.text
             and similar(r["cover"], cover)
-        ]
+        }
+        # An adjacent month can borrow a later success past an earlier failure.
+        # Retry that failure at its original position before growing the group.
+        occurrence = 1
+        while occurrence in taken:
+            occurrence += 1
         key = dict(
             conversation=self.book.owner,
             card_date=card.month,
             text=card.text,
             cover=cover,
-            occurrence=len(matches) + 1,
+            occurrence=occurrence,
         )
-        row = self.book.find(key) or dict(key, date_precision=card.precision)
-        require(not any(r is row for r in self.ordered), "duplicate")
-        return row
+        row = self.book.find(key) or self.book.adjacent(key, card.precision, self.assigned)
+        require(id(row) not in self.assigned, "duplicate")
+        return row or dict(key, date_precision=card.precision)
 
-    def completed(self, row):
-        if id(row) in self.results:
-            return True
-        status = row.get("status")
-        if status in SUCCESS:
-            record = self.book.library[row["sha256"]]
-            redroid.verify(redroid.destination(self.args.settings, record), record)
-            self.results[id(row)] = (row, dict(row, status="already_saved"))
-            self.failures = 0
-            return True
-        if status == "skipped" and (
-            row["reason"] in PERMANENT
-            or row["reason"] == "too_long"
-            and row["duration_s"] > self.args.max_seconds
-        ):
-            self.results[id(row)] = (row, row.copy())
-            return True
-        return False
+    def completed(self, row, card):
+        if id(row) not in self.results:
+            status = row.get("status")
+            if status in SUCCESS:
+                record = self.book.library[row["sha256"]]
+                redroid.verify(redroid.destination(self.args.settings, record), record)
+                self.results[id(row)] = (row, dict(row, status="already_saved"))
+                self.failures = 0
+            elif status == "skipped" and (
+                row["reason"] in PERMANENT
+                or row["reason"] == "too_long"
+                and row["duration_s"] > self.args.max_seconds
+            ):
+                self.results[id(row)] = (row, row.copy())
+            else:
+                return False
+        if card.precision == "month_assumed" or uncertain_month(row):
+            self.assumed.add(id(row))
+        return True
 
-    def process(self, row, card, layout):
+    def process(self, card, layout):
         args, tablet = self.args, self.tablet
         progress = None
         for reopened in (False, True):
@@ -1577,10 +1732,10 @@ class Run:
                 ]
                 require(len(targets) == 1, "lost_overlap")
                 target = targets[0]
-                if not reopened and target.month != row["card_date"]:
+                if not reopened:
                     self.pending = target.month[:7]
                     row = self.identify(target)
-                    if self.completed(row):
+                    if self.completed(row, target):
                         target.handled = True
                         return row, layout
                 try:
@@ -1655,7 +1810,8 @@ class Run:
     def walk(self):
         self.tablet.enter()
         self.book.prior = {id(row) for row in self.book.rows}
-        self.ordered = []
+        # Takeover restarts the scan and its assignments, but keeps reported results.
+        self.assigned = {}
         positions = {}
         still = 0
         screen, layout = self.tablet.stable()
@@ -1663,7 +1819,7 @@ class Run:
             pending = moved = False
             for index in range(len(layout.cards)):
                 card = layout.cards[index]
-                if card.y < 258:
+                if not card.top_known:
                     self.pending = card.month[:7]
                     require(
                         any(
@@ -1685,12 +1841,12 @@ class Run:
                 self.pending = card.month[:7]
                 row = self.identify(card)
                 positions[pos] = card.end - card.y
-                if self.completed(row):
+                if self.completed(row, card):
                     card.handled = True
                 else:
-                    row, layout = self.process(row, card, layout)
+                    row, layout = self.process(card, layout)
                     moved = True
-                self.ordered.append(row)
+                self.assigned[id(row)] = row
                 self.pending = None
             if still >= 3:
                 self.pending = pending
@@ -1698,7 +1854,7 @@ class Run:
                 return
             if moved or time.monotonic() - screen.start > 3:
                 screen, layout = self.tablet.stable(layout)
-            self.tablet.send(GALLERY, screen, "swipe", 584, 1450, 584, 880, 900)
+            self.tablet.send(GALLERY, screen, "swipe", 584, 1450, 584, 930, 900)
             screen, new = self.tablet.stable(layout, swiped=True)
             still = still + 1 if new.origin == layout.origin else 0
             layout = new
