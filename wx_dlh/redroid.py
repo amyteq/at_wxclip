@@ -14,13 +14,13 @@ import struct
 import subprocess
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from operator import mul, sub
 from pathlib import Path
-from statistics import median_low, pstdev
+from statistics import median, median_low, pstdev
 from tempfile import TemporaryDirectory
 
 from wx_dlh import downloader, extract, frames, media, pipeline, postprocess
@@ -518,6 +518,8 @@ def writer(directory, *, single=False):
 
 
 def save_result(args):
+    if args.command == "redroid-run":
+        args.picture_hit = False
     result = dict(
         status="error",
         kind=None,
@@ -1025,8 +1027,14 @@ def _gray_crop(screen, filters, size, seek=()):
     return strip
 
 
+BAR_TOPS = (1584, 1610, 1618)  # Three, two or one line of text under the player controls.
+BAR_HEIGHT = 25
+BAR_BOTTOM = BAR_TOPS[-1] + BAR_HEIGHT
+
+
 def bar_crop(screen):
-    return _gray_crop(screen, "crop=1168:25:0:1618,format=gray", 1168 * 25)
+    height = BAR_BOTTOM - BAR_TOPS[0]
+    return _gray_crop(screen, f"crop=1168:{height}:0:{BAR_TOPS[0]},format=gray", 1168 * height)
 
 
 def nearly_plain(screen):
@@ -1104,6 +1112,9 @@ def _finer_possible(levels, total, gap, limit):
                 kinds in ("PPU", "PUU") and min(abs(before - hole), abs(after - hole)) <= 0.04
             ):
                 inked += 1
+        # Only a doubled layout puts exactly one new gap at each segment midpoint.
+        if multiple == 2 and inked >= 3 and inked * 2 == total:
+            continue
         if inked * 2 <= n - total:
             return True
     return False
@@ -1178,12 +1189,42 @@ def read_bar(strip, count=0):
     confirmed = [total for total, (complete, _, _) in best.items() if complete]
     if len(confirmed) == 1:
         count = confirmed[0]
-        return count, _bar_progress(best[count][2], complete=True)
     if count in best:
-        page = _bar_progress(best[count][2], complete=False)
-        if page:
+        # Dark bottom borders can mimic ink. Check typical contrast above the bar
+        # only after finding gaps, so near-white strips still count as suspect.
+        lift = median(
+            sum(column[4:]) / 3 - sum(column[:2]) / 2
+            for ink, column in zip(columns, zip(*rows, strict=True), strict=True)
+            if ink in "PU"
+        )
+        if lift < 0.9:
+            raise Stop("order_unconfirmed", "pictures")
+        complete = len(confirmed) == 1
+        page = _bar_progress(best[count][2], complete=complete)
+        if complete or page:
             return count, page
     raise Stop("order_unconfirmed", "pictures")
+
+
+def read_screen_bar(band, count=0):
+    """Read only the three known layouts, independently on every screenshot."""
+    readings = []
+    suspect = False
+    for top in BAR_TOPS:
+        offset = (top - BAR_TOPS[0]) * 1168
+        strip = band[offset : offset + BAR_HEIGHT * 1168]
+        try:
+            reading = read_bar(strip, count)
+        except Stop:
+            suspect = True
+        else:
+            if reading is not None:
+                readings.append(reading)
+    if len(readings) == 1:
+        return readings[0]
+    if readings or suspect:
+        raise Stop("order_unconfirmed", "pictures")
+    return None
 
 
 def scan(args):
@@ -1239,9 +1280,9 @@ def observe(args, temp):
         captured = time.monotonic()
         screenshot(args, screen)
         screens[screen] = captured
-        strip = bar_crop(screen)
+        band = bar_crop(screen)
         try:
-            bar = read_bar(strip, count)
+            bar = read_screen_bar(band, count)
         except Stop:
             suspect = True
             unread_since_page += 1
@@ -1275,18 +1316,35 @@ def observe(args, temp):
         raise Stop("no_active_media")
     if inactive or count or listing["pictures"] or args.opened_at_ns is not None:
         latest = scan(args)
-        if inactive and (not latest or not latest.get("late")):
+        # Without a late video these failures used to return 5 before source checks.
+        evidence_only = inactive and not (latest and latest.get("late"))
+        check_pictures = (
+            inactive
+            and listing
+            and latest
+            and not listing.get("root_from_dir")
+            and not latest.get("root_from_dir")
+            and not latest["media_open"]
+            and any(p["st_mtime_ns"] >= args.opened_at_ns for p in latest["pictures"])
+        )
+        if evidence_only and not check_pictures:
             raise Stop("no_active_media")
         if not listing:
             listing = dict(latest, media_open=False)
         if not latest or latest["root"] != listing["root"] or count and latest.get("root_from_dir"):
+            if evidence_only:
+                raise Stop("no_active_media")
             raise Stop("source_changed")
         # Directory lookup skips originals. Otherwise listed versions must still be present.
         if not latest.get("root_from_dir") and not {i["token"] for i in listing["pictures"]} <= {
             i["token"] for i in latest["pictures"]
         }:
+            if evidence_only:
+                raise Stop("no_active_media")
             raise Stop("source_changed", "pictures")
         listing["pictures"] = latest["pictures"]
+        if check_pictures:
+            listing["check_pictures"] = True
         videos = {v["identity"]: v for v in listing["videos"]}
         for item in latest["videos"]:
             previous = videos.get(item["identity"])
@@ -1301,7 +1359,7 @@ def observe(args, temp):
         listing.pop("late", None)
         if late:
             listing["late"] = list(late.values())
-        elif inactive:
+        elif inactive and not check_pictures:
             raise Stop("no_active_media")
     return listing, screens, count, pages, suspect
 
@@ -1383,7 +1441,9 @@ def choose_pages(pool, pictures, pages):
     return [chosen[number] for number in sorted(chosen) if chosen[number] is not None]
 
 
-def match_screens(pool, screens, pictures, videos, unread_bar, decode_error, *, batch=False):
+def match_screens(
+    pool, screens, pictures, videos, unread_bar, decode_error, *, batch=False, drain=False
+):
     def compare(screen):
         moments = {}
         item = match(
@@ -1394,7 +1454,14 @@ def match_screens(pool, screens, pictures, videos, unread_bar, decode_error, *, 
     winner = None
     moments = {}
     matched = 0
-    for item, observations in pool.map(compare, screens):
+    if drain:
+        # Even a conflict on the first screen must finish before the picture-only pass.
+        tasks = [pool.submit(compare, screen) for screen in screens]
+        wait(tasks)
+        results = (task.result() for task in tasks)
+    else:
+        results = pool.map(compare, screens)
+    for item, observations in results:
         if item is None:
             continue
         if winner and item != winner:
@@ -1475,6 +1542,29 @@ def picture_rounds(args, items, stack, *, strict):
         yield sorted(pictures + extra, key=lambda c: c.info.path), error
 
 
+_EVIDENCE_ERRORS = (
+    Stop,
+    OSError,
+    media.MediaError,
+    subprocess.SubprocessError,
+    ValueError,
+    OverflowError,
+)
+
+
+def _picture_hit(pool, screens, recent):
+    """One clear screen is evidence of a possible page, never permission to save it."""
+
+    def compare(screen):
+        try:
+            return match(screen, pictures=recent) is not None
+        except _EVIDENCE_ERRORS:
+            return False
+
+    # Drain the comparison tasks even when the first screenshot matches.
+    return bool(recent) and sum(pool.map(compare, screens)) > 0
+
+
 def _save(args, temp):
     listing, screens, count, pages, unread_bar = observe(args, temp)
     batch = hasattr(args, "before_publish")
@@ -1487,6 +1577,13 @@ def _save(args, temp):
     with ExitStack() as stack, ThreadPoolExecutor(max_workers=5) as pool:
         strict = bool(count) or (not inactive and not listing["videos"])
         rounds = picture_rounds(args, listing["pictures"], stack, strict=strict)
+        if inactive and not listing.get("late"):
+            try:
+                recent, _ = next(rounds)
+            except _EVIDENCE_ERRORS:
+                raise Stop("no_active_media") from None
+            args.picture_hit = _picture_hit(pool, screens, recent)
+            raise Stop("no_active_media")
         if count:
             for pictures, _ in rounds:
                 selected = choose_pages(pool, pictures, pages)
@@ -1500,8 +1597,11 @@ def _save(args, temp):
             return publish(args, selected, video=False)
 
         videos, partial = video_candidates(args, listing["videos"], stack)
+        recent = None
         for pictures, error in rounds:
             if inactive:
+                if recent is None and listing.get("check_pictures"):
+                    recent = pictures  # The old-picture fallback still competes with late video.
                 continue
             try:
                 winner, moments = match_screens(
@@ -1542,18 +1642,30 @@ def _save(args, temp):
         if not listing.get("late") or getattr(args, "notice", None):
             raise miss
         late, _ = video_candidates(args, listing["late"], stack, late_root=listing["root"])
-        if not late:
-            raise miss
-        try:
-            winner, moments = match_screens(
-                pool, screens, pictures, videos + late, unread_bar, error, batch=True
-            )
-        except Stop as exc:
-            if exc.reason in ("close_scores", "multiple_candidates", "order_unconfirmed") or (
-                exc.reason == "unsupported" and (exc is error or exc.kind == "video")
-            ):
-                raise miss from None
-            raise
-        if winner in late and follows_clock(screens, moments, winner.info.duration):
-            return publish(args, [winner], video=True)
+        if late:
+            try:
+                winner, moments = match_screens(
+                    pool,
+                    screens,
+                    pictures,
+                    videos + late,
+                    unread_bar,
+                    error,
+                    batch=True,
+                    drain=bool(recent),
+                )
+            except Stop as exc:
+                ambiguous = exc.reason in (
+                    "close_scores",
+                    "multiple_candidates",
+                    "order_unconfirmed",
+                )
+                unsupported = exc.reason == "unsupported" and (exc is error or exc.kind == "video")
+                if not (ambiguous or unsupported):
+                    raise
+            else:
+                if winner in late and follows_clock(screens, moments, winner.info.duration):
+                    return publish(args, [winner], video=True)
+        if recent:
+            args.picture_hit = _picture_hit(pool, screens, recent)
         raise miss

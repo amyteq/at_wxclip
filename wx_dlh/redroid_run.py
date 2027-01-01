@@ -926,7 +926,8 @@ class Screen:
             all(fraction(g, ICON, x - 24, 1570, 48, 138) > 0.008 for x in (921, 988, 1057, 1125))
         )
         try:
-            pictures = redroid.read_bar(g[1618 * WIDTH : 1643 * WIDTH]) is not None
+            band = g[redroid.BAR_TOPS[0] * WIDTH : redroid.BAR_BOTTOM * WIDTH]
+            pictures = redroid.read_screen_bar(band) is not None
         except redroid.Stop:
             pictures = False
         return None, pictures
@@ -1615,6 +1616,8 @@ def playback(tablet, progress, reopened):
                 return skipped
             if seconds and len(progress.samples[-1][1]) == 1:
                 progress.budget = max(180, seconds * 2 + 60)
+    if reason == "no_active_media" and not before and not after and args.picture_hit:
+        return outcome("failed", "order_unconfirmed", kind="pictures")
     return outcome("failed", reason, **info)
 
 
