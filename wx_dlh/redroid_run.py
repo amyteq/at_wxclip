@@ -730,7 +730,7 @@ def column_segments(gray, x, ink, top):
     return [(TOP + a, TOP + b) for a, b in spans(visible)]
 
 
-def geometry(gray):
+def geometry(gray, *, first=False):
     require(fraction(gray, BG, 580, TOP, 8, END - TOP) >= 0.999, "column_gap")
     top = 195
     margin = crop(gray, 10, top, 155, END - top).translate(DARK)
@@ -777,6 +777,8 @@ def geometry(gray):
             if label is not None:
                 # A new month starts both columns together. Either cover can start gray.
                 start = next(a for a, _ in segments if a > label)
+            elif first and current is None and stop < END:
+                start = segments[0][0]
             current = Card(x, start, stop)
             cards.append(current)
         # Without a title panel the last visible run may end inside a gray cover.
@@ -882,10 +884,10 @@ class Screen:
             require(fraction(self.gray, DARK, x, 411, w, 40) > 0.03)
             require(self.read(x, 406, w, 47) == title)
 
-    def gallery(self):
+    def gallery(self, *, first=False):
         self.header()
         require(fraction(self.gray, WHITE, 100, 140, 950, 40) > 0.8)
-        layout = geometry(self.gray)
+        layout = geometry(self.gray, first=first)
         self.fresh(2)
         require(self.read(492, 54, 130, 38) == "Channels")
         require(self.read(1015, 48, 148, 54) == "Select")
@@ -1190,10 +1192,6 @@ class Tablet:
         require(day.isoformat() == value, "month")
         self.args.tablet_date = day
 
-    def gallery(self):
-        screen = self.screen(GALLERY)
-        return screen, *screen.gallery()
-
     def date_cards(self, layout, months, last, pairs):
         for a, b in pairs:
             b.prior_month = a.month if a.precision == "month" else a.prior_month
@@ -1225,10 +1223,16 @@ class Tablet:
     def stable(self, prior=None, *, swiped=False):
         start = time.monotonic()
         old = last = None
+        view = slice(TOP * WIDTH, END * WIDTH)
         while True:
             reason = "loading"
             try:
-                screen, new, months = self.gallery()
+                screen = self.screen(GALLERY)
+                # A gray top can leave less than SHORT visible before shift_to can restore it.
+                first = prior is None or (
+                    prior.origin == 0 and (not swiped or prior.gray[view] == screen.gray[view])
+                )
+                new, months = screen.gallery(first=first)
                 # Align each reading first so both frames have the same top evidence
                 # and compare complete fingerprints even at the first visible row.
                 dy, pairs = prior.shift_to(new, swiped=swiped) if prior else (0, [])

@@ -6897,6 +6897,22 @@ def test_run_clipped_mismatch(replay, capsys):
     assert replay.inputs == ROUTE + ["tap 295 552", BACK, SWIPE]
 
 
+def test_run_swipe_settles(replay, capsys):
+    replay.t.add()
+    cards = [(12, 270, 560, 60), (590, 270, 565, 120), (12, 842, 940, 90), (590, 847, 940, 150)]
+    shifted = gallery([(x, y - 585, h, v) for x, y, h, v in cards])
+    replay.pages = [gallery(cards), gallery([(12, 270, 700, 60)])]
+
+    def settle(command):
+        if replay.index and command == "tesseract":
+            replay.pages[1] = shifted
+
+    replay.before = settle
+    report = batch(replay, capsys)
+    assert report["bottom"] and report["seen"] == len(rows()) == 4
+    assert replay.inputs[-7:] == ["tap 295 659", BACK, "tap 873 664", BACK] + [SWIPE] * 3
+
+
 def test_run_cut_top_item(replay, capsys):
     replay.pages = [gallery([(12, 230, 700, 60)])]
     report = batch(replay, capsys, code=1)
@@ -7024,6 +7040,39 @@ def test_run_cover_band(replay, capsys, offset, left, width, height):
     report = batch(replay, capsys)
     assert report["bottom"] and report["seen"] == len(rows()) == 2
     assert replay.inputs == ROUTE + ["tap 295 552", BACK, "tap 295 1264", BACK] + [SWIPE] * 3
+
+
+def test_run_partial_white_strip():
+    page = gallery([(12, 270, 700, 60)])
+    paint(page, (12, 480, 396, 10, 255), (12, 490, 566, 12, 237))
+    [card] = redroid_run.geometry(page).cards
+    assert (card.y, card.end) == (270, 970)
+
+
+@pytest.mark.parametrize("gray_column", [12, 590])
+@pytest.mark.parametrize("band", [60, 180])
+def test_run_gray_top_on_resume(replay, capsys, gray_column, band):
+    replay.t.add()
+
+    def tick(command):
+        if command == "screencap -p" and replay.page == LIST:
+            replay.pages[0][0] ^= 1  # The status bar can change on a stationary list.
+
+    replay.before = tick
+    for y in (270, 982):
+        cards = [(x, y, 700, 60 if x == gray_column else 120) for x in (12, 590)]
+        if y == 982:
+            replay.epoch += 86400
+            cards.extend([(12, 270, 700, 30), (590, 270, 700, 180)])
+        page = gallery(cards)
+        paint(page, (gray_column, y, 566, band, 237))
+        replay.pages = [page]
+        replay.page = CHAT
+        replay.inputs.clear()
+        report = batch(replay, capsys)
+        assert report["bottom"] and report["seen"] == len(cards)
+        assert len(rows()) == len(cards)
+    assert replay.inputs == ROUTE + ["tap 295 552", BACK, "tap 873 552", BACK] + [SWIPE] * 3
 
 
 @pytest.mark.parametrize("gray_column", [12, 590])
@@ -7827,6 +7876,7 @@ def test_run_precision_before_tap(replay, capsys):
         "possible_long",
         "too_long",
         "ambiguous",
+        "ambiguous_ordinals",
         "tied_covers",
         "same_failed",
         "same_saved",
@@ -7849,6 +7899,10 @@ def test_run_adjacent_month_guards(replay, capsys, case):
     entries = [old]
     if case == "ambiguous":
         entries.append(dict(old, card_date="2027-02-01"))
+    if case == "ambiguous_ordinals":
+        other = dict(old, card_date="2027-02-01")
+        entries.append(dict(other, status="failed", sha256=None, reason="hole"))
+        entries.append(dict(other, occurrence=2))
     if case == "tied_covers":
         entries.append(dict(old, cover=[v + 10 for v in old["cover"]]))
         old["cover"] = [v - 10 for v in old["cover"]]
@@ -7873,6 +7927,17 @@ def test_run_adjacent_month_guards(replay, capsys, case):
     assert new["attempts"] == (2 if case == "same_failed" else 1)
     assert new["occurrence"] == 1 and new["card_date"] == "2027-01-01"
     assert len(list(Path("download").glob("2027-01-01-*.mp4"))) == 1
+
+
+def test_run_adjacent_used_once(replay, capsys):
+    old = historical_card(replay, capsys)
+    replay.month = "This week"
+    replay.pages = [gallery([(12, 270, 700, 65), (590, 270, 700, 65)])]
+    report = batch(replay, capsys)
+    assert report["bottom"] and report["seen"] == 2
+    assert replay.inputs == ROUTE + ["tap 873 552", BACK] + [SWIPE] * 3
+    first, second = rows()
+    assert first == old and second["card_date"] == "2027-01-01"
 
 
 def test_run_forwarded_again(replay, capsys):
