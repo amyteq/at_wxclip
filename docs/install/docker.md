@@ -4,6 +4,8 @@
 
 wx-dlh 的代理和面板在 Docker 里运行，微信照常装在电脑上。适合不想装 Python、已经在用 Docker 的人。**信任证书和设置微信代理仍要在电脑上做。**
 
+可选入口。已有 wx-dlh 时，运行 `wx-dlh setup --check` 查看条件，运行 `wx-dlh setup` 选择本方案。向导不会启动容器。按下文手动操作无需在宿主机安装 Python。
+
 | 项目 | 说明 |
 |---|---|
 | 系统和架构 | macOS（arm64）和 Windows 11（x64）各通过一轮测试。Linux 只用模拟请求测过，没有用真实微信播放。镜像在 amd64 和 Mac 的 arm64 上构建过 |

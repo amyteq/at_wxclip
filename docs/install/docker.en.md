@@ -4,6 +4,8 @@
 
 The wx-dlh proxy and dashboard run in Docker while WeChat stays on the computer as usual. This suits people who already use Docker and would rather not install Python. **You still have to trust the certificate and set WeChat's proxy on the computer itself.**
 
+If you have wx-dlh, you can run `wx-dlh setup --check` to check prerequisites and `wx-dlh setup` to choose this setup. The wizard leaves containers stopped. The manual steps below require no Python installation on the host.
+
 | Item | Details |
 |---|---|
 | System and architecture | macOS (arm64) and Windows 11 (x64) each passed one round of tests. Linux was only tested with simulated requests, not with real WeChat playback. The image has been built on amd64 and on arm64 Macs |

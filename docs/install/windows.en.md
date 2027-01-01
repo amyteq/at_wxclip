@@ -4,6 +4,8 @@
 
 WeChat and wx-dlh both run directly on Windows. This suits saving videos as you watch.
 
+If you have wx-dlh, you can run `wx-dlh setup --check` to check prerequisites and `wx-dlh setup` to choose this setup.
+
 | Item | Details |
 |---|---|
 | System and architecture | Windows 11 on x64. ARM and WSL are untested |

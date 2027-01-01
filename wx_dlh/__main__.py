@@ -25,6 +25,7 @@ from wx_dlh import (
     postprocess,
     redroid,
     redroid_run,
+    setup,
     transcribe,
     workflow,
 )
@@ -253,6 +254,12 @@ def build_parser(defaults: Settings | None = None) -> argparse.ArgumentParser:
     )
     parser.add_argument("--version", action="version", version=f"wx-dlh {__version__}")
     sub = parser.add_subparsers(dest="command", metavar="command")
+
+    wizard = sub.add_parser(
+        "setup", help="check prerequisites and guide setup", allow_abbrev=False, exit_on_error=False
+    )
+    wizard.add_argument("--check", action="store_true", help="only check local prerequisites")
+    wizard.add_argument("--lang", choices=("zh", "en"), help="override the display language")
 
     save = sub.add_parser(
         "redroid-save", help="save the current playable Redroid card", allow_abbrev=False
@@ -1165,14 +1172,26 @@ def main(argv: Sequence[str] | None = None) -> int:
     # Redirected stdout can use a legacy code page. Keep its encoding, but don't let
     # printing a title or restart hint interrupt the operation.
     reconfigure = getattr(sys.stdout, "reconfigure", None)
-    if callable(reconfigure):
+    if callable(reconfigure) and not getattr(sys.stdout, "closed", False):
         reconfigure(errors="replace")
 
-    parser = build_parser()
-    args, extra = parser.parse_known_args(argv)
+    argv = sys.argv[1:] if argv is None else argv
+    # The wizard checks fixed defaults, even with a malformed or private .env.
+    if argv and argv[0] == "setup":
+        parser = build_parser(Settings())
+        parser.exit_on_error = False
+        try:
+            args, extra = parser.parse_known_args(argv)
+        except argparse.ArgumentError:
+            parser.error("expected setup [--check] [--lang zh|en]")
+    else:
+        parser = build_parser()
+        args, extra = parser.parse_known_args(argv)
     if args.command == "redroid-run":
         if extra or args.min_pause > args.max_pause:
             parser.error("check redroid-run options and pause range")
+    elif extra and args.command == "setup":
+        parser.error("check setup options")
     elif extra:
         parser.error("unrecognized arguments: " + " ".join(extra))
 
@@ -1186,6 +1205,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 2
     commands = {
+        "setup": setup.command,
         "proxy": cmd_proxy,
         "redroid-save": redroid.command,
         "redroid-run": redroid_run.command,

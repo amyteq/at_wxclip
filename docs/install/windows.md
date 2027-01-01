@@ -4,6 +4,8 @@
 
 微信和 wx-dlh 都直接装在 Windows 上，适合平时边看边存。
 
+可选入口。已有 wx-dlh 时，运行 `wx-dlh setup --check` 查看条件，运行 `wx-dlh setup` 选择本方案。
+
 | 项目 | 说明 |
 |---|---|
 | 系统和架构 | Windows 11，x64。ARM 和 WSL 未测 |

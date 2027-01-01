@@ -30,6 +30,24 @@
 
 ## 快速开始
 
+### 使用安装向导
+
+已有 wx-dlh 时，第一条命令只检查本机并列出六种方案，第二条在终端里引导你选择一项。可以加 `--lang zh` 或 `--lang en` 切换语言。
+
+```bash
+wx-dlh setup --check
+wx-dlh setup
+```
+
+还没有命令时，先把对应脚本下载为文件，打开阅读，确认后在保存脚本的目录运行。
+
+- macOS 和 Linux 用 [install.sh](scripts/install.sh)，运行 `bash ./install.sh`。
+- Windows 用 [install.ps1](scripts/install.ps1)，在普通 PowerShell 运行 `.\install.ps1`。执行策略不允许时请走手动路线。
+
+脚本会逐项询问是否安装缺少的 uv、Python 3.12 和 GitHub 主分支上的 wx-dlh，再启动向导。只在当前进程定位命令，不改启动文件。向导只在 Mac 原生方案中经你确认后运行证书安装命令。其余改动和登录都由本人操作。上表记录的是各方案以往的测试，向导的检查范围和退出码见[命令行用法](docs/usage.md#安装向导)。
+
+### 手动安装
+
 以 macOS 为例，其他系统见上表里的指南。
 
 ```bash

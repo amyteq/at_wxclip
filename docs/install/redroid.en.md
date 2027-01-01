@@ -4,6 +4,8 @@
 
 An Android tablet (Redroid) runs in a virtual machine on a Mac. You log in to WeChat there, and wx-dlh saves the videos that WeChat has already decrypted in its cache. No proxy or certificate is needed, and it can save the Channels videos of one private chat unattended, one by one. **This is the hardest setup to install.** You should be comfortable with the command line, virtual machines and Docker.
 
+If you have wx-dlh, you can run `wx-dlh setup --check`. The Redroid row checks only the Apple M5 model. Selecting it in `wx-dlh setup` just points to the guide.
+
 | Item | Details |
 |---|---|
 | System and architecture | Apple M5 Mac, arm64 containers only. Other Apple chips are untested. x86 computers do not work: WeChat crashes before login |
