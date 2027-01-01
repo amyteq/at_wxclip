@@ -1232,6 +1232,8 @@ class Progress:
         self.pages = 0
         self.high = {}
         self.first = {}
+        self.late = {}
+        self.seen_late = set()
         self.samples = []
         self.frames = []
         self.pictures = False
@@ -1242,6 +1244,14 @@ class Progress:
     def left(self):
         now = time.monotonic()
         return min(self.start + self.budget - now, self.idle + 90 - now)
+
+    def note_late(self, items):
+        for item in items:
+            key = item["identity"]
+            self.late[key] = item
+            if key not in self.seen_late:
+                self.seen_late.add(key)
+                self.idle = time.monotonic()
 
     def observe(self, tablet):
         screen, notice, pictures = tablet.player()
@@ -1262,7 +1272,9 @@ class Progress:
             if exc.reason not in ("source_changed", "multiple_candidates"):
                 raise
             listing = None
+        self.late.clear()
         if listing:
+            self.note_late(listing.get("late", ()))
             self.recent_pictures |= any(
                 p["st_mtime_ns"] >= tablet.args.opened_at_ns for p in listing.get("pictures", ())
             )
@@ -1304,6 +1316,8 @@ class Progress:
                 and a["have"] < c["have"]
             ):
                 continue
+            if self.late and seconds > limit:
+                continue
             # Relax only for a lone over-limit video. Recent originals get a comparison
             # before relying on a stall: the picture bar may appear only during save.
             if len(last) == 1 and seconds > limit and not (initial and self.recent_pictures):
@@ -1329,13 +1343,16 @@ class Progress:
     def unfinished(self, result):
         """Give a still frame another comparison before blaming a growing preload."""
         prior, self.miss = self.miss, None
-        videos = self.samples[-1][1]
+        opened = self.samples[-1][1]
+        videos = self.late | opened
         keys = [k for k, item in videos.items() if item["need"] == result["need"]]
         if (
             result["reason"] in ("size", "hole")
             and result["duration_s"]
             and not self.pictures
             and len(keys) == 1
+            and keys[0] in opened
+            and opened[keys[0]]["have"] < result["need"]
             and result["have"] > max(self.first[keys[0]], 5_000_000)
             and all(v["have"] >= v["need"] for k, v in videos.items() if k != keys[0])
         ):
@@ -1347,7 +1364,7 @@ class Progress:
                 and prior[0] == key
                 and now - prior[1] >= 15
                 and result["have"] > prior[2]
-                and (len(videos) == 1 or self.moving())
+                and (len(videos) == 1 and not self.late or self.moving())
             ):
                 return result["duration_s"]
         return None
@@ -1407,9 +1424,12 @@ def playback(tablet, progress, reopened):
         if not tries and (skipped := long(progress.growing(args.max_seconds, initial=True))):
             return skipped
         tablet.time_left()
+        args.notice = before
+        args.late_videos = ()
         began = time.monotonic()
         code, result = redroid.save_result(args)
         progress.idle += time.monotonic() - began
+        progress.note_late(args.late_videos)
         reason = result["reason"]
         tries += 1
         if result["kind"] != "video" and reason != "multiple_candidates" or tries >= 3:

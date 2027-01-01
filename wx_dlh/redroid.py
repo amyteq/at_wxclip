@@ -76,8 +76,9 @@ def serial(value: str) -> str:
     return value
 
 
-def _vm_reader(tablet, request, output):
+def _vm_reader(tablet, request, output, opened_at=None, late_root=None):
     """Self-contained Linux guest code. Identify files by opaque versions, never paths."""
+    import errno
     import hashlib
     import json
     import os
@@ -99,6 +100,16 @@ def _vm_reader(tablet, request, output):
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", safe(tablet)):
         raise SystemExit(21)
     if request != "scan" and not re.fullmatch(r"(video|image)-[0-9a-f]{64}", request):
+        raise SystemExit(21)
+    if opened_at is not None:
+        if not re.fullmatch("[0-9]+", opened_at):
+            raise SystemExit(21)
+        opened_at = int(opened_at)
+    if late_root is not None and (
+        not re.fullmatch("[0-9a-f]{64}", late_root)
+        or opened_at is None
+        or not request.startswith("video-")
+    ):
         raise SystemExit(21)
     mounts = json.loads(
         docker("inspect", "--type=container", "--format", "{{json .Mounts}}", tablet)
@@ -139,21 +150,16 @@ def _vm_reader(tablet, request, output):
 
     if len(roots) > 1:
         raise SystemExit(24)
-    if not roots:
-        if request != "scan":
-            raise SystemExit(22)
-        output.write(b"null")
-        return
-    root = roots.pop()
-    parts = (data + base + root + "/finder").split("/")[1:]
+    parts = (data + base).split("/")[1:-1]
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOATIME
 
     @contextmanager
-    def directory(folder):
+    def directory(*suffix):
         with ExitStack() as stack:
             parent = None
-            for part in ["/", *parts, folder]:
-                mode = flags if part == folder else os.O_RDONLY | os.O_NOFOLLOW
+            path = ["/", *parts, *suffix]
+            for index, part in enumerate(path):
+                mode = flags if index == len(path) - 1 else os.O_RDONLY | os.O_NOFOLLOW
                 parent = os.open(
                     "/" if parent is None else safe(part), mode | os.O_DIRECTORY, dir_fd=parent
                 )
@@ -224,32 +230,47 @@ def _vm_reader(tablet, request, output):
             have=have, need=end, reason="hole" if hole < size else "size", duration_s=seconds
         )
 
-    def inspect_file(parent, folder, name):
-        st = os.stat(safe(name), dir_fd=parent, follow_symlinks=False)
-        token = version(folder, name, st)
-        if request != "scan" and request != token:
+    def inspect_file(parent, folder, name, *, copy, closed=False):
+        optional = folder == "video" and opened_at is not None and name not in opened
+        try:
+            st = os.stat(safe(name), dir_fd=parent, follow_symlinks=False)
+            if closed and st.st_mtime_ns < opened_at:
+                return None
+            token = version(folder, name, st)
+        except (FileNotFoundError, SystemExit):
+            if optional:
+                return None
+            raise
+        if copy and request != token:
             return None
         item = dict(token=token, size=st.st_size)
-        if folder == "image" and request == "scan":
+        if folder == "image" and not copy:
             item["st_mtime_ns"] = st.st_mtime_ns
             return item
 
         def check(current, allow_growth):
+            if closed and (not stat.S_ISREG(current.st_mode) or current.st_nlink != 1):
+                raise SystemExit(22)
             if version(folder, name, current) != token and not (
                 allow_growth and os.path.samestat(st, current) and current.st_size >= st.st_size
             ):
                 raise SystemExit(22)
 
-        fd = os.open(name, flags, dir_fd=parent)
         try:
-            check(os.fstat(fd), request == "scan")
+            fd = os.open(name, flags, dir_fd=parent)
+        except OSError as exc:
+            if closed and exc.errno == errno.ELOOP:
+                raise SystemExit(22) from None
+            raise
+        try:
+            check(os.fstat(fd), not copy and not closed)
             if folder == "video":
                 item.update(progress(fd, st.st_size))
                 item["identity"] = hashlib.sha256(
                     ascii((st.st_dev, st.st_ino)).encode()
                 ).hexdigest()
             partial = folder == "video" and item["have"] < item["need"]
-            if request == token:
+            if copy:
                 if partial:
                     raise SystemExit(22)
                 digest = hashlib.sha256()
@@ -262,12 +283,12 @@ def _vm_reader(tablet, request, output):
                     output.write(chunk)
                     remaining -= len(chunk)
             # Rewalk from the mount as well as checking the still-open descriptor.
-            with directory(folder) as current:
+            with directory(root, "finder", folder) as current:
                 after = os.stat(name, dir_fd=current, follow_symlinks=False)
                 # Only an incomplete scan can report the prefix at the original size.
                 check(after, partial)
                 check(os.fstat(fd), partial)
-            if request == token:
+            if copy:
                 output.write(digest.digest())
             return item
         finally:
@@ -276,20 +297,90 @@ def _vm_reader(tablet, request, output):
     videos, pictures = [], []
     music = "finder_video_img_bgm_"
     opened = [n for f, n in active if f == "video" and not n.startswith(music)]
+
+    def closed_video(parent, name):
+        try:
+            item = inspect_file(parent, "video", name, copy=False, closed=True)
+        except SystemExit as exc:
+            if exc.code not in (21, 22, 23):
+                raise
+        except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
+            return None
+        else:
+            return item if item and item["have"] == item["need"] else None
+        return None
+
+    def closed_videos():
+        items = {}
+        try:
+            with directory(root, "finder", "video") as parent:
+                for name in os.listdir(parent):
+                    if name.startswith(music) or ("video", name) in active:
+                        continue
+                    item = closed_video(parent, name)
+                    if item:
+                        items[name] = item
+        except (FileNotFoundError, NotADirectoryError) as exc:
+            if exc.filename not in (root, "finder", "video"):
+                raise
+        return items
+
+    closed = {}
+    if roots:
+        root = next(iter(roots))
+        if opened_at is not None and request == "scan":
+            closed = closed_videos()
+    else:
+        # Establish uniqueness from complete files alone, before consulting the token.
+        if opened_at is not None and not request.startswith("image-"):
+            try:
+                with directory() as cache:
+                    names = os.listdir(cache)
+            except FileNotFoundError:
+                names = []
+            for root in names:
+                if not re.fullmatch("[a-fA-F0-9]{32}", root):
+                    continue
+                if items := closed_videos():
+                    if closed:
+                        closed = {}
+                        break
+                    selected, closed = root, items
+        if not closed:
+            if request != "scan":
+                raise SystemExit(22)
+            output.write(b"null")
+            return
+        root = selected
+    root_digest = hashlib.sha256(root.encode()).hexdigest()
+    if late_root and root_digest != late_root:
+        # A different account invalidates the attempt, not just this candidate.
+        raise SystemExit(25)
+    late = bool(late_root) or not roots
+
     for folder, items in (("video", videos), ("image", pictures)):
+        if not roots and request == "scan":
+            break
         if request != "scan" and not request.startswith(folder + "-"):
             continue
         if folder == "video" and request == "scan" and not opened:
             continue
         try:
-            with directory(folder) as parent:
-                names = opened if folder == "video" and request == "scan" else os.listdir(parent)
+            with directory(root, "finder", folder) as parent:
+                if not roots:
+                    names = closed
+                elif folder == "video" and request == "scan":
+                    names = opened
+                else:
+                    names = os.listdir(parent)
                 for name in names:
                     if folder == "image" and not name.startswith("finder_image_full_image_"):
                         continue
                     if folder == "video" and name.startswith(music):
                         continue
-                    item = inspect_file(parent, folder, name)
+                    if late and name in opened:
+                        continue
+                    item = inspect_file(parent, folder, name, copy=request != "scan", closed=late)
                     if item is not None:
                         if request != "scan":
                             return
@@ -310,8 +401,12 @@ def _vm_reader(tablet, request, output):
         videos=videos,
         pictures=pictures,
         media_open=bool(active),
-        root=hashlib.sha256(root.encode()).hexdigest(),
+        root=root_digest,
     )
+    if not roots:
+        result["root_from_dir"] = True
+    if closed:
+        result["late"] = list(closed.values())
     output.write(json.dumps(result).encode())
 
 
@@ -322,7 +417,7 @@ def vm_script() -> bytes:
         + """
 import sys
 try:
-    _vm_reader(*sys.argv[1:], sys.stdout.buffer)
+    _vm_reader(sys.argv[1], sys.argv[2], sys.stdout.buffer, *sys.argv[3:])
 except FileNotFoundError:
     sys.exit(22)
 except (NotADirectoryError, IsADirectoryError):
@@ -340,6 +435,19 @@ class Stop(Exception):
         self.progress = progress
 
 
+class GuestError(Stop):
+    def __init__(self, code):
+        self.code = code
+        errors = {
+            21: "unsafe_path",
+            22: "source_changed",
+            23: "unsupported",
+            24: "multiple_candidates",
+            25: "source_changed",
+        }
+        super().__init__(errors.get(code, "tool_error"))
+
+
 def binary(name, args, *, script=None, out=subprocess.PIPE):
     stdin = {"input": script} if script is not None else {"stdin": subprocess.DEVNULL}
     proc = subprocess.run(
@@ -350,20 +458,21 @@ def binary(name, args, *, script=None, out=subprocess.PIPE):
         timeout=180 if out != subprocess.PIPE else 30,
     )
     if proc.returncode:
-        errors = {
-            21: "unsafe_path",
-            22: "source_changed",
-            23: "unsupported",
-            24: "multiple_candidates",
-        }
-        raise Stop(errors.get(proc.returncode, "tool_error") if script else "tool_error")
+        if script:
+            raise GuestError(proc.returncode)
+        raise Stop("tool_error")
     return proc.stdout
 
 
-def guest(args, request="scan", out=subprocess.PIPE):
+def guest(args, request="scan", out=subprocess.PIPE, *, late_root=None):
+    params = [args.tablet, request]
+    if args.command == "redroid-run":
+        params.append(str(args.opened_at_ns))
+        if late_root:
+            params.append(late_root)
     return binary(
         "limactl",
-        ["shell", "--workdir", "/", args.vm, "sudo", "python3", "-I", "-", args.tablet, request],
+        ["shell", "--workdir", "/", args.vm, "sudo", "python3", "-I", "-", *params],
         script=vm_script(),
         out=out,
     )
@@ -485,12 +594,12 @@ def sha256(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def receive(args, item, path):
+def receive(args, item, path, *, late_root=None):
     token = item["token"]
     if not re.fullmatch(r"(video|image)-[0-9a-f]{64}", token):
         raise Stop("unsafe_path")
     with path.open("x+b") as stream:
-        guest(args, token, stream)
+        guest(args, token, stream, late_root=late_root)
         if stream.tell() != item["size"] + 32:
             raise Stop("hash_mismatch")
         stream.seek(item["size"])
@@ -538,7 +647,16 @@ def _video_range(start):
     return ["-ss", f"{start:.6f}", "-t", "10"]
 
 
-def similarity(info, screen, *, video, start=None, grid=1, spare=0):
+def late_run(argv, **kwargs):
+    # A decoder rejecting an optional file is local to that candidate. Launch
+    # failures and timeouts still propagate as tool failures.
+    result = text_run(argv, **kwargs)
+    if result.returncode:
+        raise Stop("unsupported", "video")
+    return result
+
+
+def similarity(info, screen, *, video, start=None, grid=1, spare=0, late=False):
     candidate, reference, _ = _detail_filters(info, grid)
     seek = _video_range(start) if video and start is not None else []
     size = grid * grid
@@ -568,11 +686,13 @@ def similarity(info, screen, *, video, start=None, grid=1, spare=0):
             "null",
             "-",
         ],
-        run=text_run,
+        run=late_run if late else text_run,
         timeout=max(180, info.duration) if video else 180,
     )
     scores = [float(v) for v in re.findall(r"^lavfi\.corr\.corr_avg=(\S+)", stdout, re.M)]
     times = re.findall(r"^frame:.*pts_time:(\S+)", stdout, re.M)
+    if late and not scores:
+        raise Stop("unsupported", "video")
     if not scores or len(scores) != len(times) or len(scores) % size:
         raise Stop("tool_error")
     scores = [v if math.isfinite(v) else -math.inf for v in scores]
@@ -588,6 +708,7 @@ def similarity(info, screen, *, video, start=None, grid=1, spare=0):
 class Candidate:
     info: media.MediaInfo
     digest: str
+    late: bool = False
 
 
 def match(screen, *, pictures=(), videos=(), unread_bar=False, moments=None):
@@ -595,7 +716,12 @@ def match(screen, *, pictures=(), videos=(), unread_bar=False, moments=None):
     for candidates, video in ((pictures, False), (videos, True)):
         for item in candidates:
             if item.digest not in scores:
-                score, at, samples = similarity(item.info, screen, video=video)
+                try:
+                    score, at, samples = similarity(item.info, screen, video=video, late=item.late)
+                except Stop as exc:
+                    if item.late and exc.reason == "unsupported":
+                        continue
+                    raise
                 scores[item.digest] = score, item, at, samples
     ranked = sorted(scores.values(), key=lambda pair: pair[0], reverse=True)
     if not ranked or ranked[0][0] < 0.50:
@@ -614,7 +740,13 @@ def match(screen, *, pictures=(), videos=(), unread_bar=False, moments=None):
     passed = []
     for grid, spare in ((3, 0), (9, 10)):
         score, _, cells = similarity(
-            winner.info, screen, video=winner in videos, start=start, grid=grid, spare=spare
+            winner.info,
+            screen,
+            video=winner in videos,
+            start=start,
+            grid=grid,
+            spare=spare,
+            late=winner.late,
         )
         if score < 0.50:
             return None
@@ -622,7 +754,12 @@ def match(screen, *, pictures=(), videos=(), unread_bar=False, moments=None):
     if moments is not None and winner in videos and (indices := passed[0] & passed[1]):
         candidate, reference, size = _detail_filters(winner.info)
         picture = _gray_crop(screen, reference, size)
-        raw = _gray_crop(winner.info.path, candidate, size, _video_range(start))
+        try:
+            raw = _gray_crop(winner.info.path, candidate, size, _video_range(start))
+        except Stop as exc:
+            if winner.late and exc.reason == "tool_error":
+                return None
+            raise
         # setpts=N numbers the cells. Only the whole-frame pass retains video timestamps.
         times = [t for _, t in samples if t >= start]
         frames = []
@@ -1059,7 +1196,9 @@ def scan(args):
         or not isinstance(listing.get("media_open"), bool)
     ):
         raise Stop("tool_error")
-    for key in ("videos", "pictures"):
+    for key in ("videos", "pictures", "late"):
+        if key == "late" and key not in listing:
+            continue
         entries = listing.get(key)
         if not isinstance(entries, list):
             raise Stop("tool_error")
@@ -1071,11 +1210,17 @@ def scan(args):
                 or (key == "pictures" and type(item.get("st_mtime_ns")) is not int)
             ):
                 raise Stop("tool_error")
-            if key == "videos" and (
+            if key != "pictures" and (
                 not is_digest(item.get("identity"))
                 or not all(type(item.get(k)) is int for k in ("need", "have"))
                 or item.get("reason") not in ("hole", "size")
                 or "duration_s" not in item
+            ):
+                raise Stop("tool_error")
+            if key == "late" and (
+                args.command != "redroid-run"
+                or not re.fullmatch("video-[0-9a-f]{64}", item["token"])
+                or not 0 < item["have"] == item["need"] == item["size"]
             ):
                 raise Stop("tool_error")
     return listing
@@ -1105,7 +1250,7 @@ def observe(args, temp):
             start = captured
             listing = scan(args)
         if bar:
-            if not listing or count and count != bar[0]:
+            if not listing or listing.get("root_from_dir") or count and count != bar[0]:
                 raise Stop("order_unconfirmed", "pictures")
             count, page = bar
             if page:
@@ -1125,14 +1270,19 @@ def observe(args, temp):
         elif captured - start >= 8:
             break
         time.sleep(min(1, 7 * count + 4 - elapsed) if count else 1)
-    if not listing or (not count and not listing["media_open"]):
+    inactive = not listing or not count and not listing["media_open"]
+    if inactive and (args.command != "redroid-run" or getattr(args, "notice", None)):
         raise Stop("no_active_media")
-    if count or listing["pictures"] or args.opened_at_ns is not None:
-        # Newly cached originals can join, but never replace listed versions.
+    if inactive or count or listing["pictures"] or args.opened_at_ns is not None:
         latest = scan(args)
-        if not latest or latest["root"] != listing["root"]:
+        if inactive and (not latest or not latest.get("late")):
+            raise Stop("no_active_media")
+        if not listing:
+            listing = dict(latest, media_open=False)
+        if not latest or latest["root"] != listing["root"] or count and latest.get("root_from_dir"):
             raise Stop("source_changed")
-        if not {i["token"] for i in listing["pictures"]} <= {
+        # Directory lookup skips originals. Otherwise listed versions must still be present.
+        if not latest.get("root_from_dir") and not {i["token"] for i in listing["pictures"]} <= {
             i["token"] for i in latest["pictures"]
         }:
             raise Stop("source_changed", "pictures")
@@ -1144,6 +1294,15 @@ def observe(args, temp):
             if not previous or previous["have"] < previous["need"]:
                 videos[item["identity"]] = item
         listing["videos"] = list(videos.values())
+        # A closed completion can rescue a partial, but never displace a complete
+        # open version. Keep the original partial as the result if the retry loses.
+        complete = {k for k, v in videos.items() if v["have"] == v["need"]}
+        late = {v["identity"]: v for v in latest.get("late", ()) if v["identity"] not in complete}
+        listing.pop("late", None)
+        if late:
+            listing["late"] = list(late.values())
+        elif inactive:
+            raise Stop("no_active_media")
     return listing, screens, count, pages, suspect
 
 
@@ -1179,7 +1338,7 @@ def decode_image(source, png, *, run=text_run):
         raise Stop("unsupported", "pictures")
 
 
-def picture_candidates(args, items, directory, *, strict):
+def picture_candidates(args, items, directory, *, strict, error=None):
     batch = hasattr(args, "before_publish")
 
     def run(argv, **kwargs):
@@ -1188,7 +1347,6 @@ def picture_candidates(args, items, directory, *, strict):
         return result
 
     pictures = []
-    error = None
     for item in sorted(items, key=lambda p: p["token"]):
         raw = directory / f"{item['token']}.raw"
         digest = receive(args, item, raw)
@@ -1262,21 +1420,41 @@ def match_screens(pool, screens, pictures, videos, unread_bar, decode_error, *, 
     return winner, moments
 
 
-def video_candidates(args, items, stack):
+def video_candidates(args, items, stack, *, late_root=None):
+    late = late_root is not None
+    directory = None
     videos = []
     partial = []
     for index, item in enumerate(items):
         if item["have"] < item["need"]:
             partial.append(item)
             continue
-        if not videos:
+        if directory is None:
             directory = staging(stack, args.settings.download_dir)
         path = directory / f"{index}.mp4"
-        digest = receive(args, item, path)
-        info = media.probe(path, run=text_run)
-        if not math.isfinite(info.duration) or info.duration <= 0:
-            raise Stop("unsupported", "video")
-        videos.append(Candidate(info, digest))
+        try:
+            digest = receive(args, item, path, late_root=late_root)
+        except GuestError as exc:
+            if late and exc.code in (22, 23):
+                continue
+            raise
+        try:
+            info = media.probe(path, run=text_run)
+            if not math.isfinite(info.duration) or info.duration <= 0:
+                raise Stop("unsupported", "video")
+            if late:
+                _detail_filters(info)
+        except Stop as exc:
+            if late and exc.reason == "unsupported":
+                continue
+            raise
+        except media.MediaError as exc:
+            if not late or exc.__cause__ is not None:
+                raise
+            # ffprobe can exit successfully without finding any streams.
+            media.find_tool("ffprobe")
+            continue
+        videos.append(Candidate(info, digest, late))
     return videos, partial
 
 
@@ -1292,7 +1470,7 @@ def picture_rounds(args, items, stack, *, strict):
     yield pictures, error
     # A run opened this post itself, so it asks for the slow comparison only when needed.
     if older and not args.recent_only:
-        extra, error = picture_candidates(args, older, directory, strict=strict)
+        extra, error = picture_candidates(args, older, directory, strict=strict, error=error)
         # Replay the whole comparison in the same token order as an unfiltered scan.
         yield sorted(pictures + extra, key=lambda c: c.info.path), error
 
@@ -1300,13 +1478,15 @@ def picture_rounds(args, items, stack, *, strict):
 def _save(args, temp):
     listing, screens, count, pages, unread_bar = observe(args, temp)
     batch = hasattr(args, "before_publish")
+    if batch:
+        args.late_videos = listing.get("late", ())
+    inactive = not count and not listing["media_open"]
     if unread_bar and len(set(pages.values())) < count:
         raise Stop("order_unconfirmed", "pictures")
     # Only whole screenshot comparisons overlap. Join workers before removing staged files.
     with ExitStack() as stack, ThreadPoolExecutor(max_workers=5) as pool:
-        rounds = picture_rounds(
-            args, listing["pictures"], stack, strict=bool(count) or not listing["videos"]
-        )
+        strict = bool(count) or (not inactive and not listing["videos"])
+        rounds = picture_rounds(args, listing["pictures"], stack, strict=strict)
         if count:
             for pictures, _ in rounds:
                 selected = choose_pages(pool, pictures, pages)
@@ -1321,6 +1501,8 @@ def _save(args, temp):
 
         videos, partial = video_candidates(args, listing["videos"], stack)
         for pictures, error in rounds:
+            if inactive:
+                continue
             try:
                 winner, moments = match_screens(
                     pool, screens, pictures, videos, unread_bar, error, batch=batch
@@ -1340,16 +1522,38 @@ def _save(args, temp):
                 if partial:
                     raise Stop("multiple_candidates")
                 return publish(args, [winner], video=False)
-        if len(partial) == 1:
+        if inactive:
+            miss = Stop("no_active_media")
+        elif len(partial) == 1:
             v = partial[0]
-            raise Stop(
+            miss = Stop(
                 v["reason"], "video", have=v["have"], need=v["need"], duration_s=v["duration_s"]
             )
-        if partial:
-            raise Stop("multiple_candidates", "video")
-        if unread_bar and not winner:
-            if batch:
-                # A suspect strip alone is too weak to disable video retries for this card.
-                raise Stop("no_match")
-            raise Stop("order_unconfirmed", "pictures")
-        raise Stop("no_match", "video" if videos else "pictures")
+        elif partial:
+            miss = Stop("multiple_candidates", "video")
+        elif unread_bar and not winner:
+            if not batch:
+                raise Stop("order_unconfirmed", "pictures")
+            # A suspect strip alone is too weak to disable video retries for this card.
+            miss = Stop("no_match")
+        else:
+            miss = Stop("no_match", "video" if videos else "pictures")
+
+        if not listing.get("late") or getattr(args, "notice", None):
+            raise miss
+        late, _ = video_candidates(args, listing["late"], stack, late_root=listing["root"])
+        if not late:
+            raise miss
+        try:
+            winner, moments = match_screens(
+                pool, screens, pictures, videos + late, unread_bar, error, batch=True
+            )
+        except Stop as exc:
+            if exc.reason in ("close_scores", "multiple_candidates", "order_unconfirmed") or (
+                exc.reason == "unsupported" and (exc is error or exc.kind == "video")
+            ):
+                raise miss from None
+            raise
+        if winner in late and follows_clock(screens, moments, winner.info.duration):
+            return publish(args, [winner], video=True)
+        raise miss
