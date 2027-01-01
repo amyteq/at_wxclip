@@ -556,7 +556,8 @@ class Card:
         self.plain = bool(sample) and max(sample) - min(sample) < 4
 
     def cover_top(self, gray):
-        return next(y for y in range(self.y, self.end) if not gray_row(gray, self.x, y))
+        rows = range(self.y, self.end)
+        return next(y for y in rows if not gray.startswith(RIGHT_GRAY_ROW, y * WIDTH + self.x))
 
     def fingerprint(self, gray, top):
         mask = crop(gray, self.x + 52, self.end - 136, 480, 130).translate(BLACK)

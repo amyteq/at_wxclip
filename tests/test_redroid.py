@@ -7091,8 +7091,8 @@ def test_run_gray_top_regrouped(replay, capsys, case, band):
         second = gallery(new + [(x, 982, h, shade) for x, _, h, shade in cards])
         taps = ["tap 295 552", BACK, "tap 873 552", BACK]
     for x in (12, 590) if case == "both" else (12,):
-        paint(first, (x, 270, 566, band, 237))
-        paint(second, (x, 270 if case == "split" else 982, 566, band, 237))
+        for page, y in ((first, 270), (second, 270 if case == "split" else 982)):
+            paint(page, (x, y, 566, band, 237), (x, y + 300, 566, 100, 210))
     replay.pages = [first]
     assert batch(replay, capsys)["bottom"] and len(rows()) == len(cards)
     replay.epoch += 86400
@@ -7103,6 +7103,23 @@ def test_run_gray_top_regrouped(replay, capsys, case, band):
     assert report["bottom"] and report["seen"] == (2 if case == "split" else len(cards) + 2)
     assert len(rows()) == len(cards) + taps.count(BACK)
     assert replay.inputs == ROUTE + taps + [SWIPE] * 3
+
+
+def test_run_gray_top_changes_column(replay, capsys):
+    replay.t.add()
+    first = gallery([(12, 270, 700, 60)])
+    second = gallery([(12, 270, 700, 120), (590, 270, 700, 60)])
+    for page, x in ((first, 12), (second, 590)):
+        paint(page, (x, 270, 540, 90, 237))
+    replay.pages = [first]
+    assert batch(replay, capsys)["bottom"] and len(rows()) == 1
+    replay.epoch += 86400
+    replay.page = CHAT
+    replay.inputs.clear()
+    replay.pages = [second]
+    report = batch(replay, capsys)
+    assert report["bottom"] and report["seen"] == len(rows()) == 2
+    assert replay.inputs == ROUTE + ["tap 295 552", BACK] + [SWIPE] * 3
 
 
 @pytest.mark.parametrize("gray_column", [12, 590])
