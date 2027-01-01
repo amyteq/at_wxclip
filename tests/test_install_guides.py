@@ -32,12 +32,20 @@ def test_translation_has_the_same_steps(guide):
     assert shape(guide) == shape(guide.with_suffix(".en.md"))
 
 
-def test_readme_translation_lists_the_same_guides():
-    def guides(path):
-        return re.findall(r"\| \[[^]]+\]\((?:\.\./)?docs/install/([\w-]+)", path.read_text("utf-8"))
+def guide_link(english):
+    prefix = "../" if english else "https://github.com/amyteq/at_wxclip/blob/main/"
+    suffix = r"\.en" if english else ""
+    return rf"\[([^]]+)\]\({re.escape(prefix)}docs/install/([\w-]+){suffix}\.md\)"
 
-    assert guides(ROOT / "README.md") == guides(ROOT / "i18n/README.en.md")
-    assert set(guides(ROOT / "README.md")) == {guide.stem for guide in GUIDES}
+
+def test_readme_translation_lists_the_same_guides():
+    def guides(path, english):
+        links = re.findall(r"^\| " + guide_link(english), path.read_text("utf-8"), re.M)
+        return [stem for _, stem in links]
+
+    chinese = guides(ROOT / "README.md", False)
+    assert chinese == guides(ROOT / "i18n/README.en.md", True)
+    assert set(chinese) == {guide.stem for guide in GUIDES}
 
 
 @pytest.mark.parametrize(("english", "readme"), [(False, "README.md"), (True, "i18n/README.en.md")])
@@ -50,8 +58,8 @@ def test_wizard_rows_and_quick_start(english, readme):
         if not line.startswith("| [") or "docs/install/" not in line:
             continue
         name, _, _, record, _ = [cell.strip() for cell in line.strip("|").split("|")]
-        match = re.fullmatch(r"\[([^]]+)\]\((?:\.\./)?docs/install/([\w-]+)(\.en)?\.md\)", name)
-        assert match and bool(match[3]) == english
+        match = re.fullmatch(guide_link(english), name)
+        assert match
         rows.append((len(rows) + 1, match[2], match[1], record))
     assert len(rows) == 6
     assert list(setup.plan_rows(setup.EN if english else setup.ZH)) == rows
