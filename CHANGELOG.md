@@ -13,8 +13,8 @@
 | 方案 | 已验证 | 限制 |
 |---|---|---|
 | macOS 原生 | Apple 芯片的 Mac 上抓取、下载和播放通过 | Intel Mac 未测。验证时证书已经安装，未单独实测证书安装命令 |
-| Windows 原生 | Windows 11 x64 上抓取、下载和播放通过 | Windows ARM 和 WSL 未测 |
+| Windows 原生 | Windows 11 x64 上抓取、下载和播放通过 | Windows ARM 和 WSL 未测。只验证过把证书装进本机证书库，当前用户证书库未测 |
 | Linux 原生 | Linux x64 上使用 Flatpak 版微信，抓取、下载和播放通过 | 其他安装包和架构未测，微信更新后可能需要调整设置 |
-| 代理在 Docker，微信在本机 | macOS arm64 和 Windows 11 x64 各通过一轮 | Linux 未用真实微信验证 |
-| 代理和 Linux 微信都在 Docker | 仅一台 Linux amd64 电脑上登录、播放和抓取通过 | 需要本机 X 桌面，下载只在较早的临时配置下测过 |
-| Redroid 平板微信 | 仅在一台 Apple M5 Mac 上跑通 | 未从零重装验证，自动点击可能导致账号受限 |
+| 代理在 Docker，微信在本机 | macOS arm64 和 Windows 11 x64 各通过一轮 | 1.0.0 没有承诺支持这种用法。Linux 未用真实微信验证 |
+| 代理和 Linux 微信都在 Docker | 仅一台 Linux amd64 电脑上登录、播放和抓取通过 | 这是试验方案。需要本机 X 桌面，纯 Wayland 会话未测。下载只在较早的临时配置下测过 |
+| Redroid 平板微信 | 仅在一台 Apple M5 Mac 上跑通 | 容器仅 arm64。其他 Apple 芯片未测。x86 电脑上微信在登录前崩溃。未从零重装验证，自动点击可能导致账号受限 |

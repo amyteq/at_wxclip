@@ -1,6 +1,6 @@
 # 发布 wx-dlh 到 PyPI
 
-首版为 **1.0.0**。先在 TestPyPI 试发和试装，确认无误后再发布到 PyPI。机主在 [#35](https://github.com/amyteq/at_wxclip/issues/35) 另行确认后，才操作账号、发布者、仓库设置、工作流、标签和 Release。合并[发布准备](https://github.com/amyteq/at_wxclip/issues/124)本身不会上传包。
+首版计划发布 **1.0.0**。先在 TestPyPI 试发和试装，确认无误后再发布到 PyPI。机主在 [#35](https://github.com/amyteq/at_wxclip/issues/35) 另行确认后，才操作账号、发布者、仓库设置、工作流、标签和 Release。合并[发布准备](https://github.com/amyteq/at_wxclip/issues/124)本身不会上传包。
 
 ## 现状（2027-01-01，墨尔本）
 
@@ -30,12 +30,12 @@ wheel 不含 `scripts/`。证书安装可用包内的 `wx-dlh ca --install`。�
 
 ### 1. 本地构建并自检
 
-首版核对[更新日志](../CHANGELOG.md)中的 1.0.0 条目和源码中的 `__version__ = "1.0.0"`。试发前标题为“1.0.0（待发布）”，第 4 节重验时核对实际发布日期。以后每版先更新日志和这个唯一版本源，再把下面命令里的版本、标签和文件名换成本版的值。
+下文以首版 `1.0.0` 为例。以后每版（包括失败后换新版本）先更新[日志](../CHANGELOG.md)和唯一版本源 [`__version__`](../wx_dlh/__init__.py)，合入 `main`。工作流只接受三段十进制数字，如 `1.0.1`，不能加 `rc` 或 `.post`。把示例中的 `1.0.0` 换成本版号，包括日志标题、命令、文件名、标签、版本页地址和预期输出。
 
-使用干净、隔离的工作树。任何提交变化都要从本节开头重验。
+提交有变就从本节开头重验。每次自检都用干净、隔离的工作树，避免混用旧产物。重验或已有 `dist/` 时，在仓库根目录执行 `git worktree add --detach ../wx-dlh-check HEAD && cd ../wx-dlh-check`（每次用新目录名）。
 
 - **协调员在 PR 推送前**留在拟交付提交，分离 HEAD 也可以，不切回主线。
-- **机主在合并后准备发布时**确认默认分支已有 [.github/workflows/release.yml](../.github/workflows/release.yml)，执行 `git switch main` 和 `git pull --ff-only origin main`，再核对提交。
+- **机主在合并后准备发布时**确认默认分支已有 [.github/workflows/release.yml](../.github/workflows/release.yml)，依次执行 `git fetch origin main` 和 `git switch --detach origin/main`，再核对提交。
 
 以下命令在 Bash 中分段执行。任何命令失败、出现意外文件或结果不符就停。全套测试需要本机回环端口，先确认本机同时运行的 ffmpeg 进程总数有余量，连同其他任务最多 5 个，各轮检查串行运行。
 
@@ -44,7 +44,9 @@ git rev-parse HEAD
 git status --short --branch
 ```
 
-确认没有待提交改动，使用 Python 3.11+ 和 uv。缺少项目环境时先运行 `make setup`。激活环境后执行完整检查，保留 pytest 的跳过原因。首次发布的版本输出应为 `wx-dlh 1.0.0`。
+确认没有待提交改动。试发前核对日志标题“1.0.0（待发布）”和源码中的 `__version__ = "1.0.0"`，第 4 节重验时核对实际发布日期。
+
+使用 Python 3.11+ 和 uv。没有 `.venv` 时先运行 `make setup`。激活环境后执行完整检查，保留 pytest 的跳过原因。版本输出应为 `wx-dlh 1.0.0`。
 
 ```bash
 source .venv/bin/activate
@@ -52,7 +54,7 @@ PYTEST_ADDOPTS=-ra make lint test
 python -m wx_dlh --version
 ```
 
-从仓库根目录新建空输出目录。已有 `dist/` 时停下，换干净工作树，避免混用旧产物。只应生成以下一个源码包和一个 wheel。先在本地查看两份清单。
+从仓库根目录新建空输出目录。只应生成以下一个源码包和一个 wheel。先在本地查看两份清单。
 
 ```bash
 mkdir dist && uv build
@@ -145,13 +147,13 @@ uvx twine check dist/*
 
 在 GitHub → Actions → release → Run workflow 选择已检查的 `main`，确认仍指向第 1 节的提交。`target` 保持默认的 `testpypi`。手动试发也接受与源码版本匹配的标签。核对运行的提交、`testpypi` 环境及上传地址 `https://test.pypi.org/legacy/`。
 
-成功后先核对 [TestPyPI 的 1.0.0 页面](https://test.pypi.org/project/wx-dlh/1.0.0/)、项目归属、两个文件和页面链接。用未配置其他包源的干净环境，第一条安装命令只从 TestPyPI 取 wx-dlh 的 wheel，第二条只从正式 PyPI 安装本版声明的运行时依赖。不要混用索引。
+成功后先核对 [TestPyPI 的 1.0.0 页面](https://test.pypi.org/project/wx-dlh/1.0.0/)、项目归属、两个文件和页面链接。两站试装都用 uv 准备 Python 3.11 和 pip。确认环境未配置其他包源。第一条安装命令只从 TestPyPI 取 wx-dlh 的 wheel，第二条只从正式 PyPI 安装本版声明的运行时依赖。不要混用索引。
 
 ```bash
 (
   set -e
   cd "$(mktemp -d)"
-  python3.11 -m venv .venv
+  uv venv --seed --python 3.11 .venv
   .venv/bin/python -m pip --isolated install --no-cache-dir --no-deps --only-binary=:all: --index-url https://test.pypi.org/simple/ "wx-dlh==1.0.0"
   .venv/bin/python -m pip --isolated install --index-url https://pypi.org/simple/ "mitmproxy>=11,<13"
   .venv/bin/python -m pip check
@@ -159,11 +161,26 @@ uvx twine check dist/*
 )
 ```
 
-确认输出 `wx-dlh 1.0.0`。试装、页面或链接检查失败就停。再次核实正式站仍可由本仓库首发，TestPyPI 成功不会为 PyPI 保留名称。
+确认输出 `wx-dlh 1.0.0`。试发、试装、页面或链接检查失败时，先按下表处理。再次核实 PyPI 上的项目归属，首发时确认名称仍可用。TestPyPI 成功不会为 PyPI 保留名称。
+
+#### 试发或正式发布失败时
+
+先停下来，查看目标站的 wx-dlh 项目页。对照本版的文件列表和这次运行的 `publish` 作业日志，确认站点收下了哪些文件。若 `publish` 未启动，本次就没有上传文件。
+
+| 目标站收到的文件 | 下一步 |
+|---|---|
+| 一个也没收到，提交不用改 | 版本号仍可用。修正发布者或环境设置、解决审批问题，或等服务恢复。在原运行中选 **Re-run failed jobs**。也可重新触发，保持提交、分支或标签、目标站不变。 |
+| 一个也没收到，但检查、测试或构建失败，需要改提交 | 从 `main` 试发时，合入修复后按第 1 节重验，用原版本号再试发。正式发布时，标签 `v1.0.0` 已指向旧提交。保留原标签，修复后换新版本。 |
+| 只收到一个文件，内容正确 | 在原运行中选 **Re-run failed jobs**，只重跑 `publish`，用原运行保存的两个包。站点允许重传逐字节相同的文件，拒绝同名但内容不同的文件。不要选 **Re-run all jobs** 或新开运行，两者都会重新构建。若重传仍被拒绝、取不回原包或无法重跑，换新版本。 |
+| 已收到文件，内容要改（包括试装或检查页面、链接时发现的错误） | 修复后换新版本。即使删除原文件，该站也不再接受这个文件名。 |
+
+重试时按环境要求重新审批。成功后继续核对页面和试装。
+
+换新版本时，若本版在 PyPI 上不完整或有误，先 [yank](https://docs.pypi.org/project-management/yanking/) 该版本。固定该版本的用户仍可能装到它。然后从第 1 节重新开始。两站分别记录版本。即使 PyPI 还没用过 `1.0.0`，只要 TestPyPI 已收下该版文件，修正内容后就要用新版本试发。试发通过后，PyPI 也发布这个新版本。
 
 ### 4. 正式发布到 PyPI
 
-试装通过后，机主在正式发版当天将[更新日志](../CHANGELOG.md)中的“待发布”换成实际日期，把日期变更合入主线。更新主线，确认最终提交并**重跑第 1 节完整自检**。检查合并的差异，如果还有其他代码或配置变更，先停下重新核对试发范围。确认 `HEAD` 与最终核验的提交一致，目标标签尚不存在，再打标签并推送。
+试装通过后，机主在正式发版当天将[更新日志](../CHANGELOG.md)中的“待发布”换成实际日期，把日期变更合入主线。按第 1 节检出主线最新提交并**重跑完整自检**。检查合并的差异，如果还有其他代码或配置变更，先停下重新核对试发范围。确认 `HEAD` 与最终核验的提交一致，目标标签尚不存在，再打标签并推送。
 
 ```bash
 git rev-parse HEAD
@@ -176,20 +193,18 @@ git push origin refs/tags/v1.0.0
 - **发布 GitHub Release（推荐）。** 核对远端标签指向的提交，发布同一标签的 Release。可执行 `gh release create v1.0.0 --verify-tag --generate-notes`。工作流要求事件标签为 `v1.0.0`，完整引用为 `refs/tags/v1.0.0`。
 - **手动发布。** 执行 `gh workflow run release.yml --ref v1.0.0 -f target=pypi`。必须从匹配的标签运行，`main` 和同名分支都不能正式上传。选这条路径后不要再发布同版本的 GitHub Release。
 
-在 Actions 中核对本次 `release` 运行的提交、标签、构建检查、两个包、`pypi` 环境和上传地址 `https://upload.pypi.org/legacy/`，由指定评审者人工放行。成功后核对 [PyPI 的 1.0.0 页面](https://pypi.org/project/wx-dlh/1.0.0/)、项目归属、版本、长描述、链接和两个包，再从正式站干净试装。
+在 Actions 中核对本次 `release` 运行的提交、标签、构建检查、两个包、`pypi` 环境和上传地址 `https://upload.pypi.org/legacy/`，由指定评审者人工放行。成功后核对 [PyPI 的 1.0.0 页面](https://pypi.org/project/wx-dlh/1.0.0/)、项目归属、版本、长描述、链接和两个包，再从正式站干净试装。发布、核对或试装失败时，按第 3 节的[失败处理表](#试发或正式发布失败时)操作。
 
 ```bash
 (
   set -e
   cd "$(mktemp -d)"
-  python3.11 -m venv .venv
+  uv venv --seed --python 3.11 .venv
   .venv/bin/python -m pip --isolated install --no-cache-dir --index-url https://pypi.org/simple/ "wx-dlh==1.0.0"
   .venv/bin/python -m pip check
   .venv/bin/wx-dlh --version
 )
 ```
-
-**已发布的版本号不能复用。** 失败时先核实目标站点和已上传的文件，部分上传也不要盲目重跑或忽略重复错误。发错包时按需 [yank](https://docs.pypi.org/project-management/yanking/) 该版本，固定版本的用户仍可能装到它。修复后用新版本从第 1 节重新开始。
 
 ### 5. 正式发布并验证安装后，另行切换安装来源
 
