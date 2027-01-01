@@ -1,9 +1,9 @@
 # at_wxclip
 
-**简体中文** · [English](i18n/README.en.md)
+**简体中文** · [English](https://github.com/amyteq/at_wxclip/blob/main/i18n/README.en.md)
 
-[![MIT 许可证](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
-[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue?style=flat-square)](pyproject.toml)
+[![MIT 许可证](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](https://github.com/amyteq/at_wxclip/blob/main/LICENSE)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue?style=flat-square)](https://github.com/amyteq/at_wxclip/blob/main/pyproject.toml)
 
 把你在自己微信里能播放的视频号视频存成普通 MP4 文件，再按需截屏、提取文字、转写语音和生成总结。命令行工具叫 **wx-dlh**，附带一个在浏览器里挑选和下载的面板。
 
@@ -15,12 +15,12 @@
 
 | 方案 | 系统和架构 | 安装难度 | 验证情况 | 主要问题 |
 |---|---|---|---|---|
-| [macOS 原生](docs/install/macos.md) | macOS，Apple 芯片。Intel 未测 | 中 | ✅ 抓取、下载、播放都通过 | 只能在微信登录窗口设代理 |
-| [Windows 原生](docs/install/windows.md) | Windows 11，x64。ARM 和 WSL 未测 | 中 | ✅ 抓取、下载、播放都通过 | 装证书要管理员权限 |
-| [Linux 原生](docs/install/linux.md) | Linux，x64，Flatpak 版微信 | 难 | ✅ 抓取、下载、播放都通过 | 要编译一个小组件并改 Flatpak 设置，微信更新后可能失效 |
-| [代理在 Docker，微信在本机](docs/install/docker.md) | macOS（arm64）、Windows（x64）。镜像为 arm64 或 amd64 | 中 | ✅ 两个系统各通过一轮。⚠️ Linux 上没有用真实微信测过 | 证书和微信代理仍要在本机设置 |
-| [代理和 Linux 微信都在 Docker](docs/install/docker-wechat.md) | Linux，仅 amd64，需要 X 桌面 | 难 | ⚠️ 登录、播放、抓取通过，下载只在较早的配置下测过 | 试验性质，只测过一台电脑 |
-| [Redroid 平板微信](docs/install/redroid.md) | Apple M5 Mac，容器仅 arm64 | 最难 | ⚠️ 只在一台 Mac 上跑通，没有从零重装验证过 | 要手工搭虚拟机，自动点击有账号风险 |
+| [macOS 原生](https://github.com/amyteq/at_wxclip/blob/main/docs/install/macos.md) | macOS，Apple 芯片。Intel 未测 | 中 | ✅ 抓取、下载、播放都通过 | 只能在微信登录窗口设代理 |
+| [Windows 原生](https://github.com/amyteq/at_wxclip/blob/main/docs/install/windows.md) | Windows 11，x64。ARM 和 WSL 未测 | 中 | ✅ 抓取、下载、播放都通过 | 装证书要管理员权限 |
+| [Linux 原生](https://github.com/amyteq/at_wxclip/blob/main/docs/install/linux.md) | Linux，x64，Flatpak 版微信 | 难 | ✅ 抓取、下载、播放都通过 | 要编译一个小组件并改 Flatpak 设置，微信更新后可能失效 |
+| [代理在 Docker，微信在本机](https://github.com/amyteq/at_wxclip/blob/main/docs/install/docker.md) | macOS（arm64）、Windows（x64）。镜像为 arm64 或 amd64 | 中 | ✅ 两个系统各通过一轮。⚠️ Linux 上没有用真实微信测过 | 证书和微信代理仍要在本机设置 |
+| [代理和 Linux 微信都在 Docker](https://github.com/amyteq/at_wxclip/blob/main/docs/install/docker-wechat.md) | Linux，仅 amd64，需要 X 桌面 | 难 | ⚠️ 登录、播放、抓取通过，下载只在较早的配置下测过 | 试验性质，只测过一台电脑 |
+| [Redroid 平板微信](https://github.com/amyteq/at_wxclip/blob/main/docs/install/redroid.md) | Apple M5 Mac，容器仅 arm64 | 最难 | ⚠️ 只在一台 Mac 上跑通，没有从零重装验证过 | 要手工搭虚拟机，自动点击有账号风险 |
 
 - **平时边看边存：** 选电脑系统对应的原生方案。
 - **不想装 Python：** 选代理在 Docker、微信在本机。
@@ -41,10 +41,10 @@ wx-dlh setup
 
 还没有命令时，先把对应脚本下载为文件，打开阅读，确认后在保存脚本的目录运行。
 
-- macOS 和 Linux 用 [install.sh](scripts/install.sh)，运行 `bash ./install.sh`。
-- Windows 用 [install.ps1](scripts/install.ps1)，在普通 PowerShell 运行 `.\install.ps1`。执行策略不允许时请走手动路线。
+- macOS 和 Linux 用 [install.sh](https://github.com/amyteq/at_wxclip/blob/main/scripts/install.sh)，运行 `bash ./install.sh`。
+- Windows 用 [install.ps1](https://github.com/amyteq/at_wxclip/blob/main/scripts/install.ps1)，在普通 PowerShell 运行 `.\install.ps1`。执行策略不允许时请走手动路线。
 
-脚本会逐项询问是否安装缺少的 uv、Python 3.12 和 GitHub 主分支上的 wx-dlh，再启动向导。只在当前进程定位命令，不改启动文件。向导只在 Mac 原生方案中经你确认后运行证书安装命令。其余改动和登录都由本人操作。上表记录的是各方案以往的测试，向导的检查范围和退出码见[命令行用法](docs/usage.md#安装向导)。
+脚本在安装缺少的 uv、Python 3.12 和 wx-dlh 前会逐项征求你的同意，安装来源以运行前显示的命令为准。脚本只在当前进程定位命令，不改启动文件，安装完成后启动向导。向导只在 Mac 原生方案中经你确认后运行证书安装命令。其余改动和登录都由本人操作。上表记录的是各方案以往的测试，向导的检查范围和退出码见[命令行用法](https://github.com/amyteq/at_wxclip/blob/main/docs/usage.md#安装向导)。
 
 ### 手动安装
 
@@ -58,24 +58,24 @@ mkdir -p ~/wx-dlh && cd ~/wx-dlh
 wx-dlh capture                       # 启动代理，存下第一个视频后停止
 ```
 
-`capture` 启动后，按 ⌘Q 退出微信并重新打开，在登录窗口点设置齿轮，把 HTTP 代理设为 `127.0.0.1`、端口 `8899`，登录后播放一条视频。用完记得关闭微信里的代理。完整步骤见 [macOS 指南](docs/install/macos.md)。
+`capture` 启动后，按 ⌘Q 退出微信并重新打开，在登录窗口点设置齿轮，把 HTTP 代理设为 `127.0.0.1`、端口 `8899`，登录后播放一条视频。用完记得关闭微信里的代理。完整步骤见 [macOS 指南](https://github.com/amyteq/at_wxclip/blob/main/docs/install/macos.md)。
 
-wx-dlh 还没有发布到 PyPI，目前从 GitHub 安装。
+上面的命令从 GitHub 主分支的源码压缩包安装 wx-dlh。
 
 ## 装好之后
 
 | 想做什么 | 说明 |
 |---|---|
-| 在浏览器里挑选、下载、播放 | 运行 `wx-dlh serve`，见[面板](docs/dashboard.md) |
-| 了解抓取、续传、证书和出站代理的规则 | [命令行用法](docs/usage.md) |
-| 截屏、提取文字、转写语音、生成总结 | 运行 `wx-dlh process 视频文件`，见[视频后处理](docs/post-processing.md) |
-| 下载后自动按步骤处理 | [可配置的后处理流水线](docs/post-processing.md#可配置的后处理流水线) |
-| 归档到笔记和外接存储 | [将摘要写入 Obsidian，把视频复制到 DS8T](docs/post-processing.md#将摘要写入-obsidian把视频复制到-ds8t) |
-| 从旧名 wxclip 升级 | [升级说明](docs/usage.md#从-wxclip-升级) |
+| 在浏览器里挑选、下载、播放 | 运行 `wx-dlh serve`，见[面板](https://github.com/amyteq/at_wxclip/blob/main/docs/dashboard.md) |
+| 了解抓取、续传、证书和出站代理的规则 | [命令行用法](https://github.com/amyteq/at_wxclip/blob/main/docs/usage.md) |
+| 截屏、提取文字、转写语音、生成总结 | 运行 `wx-dlh process 视频文件`，见[视频后处理](https://github.com/amyteq/at_wxclip/blob/main/docs/post-processing.md) |
+| 下载后自动按步骤处理 | [可配置的后处理流水线](https://github.com/amyteq/at_wxclip/blob/main/docs/post-processing.md#可配置的后处理流水线) |
+| 归档到笔记和外接存储 | [将摘要写入 Obsidian，把视频复制到 DS8T](https://github.com/amyteq/at_wxclip/blob/main/docs/post-processing.md#将摘要写入-obsidian把视频复制到-ds8t) |
+| 从旧名 wxclip 升级 | [升级说明](https://github.com/amyteq/at_wxclip/blob/main/docs/usage.md#从-wxclip-升级) |
 
 ## 工作原理
 
-视频号的文件从 CDN 下载下来后，前 128 KiB 是加密的。wx-dlh 在本机代理里给视频号页面加一段脚本，拿到每条视频的链接和密钥 `decode_key`，再直接下载，用密钥解开开头这一段。流程图、容易搞错的地方和技术栈见[工作原理](docs/how-it-works.md)。
+视频号的文件从 CDN 下载下来后，前 128 KiB 是加密的。wx-dlh 在本机代理里给视频号页面加一段脚本，拿到每条视频的链接和密钥 `decode_key`，再直接下载，用密钥解开开头这一段。流程图、容易搞错的地方和技术栈见[工作原理](https://github.com/amyteq/at_wxclip/blob/main/docs/how-it-works.md)。
 
 ## 开发
 
@@ -86,11 +86,11 @@ make lint test      # 检查和测试
 
 | 文档 | 内容 |
 |---|---|
-| [docs/](docs/README.md) | 全部文档的目录 |
-| [docs/directory-guide.md](docs/directory-guide.md) | 各目录的职责，什么不进 Git |
-| [docs/development-plan.md](docs/development-plan.md) | 里程碑和开发计划 |
-| [docs/project-background.md](docs/project-background.md) | 背景、协议发现和实测记录 |
-| [AGENTS.md](AGENTS.md) | 智能体协作约定 |
+| [docs/](https://github.com/amyteq/at_wxclip/blob/main/docs/README.md) | 全部文档的目录 |
+| [docs/directory-guide.md](https://github.com/amyteq/at_wxclip/blob/main/docs/directory-guide.md) | 各目录的职责，什么不进 Git |
+| [docs/development-plan.md](https://github.com/amyteq/at_wxclip/blob/main/docs/development-plan.md) | 里程碑和开发计划 |
+| [docs/project-background.md](https://github.com/amyteq/at_wxclip/blob/main/docs/project-background.md) | 背景、协议发现和实测记录 |
+| [AGENTS.md](https://github.com/amyteq/at_wxclip/blob/main/AGENTS.md) | 智能体协作约定 |
 
 没有 uv 时，`make setup` 会改用 `python3 -m venv` 和 pip。用 micromamba 时，自己建一个 Python 3.11 以上的环境并激活，运行 `pip install -e '.[dev]'`，之后用 `make lint test PY=python`。仓库的 CI 只能由维护者手动运行，提交前请在本地检查。
 
@@ -102,7 +102,7 @@ make lint test      # 检查和测试
 
 ## 赞助
 
-赞助通过 GitHub Sponsors 支付给 `amyteq` 组织，由 [`.github/FUNDING.yml`](.github/FUNDING.yml) 指定。组织的 Sponsors 资料还没有开通，开通前仓库的赞助按钮没有作用。
+赞助通过 GitHub Sponsors 支付给 `amyteq` 组织，由 [`.github/FUNDING.yml`](https://github.com/amyteq/at_wxclip/blob/main/.github/FUNDING.yml) 指定。组织的 Sponsors 资料还没有开通，开通前仓库的赞助按钮没有作用。
 
 ## Star 历史
 
@@ -126,4 +126,4 @@ make lint test      # 检查和测试
 
 ## 许可证
 
-[MIT](LICENSE)
+[MIT](https://github.com/amyteq/at_wxclip/blob/main/LICENSE)

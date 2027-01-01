@@ -13,11 +13,12 @@ requires-python = ">=3.11"
 # Everything else is the standard library or an external binary (ffmpeg, tesseract).
 dependencies = ["mitmproxy>=11,<13"]
 keywords = ["wechat", "weixin", "channels", "video", "downloader", "mitmproxy"]
-# Linux and native Windows passed end to end. List only smoke-tested Python versions.
+# Native macOS, Windows and Linux passed end to end. List only smoke-tested Python versions.
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Environment :: Console",
     "Intended Audience :: End Users/Desktop",
+    "Operating System :: MacOS :: MacOS X",
     "Operating System :: Microsoft :: Windows",
     "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3 :: Only",
@@ -29,6 +30,8 @@ classifiers = [
 [project.urls]
 Homepage = "https://github.com/amyteq/at_wxclip"
 Issues = "https://github.com/amyteq/at_wxclip/issues"
+Funding = "https://github.com/sponsors/amyteq"
+Changelog = "https://github.com/amyteq/at_wxclip/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.6"]
@@ -82,6 +85,7 @@ include = [
     "/compose.gateway.sound.yaml",
     "/tools/check-inject.mjs",
     "/README.md",
+    "/CHANGELOG.md",
     # Guides whose examples the tests run.
     "/docs/dashboard.md",
     "/docs/post-processing.md",
