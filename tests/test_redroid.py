@@ -5667,10 +5667,14 @@ def test_run_card_notice(replay, capsys, message, reason):
     assert batch(replay, capsys)["skipped"] == 1
     assert replay.saves == [(5, None, "no_active_media")] and not replay.t.transfers
     assert (rows()[0]["status"], rows()[0]["reason"]) == ("skipped", reason)
+    assert replay.inputs == ROUTE + ["tap 295 552", BACK] + [SWIPE] * 3
+    before = openings_path().read_bytes()
+    assert json.loads(before)["libraries"] == {library_key(): 1}
     replay.page = CHAT
     replay.inputs.clear()
     assert batch(replay, capsys)["skipped"] == 1
     assert replay.inputs == ROUTE + [SWIPE] * 3
+    assert openings_path().read_bytes() == before and rows()[0]["night_count"] == 1
 
 
 @pytest.mark.parametrize("disappears", [True, False])
@@ -6113,11 +6117,527 @@ def test_run_limits(replay, capsys):
     replay.t.add()
     assert batch(replay, capsys, "--count", "1")["stop"] == "count"
     assert replay.inputs == ROUTE + ["tap 295 552", BACK]
+    assert redroid_run.local_time().hour == 23
+    assert json.loads(openings_path().read_bytes())["libraries"] == {library_key(): 1}
     replay.t.sleep(120)
+    assert redroid_run.local_time().hour == 0
     replay.inputs.clear()
     replay.page = CHAT
     assert batch(replay, capsys, "--count", "1")["stop"] == "count"
     assert not replay.inputs
+
+
+def openings_path():
+    return Path(os.environ["XDG_CONFIG_HOME"]) / "wx-dlh/redroid/openings.json"
+
+
+def library_key():
+    return hashlib.sha256(os.fsencode(BOOK.parent.resolve())).hexdigest()
+
+
+def seed_openings(libraries, elsewhere=0, night="2029-01-01"):
+    path = openings_path()
+    path.parent.mkdir(mode=0o700, parents=True)
+    path.write_text(json.dumps(dict(night=night, libraries=libraries, elsewhere=elsewhere)))
+    path.chmod(0o600)
+    return path
+
+
+def switch_library(replay, directory, monkeypatch):
+    directory.mkdir(exist_ok=True)
+    output_dirs(directory, monkeypatch)
+    replay.page, replay.index = CHAT, 0
+    replay.inputs.clear()
+    replay.events.clear()
+
+
+def test_openings_across_libraries(replay, capsys, tmp_path, monkeypatch):
+    replay.t.add()
+    replay.pages = [gallery([(12, 270, 700, 60), (590, 270, 700, 90)])]
+    monkeypatch.setenv("WX_DLH_CAPTURE_DIR", "capture")
+    first = library_key()
+    assert batch(replay, capsys, "--count", "3")["bottom"]
+    assert replay.inputs == ROUTE + ["tap 295 552", BACK, "tap 873 552", BACK] + [SWIPE] * 3
+    assert [row["night_count"] for row in rows()] == [1, 1]
+
+    switch_library(replay, tmp_path / "second", monkeypatch)
+    second = library_key()
+    assert batch(replay, capsys, "--count", "3")["stop"] == "count"
+    assert replay.inputs == ROUTE + ["tap 295 552", BACK]
+    assert [row["night_count"] for row in rows()] == [1]
+
+    switch_library(replay, tmp_path, monkeypatch)
+    assert batch(replay, capsys, "--count", "3")["stop"] == "count"
+    assert not replay.inputs
+    path = openings_path()
+    assert json.loads(path.read_bytes()) == {
+        "night": "2029-01-01",
+        "libraries": {first: 2, second: 1},
+        "elsewhere": 0,
+    }
+    assert path.parent.stat().st_mode & 0o777 == 0o700
+    assert path.stat().st_mode & 0o777 == 0o600 and path.stat().st_nlink == 1
+
+
+def test_openings_locks(replay, capsys, tmp_path, monkeypatch):
+    replay.t.add()
+    path = openings_path()
+    second = tmp_path / "second"
+    second.mkdir()
+
+    def compete(action):
+        if action != "tap 295 552":
+            return
+        before = path.read_bytes()
+        with monkeypatch.context() as m:
+            output_dirs(second, m)
+            assert main([*RUN, "--opened-elsewhere", "160"]) == 1
+            assert json.loads(capsys.readouterr().out)["stop"] == "busy"
+            assert not BOOK.parent.exists()  # Shared lock comes first.
+        assert path.read_bytes() == before and invoke(capsys, 1)["reason"] == "busy"
+
+    replay.on_input = compete
+    assert batch(replay, capsys)["saved"] == 1
+    assert replay.inputs == ROUTE + ["tap 295 552", BACK] + [SWIPE] * 3
+    before = path.read_bytes()
+    switch_library(replay, second, monkeypatch)
+    with redroid.writer(BOOK.parent):
+        assert batch(replay, capsys, "--opened-elsewhere", "160", code=1)["stop"] == "busy"
+    assert not replay.inputs and path.read_bytes() == before
+    assert batch(replay, capsys, "--count", "1")["stop"] == "count"
+    assert not replay.inputs and path.read_bytes() == before
+
+
+@pytest.mark.parametrize("damaged", [False, True])
+def test_openings_single_save(tablet, capsys, damaged):
+    tablet.add()
+    path = openings_path()
+    if damaged:
+        seed_openings({}).write_bytes(b"{secret")
+    result = invoke(capsys)
+    assert result["status"] == "saved" and Path(result["path"]).read_bytes() == clip()
+    if damaged:
+        assert path.read_bytes() == b"{secret"
+    else:
+        assert not path.exists()
+
+
+def test_openings_cumulative(replay, capsys, tmp_path, monkeypatch):
+    replay.t.add()
+    replay.pages = [gallery([(12, 270, 700, 60), (590, 270, 700, 90)])]
+    first = library_key()
+    assert batch(replay, capsys, "--count", "2")["stop"] == "count"
+    replay.inputs.clear()
+    for value, expected in [(3, 3), (3, 3), (1, 3), (4, 4), (0, 4), (None, 4)]:
+        options = [] if value is None else ["--opened-elsewhere", str(value)]
+        assert batch(replay, capsys, "--count", "5", *options)["stop"] == "count"
+        state = json.loads(openings_path().read_bytes())
+        assert state["elsewhere"] == expected and state["libraries"] == {first: 2}
+        assert not replay.inputs
+    switch_library(replay, tmp_path / "second", monkeypatch)
+    assert batch(replay, capsys, "--count", "7")["stop"] == "count"
+    assert replay.inputs == ROUTE + ["tap 295 552", BACK]
+    assert json.loads(openings_path().read_bytes())["libraries"] == {first: 2, library_key(): 1}
+
+
+def test_openings_no_taps(replay, capsys, tmp_path, monkeypatch):
+    assert batch(replay, capsys, "--opened-elsewhere", "160")["stop"] == "count"
+    before = openings_path().read_bytes()
+    assert json.loads(before) == dict(night="2029-01-01", libraries={}, elsewhere=160)
+    assert not replay.inputs and not BOOK.exists()
+    switch_library(replay, tmp_path / "second", monkeypatch)
+    assert batch(replay, capsys)["stop"] == "count"
+    assert main([*RUN[:-1], "2000-02-02T10:00:00Z", "--opened-elsewhere", "200"]) == 0
+    assert json.loads(capsys.readouterr().out)["stop"] == "until"
+    assert not replay.inputs and openings_path().read_bytes() == before
+
+
+@pytest.mark.parametrize("failure", ["awake", "environment"])
+def test_openings_before_setup(replay, capsys, monkeypatch, failure):
+    with monkeypatch.context() as m:
+        if failure == "awake":
+            replay.problem = "awake"
+        else:
+            m.setattr(redroid_run.Tablet, "setup", lambda self: redroid_run.require(False, failure))
+        report = batch(replay, capsys, "--opened-elsewhere", "2", code=1)
+    assert report["stop"] == ("tool_error" if failure == "awake" else failure)
+    assert json.loads(openings_path().read_bytes())["elsewhere"] == 2
+    replay.problem = ""
+    assert batch(replay, capsys, "--count", "2")["stop"] == "count"
+    assert not replay.inputs
+
+
+@pytest.mark.parametrize("xdg", [None, ""])
+def test_openings_default_config(replay, capsys, tmp_path, monkeypatch, xdg):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    if xdg is None:
+        monkeypatch.delenv("XDG_CONFIG_HOME")
+    else:
+        monkeypatch.setenv("XDG_CONFIG_HOME", xdg)
+    Path(".env").write_text(f"XDG_CONFIG_HOME={tmp_path / 'other'}\n")
+    assert batch(replay, capsys, "--opened-elsewhere", "160")["stop"] == "count"
+    path = tmp_path / ".config/wx-dlh/redroid/openings.json"
+    assert json.loads(path.read_bytes())["elsewhere"] == 160
+    assert not (tmp_path / "other").exists() and not replay.inputs
+
+
+def test_openings_raise_limit(replay, capsys):
+    replay.t.add()
+    replay.pages = six_cards()
+    for limit, extra in [(2, 2), (5, 3)]:
+        replay.page, replay.index = CHAT, 0
+        replay.inputs.clear()
+        assert batch(replay, capsys, "--count", str(limit))["stop"] == "count"
+        assert replay.inputs.count(BACK) == extra
+        assert sum(row["night_count"] for row in rows()) == limit
+        assert json.loads(openings_path().read_bytes())["libraries"] == {library_key(): limit}
+
+
+@pytest.mark.parametrize("restart", [True, False])
+def test_openings_noon(replay, capsys, restart):
+    replay.t.add()
+    replay.epoch = datetime(2029, 1, 2, 11, 59).timestamp()
+    path = seed_openings({library_key(): 2, "b" * 64: 1})
+    if restart:
+        assert batch(replay, capsys, "--opened-elsewhere", "2", "--count", "5")["stop"] == "count"
+        assert not replay.inputs and json.loads(path.read_bytes())["elsewhere"] == 2
+        replay.t.sleep(60)
+        options = []
+    else:
+        options = ["--opened-elsewhere", "2"]
+
+        def advance(action):
+            if action == ROUTE[-1]:
+                assert json.loads(path.read_bytes())["elsewhere"] == 2
+                replay.epoch = datetime(2029, 1, 2, 12).timestamp() - replay.t.now
+
+        replay.on_input = advance
+    assert batch(replay, capsys, *options)["saved"] == 1
+    assert replay.inputs == ROUTE + ["tap 295 552", BACK] + [SWIPE] * 3
+    assert json.loads(path.read_bytes()) == dict(
+        night="2029-01-02", libraries={library_key(): 1}, elsewhere=0
+    )
+    assert rows()[0]["night"] == "2029-01-02" and rows()[0]["night_count"] == 1
+
+
+@pytest.mark.parametrize("opened", [0, 1])
+def test_openings_clock_rollback(replay, capsys, monkeypatch, opened):
+    replay.t.add()
+    replay.pages = [gallery([(12, 270, 700, 60), (590, 270, 700, 90)])]
+    replay.epoch = datetime(2029, 1, 2, 11, 59).timestamp()
+    path = seed_openings({"b" * 64: 50}, elsewhere=100)
+    before = None
+    reserve = redroid_run.Journal.reserve
+
+    def advance(action):
+        if action == ROUTE[-1]:
+            replay.epoch += 60
+
+    def rewind(book, row, limit):
+        nonlocal before
+        if replay.inputs.count(BACK) == opened:
+            assert book.openings.window == "2029-01-02"
+            before = path.read_bytes()
+            replay.epoch -= 3600
+        reserve(book, row, limit)
+
+    replay.on_input = advance
+    monkeypatch.setattr(redroid_run.Journal, "reserve", rewind)
+    assert batch(replay, capsys, "--count", "153", code=1)["stop"] == "conflict"
+    assert replay.inputs == ROUTE + ["tap 295 552", BACK] * opened
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    "after,noon", [("shared", False), ("journal", False), ("neither", False), ("journal", True)]
+)
+def test_openings_write_order(replay, capsys, monkeypatch, after, noon):
+    replay.t.add()
+    if noon:
+        replay.epoch = datetime(2029, 1, 2, 11, 59).timestamp()
+    path = openings_path()
+    replace_file = os.replace
+    events = []
+
+    def record(src, dest):
+        replace_file(src, dest)
+        if dest == path:
+            assert json.loads(path.read_bytes())["libraries"] == {library_key(): 1}
+            events.append("shared")
+            if noon:
+                replay.epoch += 60
+        elif dest == BOOK.absolute() and rows()[0]["status"] == "opening":
+            events.append("journal")
+        else:
+            return
+        if events[-1] == after:
+            raise KeyboardInterrupt
+
+    def tapped(action):
+        if action == "tap 295 552":
+            events.append("tap")
+
+    replay.on_input = tapped
+    monkeypatch.setattr(os, "replace", record)
+    interrupted = after != "neither"
+    report = batch(replay, capsys, "--count", "1", code=int(interrupted))
+    assert report["stop"] == ("interrupted" if interrupted else "count")
+    length = {"shared": 1, "journal": 2, "neither": 3}[after]
+    assert events == ["shared", "journal", "tap"][:length]
+    assert replay.inputs == ROUTE + ([] if interrupted else ["tap 295 552", BACK])
+    if after == "shared":
+        assert not BOOK.exists()
+    else:
+        assert rows()[0]["night_count"] == 1
+        assert rows()[0]["night"] == json.loads(path.read_bytes())["night"] == "2029-01-01"
+    if noon:
+        assert redroid_run.night() == "2029-01-02"
+        return
+    replay.page = CHAT
+    replay.inputs.clear()
+    assert batch(replay, capsys, "--count", "1")["stop"] == "count"
+    assert not replay.inputs and json.loads(path.read_bytes())["libraries"] == {library_key(): 1}
+
+
+def legacy_journal(*counts):
+    BOOK.parent.mkdir(mode=0o700)
+    row = dict(
+        conversation="a" * 64,
+        text="b" * 64,
+        cover=[50] * 128,
+        card_date="2024-02-01",
+        date_precision="month",
+        run="0" * 32,
+        night="2029-01-01",
+        updated_at="2029-01-01T18:00:00+11:00",
+        kind=None,
+        duration_s=None,
+        max_seconds=1800,
+        status="failed",
+        reason="timeout",
+        sha256=None,
+        review=None,
+    )
+    entries = [dict(row, occurrence=i, attempts=n, night_count=n) for i, n in enumerate(counts, 1)]
+    old = dict(row, occurrence=len(entries) + 1, attempts=5, night_count=5, night="2028-12-31")
+    write_history(*entries, old)
+    BOOK.chmod(0o600)
+    return BOOK.read_bytes()
+
+
+def test_openings_legacy_first_use(replay, capsys, tmp_path, monkeypatch):
+    original = legacy_journal(1, 2)
+    assert not openings_path().exists()
+    assert batch(replay, capsys, "--count", "3")["stop"] == "count"
+    assert not replay.inputs and BOOK.read_bytes() == original
+    assert json.loads(openings_path().read_bytes())["libraries"] == {library_key(): 3}
+    switch_library(replay, tmp_path / "second", monkeypatch)
+    assert batch(replay, capsys, "--count", "3")["stop"] == "count"
+    assert not replay.inputs
+
+
+@pytest.mark.parametrize("shared,expected", [(1, 3), (3, 3), (4, 4)])
+def test_openings_legacy_max(replay, capsys, shared, expected):
+    original = legacy_journal(1, 2)
+    key = library_key()
+    path = seed_openings({key: shared, "c" * 64: 1}, elsewhere=2)
+    for _ in range(2):
+        assert batch(replay, capsys, "--count", str(expected + 3))["stop"] == "count"
+        assert not replay.inputs and BOOK.read_bytes() == original
+        assert json.loads(path.read_bytes()) == dict(
+            night="2029-01-01", libraries={key: expected, "c" * 64: 1}, elsewhere=2
+        )
+
+
+def test_openings_copied_library(replay, capsys, tmp_path, monkeypatch):
+    first = library_key()
+    original = legacy_journal(2)
+    assert batch(replay, capsys, "--count", "2")["stop"] == "count"
+    switch_library(replay, tmp_path / "copy", monkeypatch)
+    BOOK.parent.mkdir(mode=0o700)
+    shutil.copy(tmp_path / BOOK, BOOK)
+    assert batch(replay, capsys, "--count", "4")["stop"] == "count"
+    assert not replay.inputs and BOOK.read_bytes() == original
+    assert json.loads(openings_path().read_bytes())["libraries"] == {first: 2, library_key(): 2}
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        b"{secret",
+        b"\xff",
+        b"[]",
+        b'{"night":"2029-01-01","libraries":{}}',
+        b'{"night":"2029-01-01","libraries":{},"elsewhere":5,"elsewhere":0}',
+        {"secret": 1},
+        {"night": None},
+        {"night": "20290101"},
+        {"night": "2028-02-31"},
+        {"night": "2029-01-02"},
+        {"libraries": []},
+        *[{"libraries": {k: 1}} for k in ("a" * 63, "A" * 64, "x" * 64, "a" * 65)],
+        *[{"libraries": {"a" * 64: n}} for n in (True, 1.5, -1, "1", None)],
+        *[{"elsewhere": n} for n in (False, 0.0, -1, "0", [])],
+    ],
+)
+def test_openings_conflict(replay, capsys, invalid):
+    # Even expired files must pass the entire schema before rollover.
+    path = seed_openings({}, night="2028-12-31")
+    if isinstance(invalid, dict):
+        invalid = json.dumps(json.loads(path.read_bytes()) | invalid).encode()
+    path.write_bytes(invalid)
+    report = batch(replay, capsys, "--opened-elsewhere", "2", code=1)
+    assert report["stop"] == "conflict" and not replay.inputs
+    assert path.read_bytes() == invalid and not BOOK.exists()
+    assert str(path) not in json.dumps(report)
+
+
+@pytest.mark.parametrize("directory", [True, False])
+@pytest.mark.parametrize("case", ["owner", "mode", "link", "dangling", "kind"])
+def test_openings_unsafe_path(replay, capsys, monkeypatch, directory, case):
+    path = seed_openings({}, elsewhere=3)
+    original = path.read_bytes()
+    target = path.parent if directory else path
+    backup = target.with_name("original")
+    if case == "owner":
+        lstat = Path.lstat
+
+        def wrong_owner(p):
+            info = lstat(p)
+            if p == target:
+                return os.stat_result((*info[:4], info.st_uid + 1, *info[5:]))
+            return info
+
+        monkeypatch.setattr(Path, "lstat", wrong_owner)
+    elif case == "mode":
+        target.chmod(0o755 if directory else 0o644)
+    else:
+        target.rename(backup)
+        if case == "kind":
+            if directory:
+                target.write_bytes(b"secret")
+            else:
+                target.mkdir(mode=0o700)
+        else:
+            link = backup if case == "link" else "missing"
+            target.symlink_to(link, target_is_directory=directory)
+        path = backup / path.name if directory else backup
+    before = target.lstat()
+    assert batch(replay, capsys, "--opened-elsewhere", "4", code=1)["stop"] == "unsafe_path"
+    assert not replay.inputs and path.read_bytes() == original
+    assert target.lstat() == before
+
+
+def test_openings_hard_link(replay, capsys):
+    path = seed_openings({})
+    Path("alias").hardlink_to(path)
+    before = path.read_bytes()
+    assert batch(replay, capsys, "--opened-elsewhere", "2", code=1)["stop"] == "unsafe_path"
+    assert not replay.inputs and path.read_bytes() == before and path.stat().st_nlink == 2
+
+
+@pytest.mark.parametrize(
+    "case", ["relative", "same", "inside", "resolved", "config_link", "home_link"]
+)
+def test_openings_location(replay, capsys, tmp_path, monkeypatch, case):
+    target = None
+    if case == "relative":
+        monkeypatch.setenv("XDG_CONFIG_HOME", "relative")
+    elif case == "same":
+        monkeypatch.setenv("WX_DLH_CAPTURE_DIR", str(openings_path().parent))
+    elif case in ("config_link", "home_link"):
+        root = Path(os.environ["XDG_CONFIG_HOME"])
+        link = root if case == "config_link" else root / "wx-dlh"
+        link.parent.mkdir(exist_ok=True)
+        target = tmp_path / "target"
+        target.mkdir()
+        link.symlink_to(target, target_is_directory=True)
+    else:
+        root = tmp_path / "store"
+        if case == "resolved":
+            root.mkdir()
+            (tmp_path / "alias").symlink_to(root, target_is_directory=True)
+            root = tmp_path / "alias"
+        monkeypatch.setenv("WX_DLH_CAPTURE_DIR", str(root / "capture"))
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "store/capture/config"))
+    assert batch(replay, capsys, "--opened-elsewhere", "2", code=1)["stop"] == "unsafe_path"
+    assert not replay.inputs and not openings_path().exists()
+    if target is not None:
+        assert not list(target.iterdir())
+
+
+@pytest.mark.parametrize(
+    "failure,elsewhere",
+    [
+        ("directory", None),
+        ("write", None),
+        ("fsync", None),
+        ("write", "2"),
+        ("fsync", "2"),
+        ("replace", "2"),
+    ],
+)
+def test_openings_startup_io(replay, capsys, monkeypatch, failure, elsewhere):
+    path = seed_openings({}, elsewhere=1)
+    original = path.read_bytes()
+    temporary = redroid_run.NamedTemporaryFile
+
+    def fail(*args):
+        raise OSError("secret")
+
+    def faulty_temp(**kwargs):
+        assert kwargs["dir"] == path.parent
+        if failure == "directory":
+            raise PermissionError("secret")
+        output = temporary(**kwargs)
+        output.write = fail
+        return output
+
+    if failure in ("directory", "write"):
+        monkeypatch.setattr(redroid_run, "NamedTemporaryFile", faulty_temp)
+    else:
+        monkeypatch.setattr(os, failure, fail)
+    options = ["--opened-elsewhere", elsewhere] if elsewhere else []
+    assert batch(replay, capsys, *options, code=1)["stop"] == "tool_error"
+    assert not replay.inputs and path.read_bytes() == original
+    assert list(path.parent.iterdir()) == [path] and not BOOK.exists()
+
+
+@pytest.mark.parametrize("shared", [True, False])
+def test_openings_reserve_io(replay, capsys, monkeypatch, shared):
+    path = seed_openings({}, elsewhere=1)
+    original = path.read_bytes()
+    replace_file = os.replace
+
+    def fail(src, dest):
+        if dest == (path if shared else BOOK.absolute()):
+            assert replay.inputs == ROUTE
+            raise OSError("secret")
+        replace_file(src, dest)
+
+    monkeypatch.setattr(os, "replace", fail)
+    assert batch(replay, capsys, code=1)["stop"] == "tool_error"
+    assert replay.inputs == ROUTE and not list(BOOK.parent.iterdir())
+    assert list(path.parent.iterdir()) == [path]
+    if shared:
+        assert path.read_bytes() == original
+    else:
+        assert json.loads(path.read_bytes())["libraries"] == {library_key(): 1}
+
+
+def test_openings_expired(replay, capsys):
+    path = seed_openings({"a" * 64: 160}, elsewhere=40, night="2028-12-31")
+    original = path.read_bytes()
+    replay.problem = "wrong"
+    assert batch(replay, capsys, code=1)["stop"] == "title"
+    assert not replay.inputs and path.read_bytes() == original
+    replay.problem = ""
+    replay.t.add()
+    assert batch(replay, capsys, "--count", "1")["stop"] == "count"
+    assert replay.inputs == ROUTE + ["tap 295 552", BACK]
+    assert json.loads(path.read_bytes()) == dict(
+        night="2029-01-01", libraries={library_key(): 1}, elsewhere=0
+    )
 
 
 @pytest.mark.parametrize("error", [KeyboardInterrupt, OSError])
@@ -6218,6 +6738,13 @@ def test_run_pixels(replay, capsys, issue):
         [*RUN[1:3], "--until", "2029-01-01T19:00"],
         [*RUN[1:], *RUN[1:3]],
         [*RUN[1:], "--count", "3", "--count=1"],
+        *[
+            [*RUN[1:], "--opened-elsewhere", n]
+            for n in ("-1", "+2", "1.5", "nan", "1_0", " 2", "２")
+        ],
+        [*RUN[1:], "--opened-elsewhere"],
+        [*RUN[1:], "--opened-else", "2"],
+        [*RUN[1:], "--opened-elsewhere", "0", "--opened-elsewhere=2"],
         [*RUN[1:], "--max-seconds", "-1"],
         [*RUN[1:], "--min-pause", "-0.01"],
         [*RUN[1:], "--max-pause", "4"],
@@ -6239,6 +6766,8 @@ def test_run_cli_defaults_and_expiry(replay, capsys):
         main(["redroid-run", "--help"])
     assert exc.value.code == 0
     help_text = capsys.readouterr().out
+    assert "--opened-elsewhere N" in help_text
+    assert "cumulative" in help_text and "omit" in help_text.lower()
     for default in (160, 5, 20, 1800):
         assert f"default: {default}" in help_text
     assert main([*RUN[:-1], "2000-02-02T10:00:00Z"]) == 0
@@ -6399,6 +6928,8 @@ def test_run_reopen_pause(replay, capsys, monkeypatch, pause):
         [row] = rows()
         assert row["status"] == "opening"
         assert row["attempts"] == row["night_count"] == len(openings)
+        state = json.loads(openings_path().read_bytes())
+        assert state["libraries"] == {library_key(): len(openings)}
         if len(openings) == 2:
             t.hole = None
             if pause == 20:
@@ -6470,6 +7001,7 @@ def test_run_reopen_limits(replay, capsys, limit):
     else:
         assert report["stop"] == limit and replay.inputs == ROUTE + ["tap 295 552", BACK]
         assert row["attempts"] == row["night_count"] == 1
+        assert json.loads(openings_path().read_bytes())["libraries"] == {library_key(): 1}
         assert t.now == (120 if limit == "until" else 69)
 
 

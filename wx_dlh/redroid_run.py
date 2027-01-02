@@ -23,6 +23,7 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 from unicodedata import category
 
 from wx_dlh import media, redroid
+from wx_dlh.config import _config_home
 
 CHAT = "LauncherUI"
 INFO = "SingleChatInfoUI"
@@ -110,6 +111,12 @@ def positive(value):
     return int(value)
 
 
+def nonnegative(value):
+    if not re.fullmatch("[0-9]+", value):
+        raise argparse.ArgumentTypeError("expected a non-negative integer")
+    return int(value)
+
+
 def pause(value):
     number = float(value)
     if number < 0 or not math.isfinite(number):
@@ -142,8 +149,16 @@ def add_parser(sub, defaults, save):
         type=deadline,
         help="ISO 8601 time with date and offset",
     )
+    run.add_argument(
+        "--opened-elsewhere",
+        action=Once,
+        type=nonnegative,
+        metavar="N",
+        help="cumulative openings outside redroid-run this night (0 or more). "
+        "Only increases the stored total. Omit to keep it.",
+    )
     for name, kind, default, hint in (
-        ("count", positive, 160, "openings per local noon-to-noon window"),
+        ("count", positive, 160, "openings across libraries per local noon-to-noon window"),
         ("min-pause", pause, 5, "minimum pause in seconds"),
         ("max-pause", pause, 20, "maximum pause in seconds"),
         ("max-seconds", positive, 1800, "maximum video duration in seconds"),
@@ -175,8 +190,13 @@ def similar(a, b):
     return distance(a, b) < 12 * 128
 
 
-def private(path, *, directory=False):
-    info = path.lstat()
+def private(path, *, directory=False, missing_ok=False):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        if missing_ok:
+            return False
+        raise
     kind = stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)
     require(
         kind
@@ -185,6 +205,114 @@ def private(path, *, directory=False):
         and (directory or info.st_nlink == 1),
         "unsafe_path",
     )
+    return True
+
+
+def openings_directory(capture_dir):
+    base = _config_home(os.environ)
+    home = base / "wx-dlh"
+    directory = home / "redroid"
+    require(
+        base.is_absolute()
+        and not base.is_symlink()
+        and not home.is_symlink()
+        and not capture_dir.is_symlink(),
+        "unsafe_path",
+    )
+    private(directory, directory=True, missing_ok=True)
+    require(not directory.resolve().is_relative_to(capture_dir.resolve()), "unsafe_path")
+    return directory
+
+
+@contextmanager
+def replacing(path):
+    private(path.parent, directory=True)
+    private(path, missing_ok=True)
+    with NamedTemporaryFile(dir=path.parent, delete=False) as output:
+        temp = Path(output.name)
+        try:
+            yield output
+            output.flush()
+            os.fsync(output.fileno())
+            output.close()
+            os.replace(temp, path)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+def unique_fields(pairs):
+    fields = dict(pairs)
+    require(len(fields) == len(pairs), "conflict")
+    return fields
+
+
+class Openings:
+    """One noon-to-noon limit, held under the shared and library locks."""
+
+    def __init__(self, directory, args):
+        self.window = night()
+        self.path = directory / "openings.json"
+        self.key = digest(os.fsencode(args.settings.capture_dir.resolve()))
+        self.limit = args.count
+        self.libraries = {}
+        self.elsewhere = 0
+        private(directory, directory=True)
+        if private(self.path, missing_ok=True):
+            self.load()
+        if args.opened_elsewhere is not None:
+            self.elsewhere = max(self.elsewhere, args.opened_elsewhere)
+            self.write()
+        else:
+            # Navigation sends input. Test writes without replacing an expired record.
+            with NamedTemporaryFile(dir=directory) as probe:
+                probe.write(b"\0")
+                probe.flush()
+                os.fsync(probe.fileno())
+
+    def load(self):
+        try:
+            with self.path.open("r+", encoding="utf-8") as stream:
+                data = json.load(stream, object_pairs_hook=unique_fields)
+            require(
+                isinstance(data, dict) and data.keys() == {"night", "libraries", "elsewhere"},
+                "conflict",
+            )
+            window, libraries, elsewhere = data["night"], data["libraries"], data["elsewhere"]
+            require(
+                date.fromisoformat(window).isoformat() == window
+                and window <= self.window
+                and isinstance(libraries, dict)
+                and all(redroid.is_digest(key) for key in libraries)
+                and all(type(n) is int and n >= 0 for n in (*libraries.values(), elsewhere)),
+                "conflict",
+            )
+        except (ValueError, TypeError, RecursionError, OverflowError):
+            raise Stop("conflict") from None
+        if window == self.window:
+            self.libraries, self.elsewhere = libraries, elsewhere
+
+    def write(self):
+        data = dict(night=self.window, libraries=self.libraries, elsewhere=self.elsewhere)
+        with replacing(self.path) as output:
+            output.write((json.dumps(data) + "\n").encode())
+
+    def check(self, book):
+        window = night()
+        require(window >= self.window, "conflict")
+        if window != self.window:
+            self.window, self.libraries, self.elsewhere = window, {}, 0
+        local = book.used(window)
+        if local > self.libraries.get(self.key, 0):
+            self.libraries[self.key] = local
+            self.write()
+        require(sum(self.libraries.values()) + self.elsewhere < self.limit, "count")
+        return window
+
+    def reserve(self, book):
+        window = self.check(book)
+        self.libraries[self.key] = self.libraries.get(self.key, 0) + 1
+        self.write()
+        return window
 
 
 FIELDS = {
@@ -326,14 +454,14 @@ def next_match(candidates, used, *, adjacent=False):
 
 
 class Journal:
-    def __init__(self, args):
+    def __init__(self, args, openings=None):
+        self.openings = openings
         self.path = args.settings.capture_dir / ".redroid-run.jsonl"
         private(self.path.parent, directory=True)
         self.owner = digest(args.conversation.encode())
         self.rows = []
         self.run = uuid.uuid4().hex
-        if os.path.lexists(self.path):
-            private(self.path)
+        if private(self.path, missing_ok=True):
             try:
                 with self.path.open("rb") as stream:
                     for line in stream:
@@ -405,32 +533,21 @@ class Journal:
                     entry["review"] = "group_grew"
         self.rows.append(row)
 
-    def used(self):
-        window = night()
-        return sum(row["night_count"] for row in self.rows if row["night"] == window)
+    def used(self, window=None):
+        window = window or night()
+        return sum(row["night_count"] for row in self.rows if row.get("night") == window)
 
     def write(self, row, **changes):
         if row.get("review") == "group_grew":
             changes["review"] = "group_grew"
         row.update(changes, run=self.run, updated_at=local_time().astimezone().isoformat())
         validate(row)
-        private(self.path.parent, directory=True)
-        if os.path.lexists(self.path):
-            private(self.path)
-        with NamedTemporaryFile(dir=self.path.parent, delete=False) as output:
-            temp = Path(output.name)
-            try:
-                for entry in self.rows:
-                    output.write((json.dumps(entry, allow_nan=False) + "\n").encode())
-                output.flush()
-                os.fsync(output.fileno())
-                output.close()
-                os.replace(temp, self.path)
-            finally:
-                temp.unlink(missing_ok=True)
+        with replacing(self.path) as output:
+            for entry in self.rows:
+                output.write((json.dumps(entry, allow_nan=False) + "\n").encode())
 
     def reserve(self, row, limit):
-        window = night()
+        window = self.openings.reserve(self)
         self.write(
             row,
             status="opening",
@@ -1719,7 +1836,7 @@ class Run:
         )
 
     def check_count(self):
-        require(self.book.used() < self.args.count, "count")
+        self.openings.check(self.book)
 
     def identify(self, card):
         key = dict(
@@ -1907,7 +2024,10 @@ class Run:
             still = still + 1 if new.origin == layout.origin else 0
             layout = new
 
-    def execute(self, child):
+    def execute(self, directory):
+        self.openings = Openings(directory, self.args)
+        self.book = Journal(self.args, self.openings)
+        self.check_count()
         # A loopback device serial alone does not constrain an overridden ADB server.
         server = os.environ.get("ADB_SERVER_SOCKET", "")
         require(
@@ -1915,21 +2035,20 @@ class Run:
             and os.environ.get("ANDROID_ADB_SERVER_ADDRESS", "") in ("", "127.0.0.1"),
             "adb_server",
         )
-        self.tablet = Tablet(self.args, child)
-        self.args.before_publish = self.tablet.before_publish
-        self.book = Journal(self.args)
-        self.check_count()
-        self.tablet.check()
-        self.tablet.setup()
-        for attempt in range(11):
-            try:
-                self.walk()
-                return "bottom"
-            except Takeover:
-                self.pending = None
-                require(attempt < 10, "takeovers")
-                self.tablet.wait(120)
-                self.check_count()
+        with awake() as child:
+            self.tablet = Tablet(self.args, child)
+            self.args.before_publish = self.tablet.before_publish
+            self.tablet.check()
+            self.tablet.setup()
+            for attempt in range(11):
+                try:
+                    self.walk()
+                    return "bottom"
+                except Takeover:
+                    self.pending = None
+                    require(attempt < 10, "takeovers")
+                    self.tablet.wait(120)
+                    self.check_count()
 
 
 def command(args):
@@ -1937,8 +2056,9 @@ def command(args):
     mask = os.umask(0o077)
     try:
         require(args.until > time.time(), "until")
-        with redroid.writer(args.settings.capture_dir), awake() as child:
-            reason = run.execute(child)
+        directory = openings_directory(args.settings.capture_dir)
+        with redroid.writer(directory), redroid.writer(args.settings.capture_dir):
+            reason = run.execute(directory)
     except Stop as exc:
         reason = str(exc)
     except redroid.Stop as exc:
