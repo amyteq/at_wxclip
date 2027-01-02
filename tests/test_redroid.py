@@ -9683,13 +9683,83 @@ def test_run_plain_screen(replay, capsys, case):
             taps.append(replay.t.now)
 
     replay.before = load
-    report = batch(replay, capsys, code=int(not late))
-    assert report["seen"] == len(taps) == len(cards)
+    report = batch(replay, capsys)
+    assert report["seen"] == len(taps) == len(cards) == len(rows())
+    assert report["stop"] == "bottom" and report["bottom"]
     assert 18 <= taps[0] <= 20
     if late:
-        assert report["bottom"] and taps[1] > 44
+        assert taps[1] > 44
     else:
-        assert report["stop"] == "lost_overlap" and replay.inputs[-1:] == [SWIPE]
+        actions = ["tap 295 552", BACK]
+        if case == "swipe":
+            actions.extend(["tap 873 552", BACK, SWIPE])
+        assert replay.inputs == ROUTE + actions + [SWIPE] * 3
+
+
+def plain_gallery(cards, offset=0, *, badge=False, loaded=()):
+    # The last field identifies a title, so its strokes move with the card.
+    page = gallery([(x, y - offset, h, 65) for x, y, h, _ in cards])
+    for x, y, h, title in cards:
+        top = max(254, y - offset)
+        panel = y - offset + h - 136
+        if title not in loaded and top < min(panel, 1780):
+            paint(page, (x, top, 566, min(panel, 1780) - top, 247))
+            if badge and top <= panel - 10 and panel <= 1780:
+                paint(page, (x + 490, panel - 10, 18, 3, 30))
+        if top <= panel + 10 and panel + 136 <= 1780:
+            paint(page, (x + 180 + 20 * title, panel + 10, 10, 25, 15))
+    return page
+
+
+@pytest.mark.parametrize("dy", [544, 547, 551])
+def test_run_plain_clipped(replay, capsys, dy):
+    cards = [(12, 270, 700, 1), (590, 270, 700, 2)]
+    replay.pages = [plain_gallery(cards, offset, badge=True) for offset in (0, dy)]
+    before, after = map(redroid_run.geometry, replay.pages)
+    assert all(c.complete and c.plain for c in before.cards)
+    # The small badge misses the whole-card grid but hits the clipped sample.
+    assert all(not c.top_known and not c.plain and not c.text for c in after.cards)
+    assert before.shift_to(after, swiped=True)[0] == dy
+    replay.t.add()
+    report = batch(replay, capsys)
+    assert report["stop"] == "bottom" and report["bottom"] and report["seen"] == 2
+    assert [r["text"] for r in rows()] == [c.text for c in before.cards]
+    assert replay.inputs == ROUTE + ["tap 295 552", BACK, "tap 873 552", BACK] + [SWIPE] * 4
+
+
+@pytest.mark.parametrize(
+    "top,dy,loaded,tap", [(270, 580, (), 552), (820, 550, (), 1102), (820, 550, (1,), 1102)]
+)
+def test_run_plain_one_title(replay, capsys, top, dy, loaded, tap):
+    # At 580 the panel starts exactly at the first visible row.
+    cards = [(12, top, 700, 1)]
+    replay.pages = [plain_gallery(cards), plain_gallery(cards, dy, loaded=loaded)]
+    before, after = map(redroid_run.geometry, replay.pages)
+    assert before.cards[0].plain and after.cards[0].complete == (top == 820)
+    if loaded:
+        assert not after.cards[0].plain
+    assert before.shift_to(after, swiped=True)[0] == dy
+    replay.t.add()
+    report = batch(replay, capsys)
+    assert report["stop"] == "bottom" and report["bottom"] and report["seen"] == 1
+    [row] = rows()
+    assert row["attempts"] == 1 and row["cover"] == [247] * 128
+    assert replay.inputs == ROUTE + [f"tap 295 {tap}", BACK] + [SWIPE] * 4
+
+
+def test_run_plain_consecutive_swipes(replay, capsys):
+    cards = [(12, 270 + 772 * i, 760, i) for i in range(4)]
+    replay.pages = [plain_gallery(cards, offset) for offset in (0, 544, 1091, 1642)]
+    layouts = list(map(redroid_run.geometry, replay.pages))
+    for i, dy in enumerate((544, 547, 551)):
+        assert layouts[i].shift_to(layouts[i + 1], swiped=True)[0] == dy
+    replay.t.add()
+    report = batch(replay, capsys)
+    assert report["stop"] == "bottom" and report["bottom"] and report["seen"] == 4
+    assert [r["text"] for r in rows()] == [c.text for g in layouts for c in g.cards if c.complete]
+    actions = ["tap 295 582", BACK, SWIPE, "tap 295 810", BACK, SWIPE]
+    actions.extend(["tap 295 1035", BACK, SWIPE, "tap 295 1256", BACK])
+    assert replay.inputs == ROUTE + actions + [SWIPE] * 3
 
 
 @pytest.mark.parametrize("duration", [20, None])
@@ -9833,12 +9903,174 @@ def test_run_column_swap(replay, capsys, swap):
         assert replay.inputs == ROUTE + ["tap 295 552", BACK, "tap 873 552", BACK] + [SWIPE] * 3
 
 
-def test_run_plain_only_overlap(replay, capsys):
+def first_swipe_trace(replay, restore=None):
+    inputs, reads = [], []
+
+    def track(action):
+        if action == SWIPE or inputs:
+            inputs.append(replay.t.now)
+
+    def read(command):
+        if len(inputs) == 1 and command == "screencap -p":
+            reads.append(replay.t.now - inputs[0])
+            if restore is not None and reads[-1] == 6:
+                replay.pages[1] = restore
+
+    replay.on_input = track
+    replay.before = read
+    return inputs, reads
+
+
+def assert_lost_plain_overlap(replay, capsys, actions):
+    inputs, reads = first_swipe_trace(replay)
     replay.t.add()
+    report = batch(replay, capsys, "--min-pause", "0", "--max-pause", "0", code=1)
+    assert report["stop"] == "lost_overlap" and not report["bottom"]
+    assert replay.inputs == ROUTE + actions + [SWIPE]
+    # The first list read follows the one-second pause after sending the swipe.
+    assert 2 <= replay.t.now - inputs[0] == len(reads) <= 16
+
+
+def test_run_plain_only_overlap(replay, capsys):
     page = gallery([(12, 270, 560, 60), (12, 1400, 700, 255)], [1350])
     replay.pages = [page, gallery([(12, 800, 700, 255)], [750])]
-    assert batch(replay, capsys, code=1)["stop"] == "lost_overlap"
-    assert replay.inputs == ROUTE + ["tap 295 482", BACK, SWIPE]
+    assert_lost_plain_overlap(replay, capsys, ["tap 295 482", BACK])
+
+
+@pytest.mark.parametrize("case", ["clipped", "conflict", "blank"])
+def test_run_plain_insufficient_title(replay, capsys, case):
+    cards = [(12, 270, 700, 1)]
+    actions = ["tap 295 552", BACK]
+    if case == "conflict":
+        cards.append((590, 270, 700, 2))
+        actions.extend(["tap 873 552", BACK])
+    # At 581 only the first row of the panel is missing. All strokes remain visible.
+    dy = 581 if case == "clipped" else 550
+    replay.pages = [plain_gallery(cards), plain_gallery(cards, dy)]
+    if case == "conflict":
+        paint(replay.pages[1], (590 + 500, 420 - 136, 1, 1, 119))
+    if case == "blank":
+        paint(replay.pages[1], (12 + 52, 420 - 136, 480, 130, 255))
+        # Even two identical empty masks cannot establish a stationary position.
+        old, new = [redroid_run.geometry(replay.pages[1]) for _ in range(2)]
+        assert old.shared(old.cards[0], new, new.cards[0], 0, swiped=True) is None
+    assert_lost_plain_overlap(replay, capsys, actions)
+
+
+def test_run_plain_repeated_title(replay, capsys):
+    cards = [(12, 260, 590, 1), (12, 862, 590, 1), (12, 1464, 590, 2)]
+    replay.pages = [plain_gallery(cards)]
+    # Both zero and 602 fit. Changing just the second title rules out 602.
+    cards[1] = (12, 862, 590, 3)
+    distinct = redroid_run.geometry(plain_gallery(cards))
+    assert distinct.shift_to(distinct, swiped=True)[0] == 0
+    assert_lost_plain_overlap(replay, capsys, ["tap 295 487", BACK, "tap 295 1089", BACK])
+
+
+def test_run_plain_unconfirmed_alternative():
+    # A 772-pixel jump leaves only a bottom-clipped card in common. It cannot
+    # confirm a jump, but it still competes with the well-supported zero shift.
+    page = plain_gallery([(12, 260, 760, 1), (12, 1032, 760, 2)])
+    layout = redroid_run.geometry(page)
+    with pytest.raises(redroid_run.Stop, match="lost_overlap"):
+        layout.shift_to(layout, swiped=True)
+
+
+def test_run_plain_title_only_after_swipe():
+    cards = [(12, -280, 700, 1)]
+    before = redroid_run.geometry(plain_gallery(cards))
+    page = plain_gallery(cards, loaded=(1,))
+    paint(page, (12 + 52, 420 - 136, 1, 1, 120))  # Not a dark stroke.
+    after = redroid_run.geometry(page)
+    a, b = before.cards[0], after.cards[0]
+    assert a.plain and not b.plain and not a.complete and not b.complete
+    assert before.shared(a, after, b, 0, swiped=False) is None
+    assert before.shared(a, after, b, 0, swiped=True) is True
+
+
+def test_run_loaded_cover_with_incomplete_plain_title(replay, capsys):
+    cards = [(12, 270, 700, 1), (12, 982, 810, 2)]
+    replay.pages = [plain_gallery(cards, dy, loaded=(1,)) for dy in (0, 550)]
+    replay.t.add()
+    report = batch(replay, capsys)
+    assert report["bottom"] and report["seen"] == len(rows()) == 2
+    actions = ["tap 295 552", BACK, SWIPE, "tap 295 769", BACK]
+    assert replay.inputs == ROUTE + actions + [SWIPE] * 3
+
+
+@pytest.mark.parametrize("recover", [False, True])
+def test_run_loaded_to_plain_swipe(replay, capsys, recover):
+    cards = [(12, 820, 700, 1)]
+    replay.pages = [plain_gallery(cards, loaded=(1,)), plain_gallery(cards, 550)]
+    restored = plain_gallery(cards, 550, loaded=(1,)) if recover else None
+    inputs, reads = first_swipe_trace(replay, restored)
+    replay.t.add()
+    report = batch(replay, capsys, code=int(not recover))
+    actions = ROUTE + ["tap 295 1102", BACK, SWIPE]
+    if recover:
+        assert report["bottom"] and report["seen"] == len(rows()) == 1
+        assert replay.inputs == actions + [SWIPE] * 3
+        assert reads == list(range(1, 8)) and inputs[1] - inputs[0] == 7
+    else:
+        assert report["stop"] == "lost_overlap" and not report["bottom"]
+        assert replay.inputs == actions
+        assert reads == list(range(1, 17)) and replay.t.now - inputs[0] == 16
+
+
+@pytest.mark.parametrize("new_card", [False, True])
+def test_run_plain_wait_after_swipe(replay, capsys, new_card):
+    cards = [(12, 880, 890, 1)]
+    if new_card:
+        cards.append((12, 1782, 560, 2))
+    replay.pages = [plain_gallery(cards, dy) for dy in (0, 600)]
+    inputs, reads = first_swipe_trace(replay)
+    replay.t.add()
+    report = batch(replay, capsys, "--min-pause", "0", "--max-pause", "0")
+    assert report["bottom"] and report["seen"] == len(rows()) == len(cards)
+    actions = ["tap 295 1257", BACK, SWIPE]
+    if new_card:
+        actions.extend(["tap 295 1394", BACK])
+        # Wait the full window, then read twice again in place before tapping.
+        assert reads == list(range(1, 17)) + [16, 17] and inputs[1] - inputs[0] == 17
+    else:
+        assert reads == [1, 2] and inputs[1] - inputs[0] == 2
+    assert replay.inputs == ROUTE + actions + [SWIPE] * 3
+
+
+def test_run_plain_resume(replay, capsys):
+    replay.pages = [plain_gallery([(12, 270, 700, 1), (590, 270, 700, 1)])]
+    replay.t.add()
+
+    def expire_second(action):
+        if action == BACK:
+            replay.notice = "Expired"
+            replay.t.links.clear()
+
+    replay.on_input = expire_second
+    first = batch(replay, capsys)
+    assert first["bottom"] and first["seen"] == 2 and first["saved"] == first["skipped"] == 1
+    assert replay.inputs == ROUTE + ["tap 295 552", BACK, "tap 873 552", BACK] + [SWIPE] * 3
+    saved, skipped = rows()
+    assert saved["status"] == "saved" and saved["sha256"] == logs()[0]["sha256"]
+    assert (skipped["status"], skipped["reason"]) == ("skipped", "expired")
+    assert saved["card_date"] == skipped["card_date"] == "2024-02-01"
+    assert saved["text"] == skipped["text"] and saved["cover"] == skipped["cover"] == [247] * 128
+    assert (saved["occurrence"], skipped["occurrence"]) == (1, 2)
+    assert saved["attempts"] == skipped["attempts"] == 1
+
+    original = BOOK.read_bytes()
+    book = redroid_run.Journal(batch_args())
+    # Matching titles still require a cover distance strictly below 1536.
+    assert book.siblings(dict(saved, cover=[236] + [235] * 127)) == [saved, skipped]
+    assert not book.siblings(dict(saved, cover=[235] * 128))
+    replay.page = CHAT
+    replay.inputs.clear()
+    second = batch(replay, capsys)
+    assert second["bottom"] and second["seen"] == 2
+    assert second["already_saved"] == second["skipped"] == 1
+    assert second["reasons"] == {"expired": 1}
+    assert second["items"] == [dict(card=2, month="2024-02", reason="expired")]
+    assert replay.inputs == ROUTE + [SWIPE] * 3 and BOOK.read_bytes() == original
 
 
 def test_run_plain_takeover(replay, capsys):
