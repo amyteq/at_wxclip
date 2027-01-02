@@ -98,7 +98,7 @@ make lint test      # 检查和测试
 
 开发流程 skill 来自 [gitmunk](https://github.com/amyteq/gitmunk) 的 `dev-skills` 插件，由每个人在用户级安装（[安装说明](https://github.com/amyteq/gitmunk/blob/main/docs/install.md)），本仓库的 `.claude/settings.json` 不启用它。`/dev-review-pr` 跑有界的 PR 评审和修复循环，不会合并 PR。`/dev-refine-issue` 把一条已有 issue 改写成可派发的工单，不碰代码。在 Codex 里写作 `$dev-skills:dev-review-pr` 和 `$dev-skills:dev-refine-issue`。
 
-它们取代了仓库原先自带的 `at-review-pr` 与 `at-refine-issue`，旧副本留在 `.claude/archived/`，不再加载（[amyteq/tt_tools#33](https://github.com/amyteq/tt_tools/issues/33)）。
+它们取代了仓库原先自带的 `at-review-pr` 与 `at-refine-issue`，旧副本留在 `.claude/archived/`，不再加载。
 
 ## 赞助
 
