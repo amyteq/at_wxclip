@@ -805,7 +805,11 @@ class Gallery:
                 continue
             pairs = list(zip(old, current, strict=True))
             if all(self.aligned_pair(a, new, b, dy, swiped) for a, b in pairs):
-                matches = [self.shared(a, new, b, dy) for a, b in pairs if swiped or not b.plain]
+                matches = [
+                    self.shared(a, new, b, dy, swiped=swiped)
+                    for a, b in pairs
+                    if swiped or not b.plain
+                ]
                 if False not in matches:
                     valid.append((dy, pairs, any(matches)))
         require(len(valid) == 1, "lost_overlap")
@@ -845,10 +849,19 @@ class Gallery:
                     require(moved >= min(change, distance(c.cover, d.cover)), "lost_overlap")
         return dy, pairs
 
-    def shared(self, a, new, b, dy):
+    def shared(self, a, new, b, dy, *, swiped):
+        if a.plain:
+            # A clipped card has no fingerprint, but its full title may still be visible.
+            if not swiped or a.end >= END or b.end - 136 < TOP:
+                return None
+            before = crop(self.gray, a.x + 52, a.end - 136, 480, 130).translate(BLACK)
+            after = crop(new.gray, b.x + 52, b.end - 136, 480, 130).translate(BLACK)
+            if before != after:
+                return False
+            return True if any(before) else None
         start = max(TOP, a.y - dy)
         stop = a.end - dy
-        if a.plain or stop - start < 8:
+        if stop - start < 8:
             return None
         left = a.x + 20
         before, after = bytearray(), bytearray()
