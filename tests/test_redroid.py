@@ -9999,14 +9999,15 @@ def test_run_loaded_cover_with_incomplete_plain_title(replay, capsys):
 
 
 @pytest.mark.parametrize("recover", [False, True])
-def test_run_loaded_to_plain_swipe(replay, capsys, recover):
-    cards = [(12, 820, 700, 1)]
+@pytest.mark.parametrize("top,tap", [(820, 1102), (270, 552)])
+def test_run_loaded_to_plain_swipe(replay, capsys, top, tap, recover):
+    cards = [(12, top, 700, 1)]
     replay.pages = [plain_gallery(cards, loaded=(1,)), plain_gallery(cards, 550)]
     restored = plain_gallery(cards, 550, loaded=(1,)) if recover else None
     inputs, reads = first_swipe_trace(replay, restored)
     replay.t.add()
     report = batch(replay, capsys, code=int(not recover))
-    actions = ROUTE + ["tap 295 1102", BACK, SWIPE]
+    actions = ROUTE + [f"tap 295 {tap}", BACK, SWIPE]
     if recover:
         assert report["bottom"] and report["seen"] == len(rows()) == 1
         assert replay.inputs == actions + [SWIPE] * 3
