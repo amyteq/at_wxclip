@@ -23,7 +23,7 @@
 | [redroid-m5.md](redroid-m5.md) | 在 M5 Mac 的全新 Lima 虚拟机里重建 Redroid 平板，核对镜像、显示和撤销步骤（[#82](https://github.com/amyteq/at_wxclip/issues/82)） |
 | [docker.md](docker.md) | 用 Docker 跑代理、面板和 capture：能省什么、省不掉什么，各系统的宿主机步骤，配置与验证范围 |
 | [public-release.md](public-release.md) | 公开源码前检查 Git 历史、仓库互动入口和自动化设置 |
-| [pypi-publishing.md](pypi-publishing.md) | 把 wx-dlh 发布成 pip 包：已定的决定、开源那天要做的、一次性准备、每次发版的步骤 |
+| [pypi-publishing.md](pypi-publishing.md) | 把 wx-dlh 发布成 pip 包：现状和已配好的内容，每次发版的自检、一次性准备、试发、正式发布，以及发布后切换安装来源 |
 | [test/](test/README.md) | [#16](https://github.com/amyteq/at_wxclip/issues/16) 引入的两个开发流程 skill 的离线验证记录。两者已在 [PR #34](https://github.com/amyteq/at_wxclip/pull/34) 中退役。自动化测试在 [tests/](../tests/) |
 
 规格说明（需求/设计）如果需要，按 `specs/<主题>.md` 增补，不要提前铺目录。
