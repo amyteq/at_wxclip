@@ -304,6 +304,27 @@ def month_number(value):
     return day.year * 12 + day.month
 
 
+def next_match(candidates, used, *, adjacent=False):
+    # Check even assigned siblings: cover similarity isn't transitive. Only a pair
+    # of mutually similar rows with different text masks can share an ordinal.
+    groups = {}
+    for row in candidates:
+        group = groups.setdefault(row["occurrence"], [])
+        if group and (
+            len(group) > 1
+            or group[0]["text"] == row["text"]
+            or not similar(group[0]["cover"], row["cover"])
+        ):
+            if adjacent:
+                return None
+            raise Stop("duplicate")
+        group.append(row)
+    # min keeps file order for ties. Looking up a row doesn't claim it.
+    return min(
+        (r for r in candidates if id(r) not in used), key=lambda r: r["occurrence"], default=None
+    )
+
+
 class Journal:
     def __init__(self, args):
         self.path = args.settings.capture_dir / ".redroid-run.jsonl"
@@ -336,27 +357,29 @@ class Journal:
                     "conflict",
                 )
 
-    def siblings(self, key):
+    def siblings(self, key, other_text=None):
+        texts = {key["text"], other_text}
         return [
             row
             for row in self.rows
-            if all(row[k] == key[k] for k in ("conversation", "card_date", "text"))
+            if row["conversation"] == key["conversation"]
+            and row["card_date"] == key["card_date"]
+            and row["text"] in texts
             and similar(row["cover"], key["cover"])
         ]
 
-    def find(self, key):
-        matches = [r for r in self.siblings(key) if r["occurrence"] == key["occurrence"]]
-        require(len(matches) <= 1, "duplicate")
-        return matches[0] if matches else None
+    def find(self, key, *, other_text, used):
+        return next_match(self.siblings(key, other_text), used)
 
-    def adjacent(self, key, precision, used):
+    def adjacent(self, key, precision, used, *, other_text=None):
         month = month_number(key["card_date"])
+        texts = {key["text"], other_text}
         candidates = [
             row
             for row in self.rows
             if id(row) not in used
             and row["conversation"] == key["conversation"]
-            and row["text"] == key["text"]
+            and row["text"] in texts
             and abs(month_number(row["card_date"]) - month) == 1
             and (
                 row["status"] in SUCCESS
@@ -368,17 +391,18 @@ class Journal:
         ]
         if len({r["card_date"] for r in candidates}) != 1:
             return None
-        # Similarity isn't transitive. Two groups may both match at the same ordinal.
-        first = min(r["occurrence"] for r in candidates)
-        matches = [r for r in candidates if r["occurrence"] == first]
-        return matches[0] if len(matches) == 1 else None
+        return next_match(candidates, used, adjacent=True)
 
-    def append(self, row, *, reading=False):
+    def append(self, row, *, reading=False, other_text=None):
         siblings = self.siblings(row)
         require(row["occurrence"] == len(siblings) + 1, "conflict" if reading else "duplicate")
-        if not reading and any(id(r) in self.prior for r in siblings):
-            for entry in [*siblings, row]:
-                entry["review"] = "group_grew"
+        if not reading:
+            group = siblings
+            if other_text and other_text != row["text"]:
+                group = self.siblings(row, other_text)
+            if any(id(r) in self.prior for r in group):
+                for entry in [*group, row]:
+                    entry["review"] = "group_grew"
         self.rows.append(row)
 
     def used(self):
@@ -429,8 +453,6 @@ def crop(gray, x, y, w, h):
 DARK = bytes(int(v < 190) for v in range(256))
 BLACK = bytes(int(v < 120) for v in range(256))
 BG = bytes(int(abs(v - 237) <= 2) for v in range(256))
-# The page between cards and parts of a cover can have exactly the same gray.
-PAGE = bytes(int(v == 237) for v in range(256))
 WHITE = bytes(int(v >= 248) for v in range(256))
 ICON = bytes(int(v >= 200) for v in range(256))
 INK = bytes(int(v >= 190) for v in range(256))
@@ -533,6 +555,7 @@ class Card:
     prior_month: str = ""
     handled: bool = False
     top_known: bool = False
+    other_text: str = ""
 
     @property
     def complete(self):
@@ -542,15 +565,12 @@ class Card:
         self.top_known = top_known
         h = self.end - self.y
         require(h <= TALL, "card_layout")
-        if h >= 50:
-            for offset in (6, 530):
-                require(fraction(gray, PAGE, self.x + offset, self.y, 18, h) < 0.5, "card_layout")
         if self.top_known and self.end < END:
             require(h >= SHORT, "card_layout")
             self.fingerprint(gray, self.cover_top(gray))
             sample = self.cover
         else:
-            self.text, self.cover = "", None
+            self.text, self.other_text, self.cover = "", "", None
             visible = min(h, SHORT - 136) if self.end == END else max(0, h - 136)
             sample = crop(gray, self.x + 20, self.y, 512, visible)[::17]
         self.plain = bool(sample) and max(sample) - min(sample) < 4
@@ -560,13 +580,25 @@ class Card:
         return next(y for y in rows if not gray.startswith(RIGHT_GRAY_ROW, y * WIDTH + self.x))
 
     def fingerprint(self, gray, top):
-        mask = crop(gray, self.x + 52, self.end - 136, 480, 130).translate(BLACK)
+        panel = self.end - 136
+        mask = crop(gray, self.x + 52, panel, 480, 130).translate(BLACK)
         require(any(mask[-40 * 480 :]), "card_layout")
         self.text = digest(mask)
-        # Keep the moving right edge and the lower-right like counter out of the sample.
-        dy = (self.end - 136 - top - 80) // 8
+        # The physical left edges are 13 and 590. Keep the old crop for writing
+        # and also read the same pixels as the other column for journal lookup.
+        other = self.x + (53 if self.x == 12 else 51)
+        self.other_text = digest(crop(gray, other, panel, 480, 130).translate(BLACK))
+        remaining = panel - top
+        if remaining < 88:
+            # The cover can be entirely page gray. Anchor all eight blocks to the
+            # title panel and the physical card edge, independent of the column.
+            left = 13 if self.x == 12 else 590
+            start, dy = panel - 88, 11
+        else:
+            # Keep the original sampling grid for existing journal entries.
+            left, start, dy = self.x, top + 8, (remaining - 80) // 8
         self.cover = [
-            sum(crop(gray, self.x + 20 + i * 32, top + 8 + j * dy, 32, dy)) // (32 * dy)
+            sum(crop(gray, left + 20 + i * 32, start + j * dy, 32, dy)) // (32 * dy)
             for j in range(8)
             for i in range(16)
         ]
@@ -671,6 +703,10 @@ class Gallery:
                 b.measure(new.gray, top_known=known)
                 if a.complete and b.complete:
                     require(a.matches(b, aligned=not swiped or a.plain), "lost_overlap")
+        # A short first segment must have been restored or clipped at TOP.
+        for card in new.cards:
+            if card.y > TOP and card.end < END:
+                require(card.end - card.y >= SHORT, "card_layout")
         new.cards.sort(key=lambda c: (c.y, c.x))
         for a, b in pairs:
             if not (a.complete and b.complete):
@@ -682,7 +718,12 @@ class Gallery:
             # A closer match across positions can reveal a swap despite identical text.
             change = distance(a.cover, b.cover)
             for c, d in pairs:
-                if c.complete and d.complete and a.text == c.text and a.plain == d.plain:
+                if (
+                    c.complete
+                    and d.complete
+                    and a.text in (c.text, c.other_text)
+                    and a.plain == d.plain
+                ):
                     moved = distance(a.cover, d.cover)
                     require(moved >= min(change, distance(c.cover, d.cover)), "lost_overlap")
         return dy, pairs
@@ -723,8 +764,10 @@ def column_segments(gray, x, ink, top):
         if x == 12 and (occupied or ink[y - top]):
             # Without a preceding title panel, dark pixels along the left edge
             # of a mostly gray cover are still part of the card.
-            beside = gray.startswith(beside_label, y * WIDTH + 165) and (
-                end == TOP or title_panel(gray, x, end)
+            beside = (
+                gray.startswith(beside_label, y * WIDTH + 165)
+                and gray_row(gray, 590, y)
+                and (end == TOP or title_panel(gray, x, end))
             )
             ink[y - top] = ink[y - top] and beside
             occupied = occupied and not beside
@@ -734,7 +777,7 @@ def column_segments(gray, x, ink, top):
     return [(TOP + a, TOP + b) for a, b in spans(visible)]
 
 
-def geometry(gray, *, first=False):
+def geometry(gray, *, first=False, aligning=False):
     require(fraction(gray, BG, 580, TOP, 8, END - TOP) >= 0.999, "column_gap")
     top = 195
     margin = crop(gray, 10, top, 155, END - top).translate(DARK)
@@ -789,7 +832,19 @@ def geometry(gray, *, first=False):
         if current and not title_panel(gray, x, current.end):
             current.end = END
     for card in cards:
-        card.measure(gray, top_known=card.y > TOP and gray_row(gray, card.x, card.y - 1))
+        known = card.y > TOP and gray_row(gray, card.x, card.y - 1)
+        # After a swipe only the title panel may stand out against the page.
+        # Leave it incomplete until shift_to proves the top in both frames.
+        if (
+            aligning
+            and not first
+            and card.end < END
+            and card.end - card.y < SHORT
+            and card.y == columns[card.x][0][0]
+            and not any(y < card.y for y in labels)
+        ):
+            known = False
+        card.measure(gray, top_known=known)
     cards.sort(key=lambda c: (c.y, c.x))
     return Gallery(gray, cards, labels, fixed=fixed)
 
@@ -888,10 +943,10 @@ class Screen:
             require(fraction(self.gray, DARK, x, 411, w, 40) > 0.03)
             require(self.read(x, 406, w, 47) == title)
 
-    def gallery(self, *, first=False):
+    def gallery(self, *, first=False, aligning=False):
         self.header()
         require(fraction(self.gray, WHITE, 100, 140, 950, 40) > 0.8)
-        layout = geometry(self.gray, first=first)
+        layout = geometry(self.gray, first=first, aligning=aligning)
         self.fresh(2)
         require(self.read(492, 54, 130, 38) == "Channels")
         require(self.read(1015, 48, 148, 54) == "Select")
@@ -1237,7 +1292,7 @@ class Tablet:
                 first = prior is None or (
                     prior.origin == 0 and (not swiped or prior.gray[view] == screen.gray[view])
                 )
-                new, months = screen.gallery(first=first)
+                new, months = screen.gallery(first=first, aligning=prior is not None)
                 # Align each reading first so both frames have the same top evidence
                 # and compare complete fingerprints even at the first visible row.
                 dy, pairs = prior.shift_to(new, swiped=swiped) if prior else (0, [])
@@ -1667,29 +1722,19 @@ class Run:
         require(self.book.used() < self.args.count, "count")
 
     def identify(self, card):
-        cover = card.prior_cover or card.cover
-        taken = {
-            r["occurrence"]
-            for r in self.assigned.values()
-            if r["card_date"] == card.month
-            and r["text"] == card.text
-            and similar(r["cover"], cover)
-        }
-        # An adjacent month can borrow a later success past an earlier failure.
-        # Retry that failure at its original position before growing the group.
-        occurrence = 1
-        while occurrence in taken:
-            occurrence += 1
         key = dict(
             conversation=self.book.owner,
             card_date=card.month,
             text=card.text,
-            cover=cover,
-            occurrence=occurrence,
+            cover=card.prior_cover or card.cover,
         )
-        row = self.book.find(key) or self.book.adjacent(key, card.precision, self.assigned)
-        require(id(row) not in self.assigned, "duplicate")
-        return row or dict(key, date_precision=card.precision)
+        row = self.book.find(key, other_text=card.other_text, used=self.assigned)
+        if row is None:
+            row = self.book.adjacent(key, card.precision, self.assigned, other_text=card.other_text)
+        if row is not None:
+            return row
+        # Stored ordinals still belong to a single primary mask.
+        return dict(key, occurrence=len(self.book.siblings(key)) + 1, date_precision=card.precision)
 
     def completed(self, row, card):
         if id(row) not in self.results:
@@ -1763,7 +1808,7 @@ class Run:
             tablet.expect(GALLERY)
             self.check_count()
             if fresh and not reopened:
-                self.book.append(row)
+                self.book.append(row, other_text=target.other_text)
             self.book.reserve(row, args.max_seconds)
             self.results[id(row)] = (row, outcome("failed", "interrupted"))
             self.pending = None

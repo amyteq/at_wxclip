@@ -7601,8 +7601,8 @@ def test_run_gray_after_month(replay, capsys, gray_column):
     "height,band,valid",
     [
         (914, 456, True),
-        (914, 457, False),
-        (914, 458, False),
+        (914, 457, True),
+        (914, 458, True),
         (559, 0, False),
         (560, 0, True),
         (960, 0, True),
@@ -7616,11 +7616,11 @@ def test_run_gray_limits(replay, capsys, height, band, valid):
     replay.pages = [page]
     report = batch(replay, capsys, code=int(not valid))
     if valid:
-        assert report["bottom"] and report["seen"] == 1
+        assert report["bottom"] and report["saved"] == report["seen"] == 1
         assert replay.inputs == ROUTE + [f"tap 295 {202 + height // 2}", BACK] + [SWIPE] * 3
     else:
         assert report["stop"] == "card_layout" and not report["bottom"]
-        assert replay.inputs == ROUTE and not BOOK.exists()
+        assert replay.reads[LIST] == 46 and replay.inputs == ROUTE and not BOOK.exists()
 
 
 def test_run_empty_gallery(replay, capsys):
@@ -7632,11 +7632,234 @@ def test_run_empty_gallery(replay, capsys):
 
 @pytest.mark.parametrize("offset", [6, 530])
 def test_run_gray_side(replay, capsys, offset):
+    replay.t.add()
     page = gallery([(12, 270, 914, 60)])
     paint(page, (12 + offset, 300, 18, 457, 237))
     replay.pages = [page]
+    report = batch(replay, capsys)
+    assert report["bottom"] and report["saved"] == report["seen"] == 1
+    assert replay.inputs == ROUTE + ["tap 295 659", BACK] + [SWIPE] * 3
+
+
+@pytest.mark.parametrize("remaining", [0, 79, 80, 87, 88, 564])
+def test_run_short_cover_sample(remaining):
+    for x, left in ((12, 13), (590, 590)):
+        for y in (270, 845):
+            end = y + 700
+            panel = end - 136
+            page = gallery([(x, y, 700, 65)])
+            paint(page, (x, y, 566, 564 - remaining, 237))
+            card = redroid_run.Card(x, y, end)
+            if remaining <= 88:
+                # Different blocks catch a one-pixel shift, a wrong stride or panel bleed.
+                for j in range(8):
+                    start = panel - 88 + j * 11
+                    top = max(start, panel - remaining)
+                    for i in range(16):
+                        shade = 40 + 16 * j + i
+                        paint(page, (left + 20 + 32 * i, top, 32, start + 11 - top, shade))
+            assert card.cover_top(page) == panel - remaining
+            card.fingerprint(page, panel - remaining)
+            if remaining < 88:
+                expected = []
+                for j in range(8):
+                    blank = min(11, max(0, 88 - remaining - j * 11))
+                    expected.extend(
+                        (237 * blank + (40 + 16 * j + i) * (11 - blank)) // 11 for i in range(16)
+                    )
+            else:
+                # The original algorithm uses the logical column and skips the first 8 rows.
+                dy = (remaining - 80) // 8
+                start = panel - remaining + 8
+                expected = [
+                    sum(redroid_run.crop(page, x + 20 + 32 * i, start + j * dy, 32, dy))
+                    // (32 * dy)
+                    for j in range(8)
+                    for i in range(16)
+                ]
+            assert card.cover == expected and len(card.cover) == 128
+            card.measure(page, top_known=False)
+            assert not card.complete and card.cover is None
+            assert not card.text and not card.other_text
+
+
+@pytest.mark.parametrize("remaining", [0, 79, 80, 87])
+def test_run_short_cover_next_night(replay, capsys, remaining):
+    replay.t.add()
+    for x, left, neighbor in ((12, 13, 590), (590, 590, 12)):
+        page = column_page((x, 270), (neighbor, 270))
+        paint(page, (x, 270, 566, 564, 237), (left + 180, 834 - remaining, 32, remaining, 30))
+        replay.page = CHAT
+        replay.epoch += 86400
+        replay.pages = [page]
+        replay.inputs.clear()
+        report = batch(replay, capsys)
+        assert report["bottom"] and report["seen"] == 2
+        if x == 12:
+            assert replay.inputs == ROUTE + ["tap 295 552", BACK, "tap 873 552", BACK] + [SWIPE] * 3
+            original = BOOK.read_bytes()
+        else:
+            assert report["already_saved"] == 2 and BOOK.read_bytes() == original
+            assert replay.inputs == ROUTE + [SWIPE] * 3
+
+
+@pytest.mark.parametrize("disturbed", [False, True])
+def test_run_gray_panel_alignment(disturbed):
+    cards = [(12, 270, 560, 60), (12, 842, 700, 237), (590, 270, 914, 120)]
+    before = gallery(cards)
+    after = gallery([(x, y - 585, h, v) for x, y, h, v in cards])
+    paint(before, (12, 842, 566, 564, 237))
+    paint(after, (12, 257, 566, 564, 237))
+    if disturbed:
+        paint(before, (300, 900, 1, 1, 236))
+    with pytest.raises(redroid_run.Stop, match="card_layout"):
+        redroid_run.geometry(after)
+    prior = redroid_run.geometry(before)
+    current = redroid_run.geometry(after, aligning=True)
+    panel = current.cards[-1]
+    assert not panel.complete and not panel.other_text
+    if disturbed:
+        with pytest.raises(redroid_run.Stop, match="lost_overlap"):
+            prior.shift_to(current, swiped=True)
+    else:
+        assert prior.shift_to(current, swiped=True)[0] == 585
+        assert panel.complete and panel.y == 257 and panel.cover == [237] * 128
+
+
+def test_run_short_new_card_after_swipe(replay, capsys):
+    replay.t.add()
+    replay.pages = [
+        gallery([(590, 270, 914, 65)]),
+        gallery([(590, -250, 914, 65), (12, 1260, 519, 120)]),
+    ]
     report = batch(replay, capsys, code=1)
-    assert report["stop"] == "card_layout" and not report["bottom"] and replay.inputs == ROUTE
+    assert report["stop"] == "card_layout" and not report["bottom"]
+    assert replay.inputs == ROUTE + ["tap 873 659", BACK, SWIPE]
+
+
+@pytest.mark.parametrize("x,neighbor", [(12, 590), (590, 12)])
+@pytest.mark.parametrize("visible", [53, 595])
+@pytest.mark.parametrize("shade", [None, 30, 130])
+def test_run_nearly_gray_partial(x, neighbor, visible, shade):
+    y = 1780 - visible
+    page = gallery([(x, y - 712, 700, 65), (x, y, 914, 237)])
+    paint(page, (x, y, 566, visible, 237))
+    if shade is None:
+        paint(page, (x + 200, y, 1, visible, 235))
+    else:
+        paint(page, (x + 20, y + 20, 60, 30, shade), (neighbor, y, 566, visible, 100))
+    layout = redroid_run.geometry(page)
+    assert layout.fixed == 223 and not layout.labels
+    _, card = [c for c in layout.cards if c.x == x]
+    assert (card.y, card.end) == (y, 1780) and not card.complete
+    assert not card.text and not card.other_text and card.cover is None
+
+
+@pytest.mark.parametrize("x,neighbor", [(12, 590), (590, 12)])
+@pytest.mark.parametrize(
+    "visible,badge", [(n, False) for n in (1, 49, 50, 53, 595, 685)] + [(53, True)]
+)
+def test_run_light_cover_scroll(replay, capsys, x, neighbor, visible, badge):
+    y = 1780 - visible
+    document = visible == 685
+    # Keep a textured neighbor across every swipe, including the stationary bottom.
+    cards = [(neighbor, 270 + 712 * i, 700, 100 + 30 * i) for i in range(3)]
+    if visible < 595:
+        cards += [(neighbor, 2406, 700, 190), (x, 270, 700, 35), (x, 982, y - 994, 60)]
+        whole = 1040
+    else:
+        cards.append((x, 270, y - 282, 60))
+        whole = 520
+    cards.append((x, y, 914, 210 if document else 237))
+    replay.pages = []
+    # Leave the badge visible when the top of its card scrolls out of view.
+    last = y - 247 if badge else whole + 520
+    for dy in [*range(0, whole + 1, 520), last]:
+        page = gallery([(c, a - dy, h, v) for c, a, h, v in cards])
+        start = y - dy
+        if document:
+            # Right strip: 347/685 visible rows and 348/914 on the full card.
+            for offset, a, h in ((6, 0, 44), (6, 700, 3), (530, 0, 347), (530, 700, 1)):
+                top = max(254, start + a)
+                paint(page, (x + offset, top, 18, min(1780, start + a + h) - top, 237))
+        else:
+            top = max(254, start)
+            paint(page, (x, top, 566, min(1780, start + 778) - top, 237))
+            if badge:
+                paint(page, (x + 20, start + 20, 60, 30, 30))
+        replay.pages.append(page)
+    replay.t.add()
+    for fresh in (True, False):
+        replay.page, replay.index = CHAT, 0
+        replay.inputs.clear()
+        replay.epoch += 86400
+        report = batch(replay, capsys)
+        assert report["bottom"] and report["seen"] == len(rows()) == len(cards)
+        assert replay.inputs.count(SWIPE) == whole // 520 + 4
+        if fresh:
+            assert replay.inputs.count(BACK) == len(cards)
+            tap = f"tap {x + 283} {y - whole + 389}"
+            assert replay.inputs.count(tap) == 1
+            assert replay.inputs[: replay.inputs.index(tap)].count(SWIPE) == whole // 520
+            if not document and not badge:
+                assert sum(r["cover"] == [237] * 128 for r in rows()) == 1
+            original = BOOK.read_bytes()
+        else:
+            assert report["already_saved"] == len(cards) and BOOK.read_bytes() == original
+            assert replay.inputs == ROUTE + [SWIPE] * (whole // 520 + 4)
+
+
+@pytest.mark.parametrize("x", [12, 590])
+@pytest.mark.parametrize("month", [False, True])
+def test_run_gray_common_top(replay, capsys, x, month):
+    y = 1081 if month else 270
+    cards = [(12, y, 600, 60), (590, y, 600, 120)]
+    if month:
+        cards.insert(0, (12, 270, 700, 30))
+    page = gallery(cards, [1030] if month else [])
+    paint(page, (x, y, 566, 464, 237))
+    replay.pages = [page]
+    replay.t.add()
+    report = batch(replay, capsys)
+    assert report["bottom"] and report["seen"] == len(cards)
+    assert replay.inputs.count(f"tap {x + 283} {y + 232}") == 1
+    [row] = [r for r in rows() if r["cover"] == [237] * 128]
+    assert row["card_date"] == ("2024-01-01" if month else "2024-02-01")
+
+
+@pytest.mark.parametrize(
+    "case,x",
+    [(case, 12) for case in ("author", "gap11", "gap236", "panel", "13", "700")] + [("panel", 590)],
+)
+def test_run_light_layout_guards(replay, capsys, case, x):
+    cards = [(x, 270, 700, 65)]
+    if case in ("gap11", "gap236", "panel"):
+        y = {"gap11": 981, "gap236": 982, "panel": 1040}[case]
+        cards.append((x, y, 700, 120))
+    page = gallery(cards, [1000] if case == "panel" else [])
+    reason = "card_layout"
+    if case == "author":
+        paint(page, (12, 930, 566, 40, 255))
+    elif case == "gap236":
+        paint(page, (215, 974, 1, 1, 236))
+    elif case == "panel":
+        paint(page, (x, 834, 566, 136, 65))
+    elif case in ("13", "700"):
+        paint(page, (587, 254, 1, int(case), 255))
+        reason = "column_gap"
+    replay.pages = [page]
+    report = batch(replay, capsys, code=1)
+    assert report["stop"] == reason and not report["bottom"] and not report["seen"]
+    assert replay.reads[LIST] == 46 and replay.inputs == replay.events == ROUTE
+    assert not BOOK.exists()
+
+
+def test_run_column_gap_tolerance(replay, capsys):
+    paint(replay.pages[0], (580, 1768, 1, 12, 255), (587, 254, 1, 1526, 235))
+    replay.t.add()
+    report = batch(replay, capsys)
+    assert report["bottom"] and report["saved"] == 1
+    assert replay.inputs == ROUTE + ["tap 295 552", BACK] + [SWIPE] * 3
 
 
 @pytest.mark.parametrize("x", [17, 577])
@@ -8015,7 +8238,8 @@ def test_run_month_review_guide(run_guide):
     for fields in (
         ("254", "1780", "520", "900", "cut_top"),
         ("566", "237", "12 行", "90%", "标题板"),
-        ("560", "960", "456", "一半", "card_layout"),
+        ("560", "960", "白色标题板", "作者", "浅色", "card_layout"),
+        ("换列", "一像素", "文字掩模", "封面", "进度"),
         ("平板", "This week", "This month", "6 天", "month_assumed"),
         ("平板", "重新", "month", "tool_error"),
         ("同月", "相邻", "updated_at", "时区"),
@@ -8024,6 +8248,7 @@ def test_run_month_review_guide(run_guide):
     ):
         assert any(all(f in line for f in fields) for line in run_guide.splitlines()), fields
     assert "启动时 Mac" not in run_guide and "报告里看不到" not in run_guide
+    assert "456" not in run_guide and "一半" not in run_guide
 
 
 def test_run_timeout_guide(run_guide):
@@ -8307,6 +8532,294 @@ def historical_card(replay, capsys):
 
 def write_history(*entries):
     BOOK.write_text("".join(json.dumps(row) + "\n" for row in entries))
+
+
+def column_page(*positions):
+    # The measured cards start at 13 and 590, one pixel off the left crop only.
+    page = gallery([])
+    for x, y in positions:
+        left = 13 if x == 12 else 590
+        paint(
+            page,
+            (left, y, 565, 564, 65),
+            (left + 130, y, 100, 564, 97),
+            (left, y + 564, 565, 136, 255),
+            (left + 62, y + 575, 200, 25, 90),
+            (left + 62, y + 660, 100, 20, 15),
+        )
+    return page
+
+
+@pytest.mark.parametrize("x,other", [(12, 590), (590, 12)])
+@pytest.mark.parametrize(
+    "status", ["saved", "already_saved", "private", "expired", "removed", "size"]
+)
+def test_run_column_resume(replay, capsys, x, other, status):
+    first, second = column_page((x, 270)), column_page((other, 270))
+
+    def mask(page, start):
+        return redroid_run.crop(page, start, 834, 480, 130).translate(redroid_run.BLACK)
+
+    original = mask(first, x + 52)
+    assert original != mask(second, other + 52)
+    assert original == mask(second, other + (51 if other == 590 else 53))
+    replay.pages = [first]
+    old = historical_card(replay, capsys)
+    assert old["text"] == hashlib.sha256(original).hexdigest()
+    assert old["attempts"] == old["occurrence"] == 1
+    for field in redroid.SHARE_FIELDS:
+        old.pop(field, None)
+    if status in ("saved", "already_saved"):
+        old.update(status=status)
+    else:
+        old.update(status="failed" if status == "size" else "skipped", reason=status, sha256=None)
+    write_history(old)
+    prior = BOOK.read_bytes()
+    replay.page, replay.month = CHAT, "2026-12"
+    replay.epoch += 86400
+    replay.pages = [second]
+    report = batch(replay, capsys)
+    assert report["bottom"] and report["seen"] == 1
+    retry = status == "size"
+    tap = f"tap {other + 283} 552"
+    assert replay.inputs == ROUTE + ([tap, BACK] if retry else []) + [SWIPE] * 3
+    assert replay.events == ROUTE + (["stamp", tap, BACK] if retry else []) + [SWIPE] * 3
+    book = redroid_run.Journal(batch_args())
+    assert book.used() == int(retry)
+    [row] = book.rows
+    assert row["attempts"] == 1 + retry and row["occurrence"] == 1
+    assert row["text"] == old["text"] and row["cover"] == old["cover"]
+    if not retry:
+        assert BOOK.read_bytes() == prior
+    if old["status"] == "skipped":
+        assert report["skipped"] == 1 and report["reasons"] == {status: 1}
+    else:
+        assert report["already_saved"] == 1 and not report["reasons"]
+        assert row["status"] == ("already_saved" if retry else status)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_run_column_adjacent(replay, capsys, reverse):
+    replay.pages = [column_page((12, 270))]
+    old = historical_card(replay, capsys)
+    if reverse:
+        old.update(
+            card_date="2027-01-01",
+            updated_at="2027-01-01T00:01:00+14:00",
+            status="skipped",
+            reason="expired",
+            sha256=None,
+        )
+        write_history(old)
+    replay.month = "2026-12" if reverse else "This week"
+    replay.pages = [column_page((590, 270))]
+    original = BOOK.read_bytes()
+    report = batch(replay, capsys)
+    assert report["bottom"] and report["seen"] == 1
+    assert report["skipped" if reverse else "already_saved"] == 1
+    reasons = ["expired", "month_assumed"] if reverse else ["month_assumed"]
+    assert report["items"] == [dict(card=1, month=old["card_date"][:7], reason=r) for r in reasons]
+    assert replay.events == ROUTE + [SWIPE] * 3 and BOOK.read_bytes() == original
+    replay.page = CHAT
+    replay.inputs.clear()
+    replay.pages = [column_page((590, 270), (590, 982))]
+    report = batch(replay, capsys)
+    assert report["bottom"] and report["seen"] == 2
+    assert replay.inputs == ROUTE + ["tap 873 1264", BACK] + [SWIPE] * 3
+    first, second = rows()
+    assert first == old and second["card_date"] == ("2026-12-01" if reverse else "2027-01-01")
+    assert second["occurrence"] == second["attempts"] == 1
+
+
+def test_run_column_takeover(replay, capsys):
+    source = replay.t.add()
+    replay.pages = [column_page((12, 270))]
+    pair = column_page((12, 270), (590, 270))
+    paint(pair, (220, 890, 55, 20, 15))
+    reads = []
+
+    def take(action):
+        if action == BACK and replay.inputs.count(BACK) == 1:
+            replay.page = CHAT
+            replay.pages = [pair]
+            source.write_bytes(clip(b"second"))
+        if replay.page == LIST and action == ROUTE[-1]:
+            reads.append(replay.reads[LIST])
+        if replay.page == PLAYER:
+            assert replay.reads[LIST] >= reads[-1] + 4
+
+    replay.on_input = take
+    report = batch(replay, capsys)
+    assert report["bottom"] and report["saved"] == report["seen"] == 2
+    assert not report["reasons"] and not report["items"]
+    assert replay.events == (ROUTE + ["stamp", "tap 295 552", BACK]) * 2 + [SWIPE] * 3
+    assert replay.peak <= 5 and replay.active == 0
+    first, second = rows()
+    assert first["text"] != second["text"] and first["sha256"] != second["sha256"]
+    assert first["attempts"] == second["attempts"] == 1
+    assert redroid_run.Journal(batch_args()).used() == 2
+
+
+@pytest.mark.parametrize("case", ["text", "1535", "1536", "missing"])
+def test_run_column_guards(replay, capsys, case):
+    replay.pages = [column_page((12, 270))]
+    old = historical_card(replay, capsys)
+    replay.month = "2026-12"
+    page = column_page((590, 270))
+    [card] = redroid_run.geometry(page).cards
+    if case == "text":
+        paint(page, (800, 890, 55, 20, 15))
+    elif case == "missing":
+        next(Path("download").glob("*.mp4")).rename("elsewhere.mp4")
+    else:
+        old["cover"] = [v + 12 for v in card.cover]
+        old["cover"][0] -= int(case == "1535")
+        write_history(old)
+    replay.pages = [page]
+    report = batch(replay, capsys, code=int(case == "missing"))
+    if case == "missing":
+        assert report["stop"] == "conflict" and not report["seen"] and replay.events == ROUTE
+        return
+    reuse = case == "1535"
+    assert report["bottom"] and report["already_saved"] == 1
+    assert replay.inputs == ROUTE + ([] if reuse else ["tap 873 552", BACK]) + [SWIPE] * 3
+    assert rows()[0] == old and len(rows()) == (1 if reuse else 2)
+    assert "group_grew" not in report["reasons"]
+
+
+@pytest.mark.parametrize("columns", [(12, 12), (12, 590), (590, 590)])
+def test_run_column_two_positions(replay, capsys, columns):
+    replay.t.add()
+    a, b = columns
+    y = 982 if a == b else 270
+    replay.pages = [column_page((a, 270), (b, y))]
+    report = batch(replay, capsys)
+    assert report["bottom"] and report["saved"] == report["already_saved"] == 1
+    taps = [f"tap {a + 283} 552", BACK, f"tap {b + 283} {y + 282}", BACK]
+    assert replay.inputs == ROUTE + taps + [SWIPE] * 3
+    first, second = rows()
+    assert first["sha256"] == second["sha256"] and len(logs()) == 1
+    assert (first["occurrence"], second["occurrence"]) == (1, 2 if a == b else 1)
+    assert report["reasons"] == {"first_already_saved": 1}
+    original = BOOK.read_bytes()
+    replay.page = CHAT
+    replay.epoch += 86400
+    replay.events.clear()
+    opposite = {12: 590, 590: 12}
+    replay.pages = [column_page((opposite[a], 270), (opposite[b], y))]
+    report = batch(replay, capsys)
+    assert report["bottom"] and report["seen"] == report["already_saved"] == 2
+    assert replay.events == ROUTE + [SWIPE] * 3 and BOOK.read_bytes() == original
+    assert "group_grew" not in report["reasons"]
+    book = redroid_run.Journal(batch_args())
+    assert not book.used() and book.rows == [first, second]
+
+
+@pytest.mark.parametrize("adjacent", [False, True])
+@pytest.mark.parametrize("distance", [0, 57])
+def test_run_column_tied_ordinals(replay, capsys, adjacent, distance):
+    replay.pages = [column_page((590, 270))]
+    right = historical_card(replay, capsys)
+    replay.month = "This week" if adjacent else "2026-12"
+    pair = column_page((12, 270), (590, 270))
+    card, other = redroid_run.geometry(pair).cards
+    cover = right["cover"].copy()
+    cover[0] += distance
+    left = dict(right, text=card.text, cover=cover)
+    assert left["text"] != right["text"] == other.text
+    write_history(right, left)
+    original = BOOK.read_bytes()
+    replay.pages = [pair]
+    run = redroid_run.Run(batch_args())
+    run.book = redroid_run.Journal(run.args)
+    run.assigned = {}
+    card.month = "2027-01-01" if adjacent else "2026-12-01"
+    card.precision = "month_assumed" if adjacent else "month"
+    for row in run.book.rows:
+        assert run.identify(card) is run.identify(card) is row
+        run.assigned[id(row)] = row
+    report = batch(replay, capsys)
+    assert report["bottom"] and report["seen"] == report["already_saved"] == 2
+    assert replay.events == ROUTE + [SWIPE] * 3 and BOOK.read_bytes() == original
+    assert report["reasons"] == ({"month_assumed": 2} if adjacent else {})
+    if adjacent:
+        assert [item["month"] for item in report["items"]] == ["2026-12"] * 2
+        return
+    replay.pages = [column_page((12, 270), (590, 270), (12, 982))]
+    for grow in (True, False):
+        replay.page = CHAT
+        replay.events.clear()
+        report = batch(replay, capsys)
+        assert report["bottom"] and report["seen"] == report["already_saved"] == 3
+        assert report["reasons"]["group_grew"] == 3
+        assert report["reasons"].get("first_already_saved", 0) == int(grow)
+        taps = ["stamp", "tap 295 1264", BACK] if grow else []
+        assert replay.events == ROUTE + taps + [SWIPE] * 3
+        book = redroid_run.Journal(batch_args())
+        assert [(r["text"], r["occurrence"]) for r in book.rows] == [
+            (right["text"], 1),
+            (left["text"], 1),
+            (left["text"], 2),
+        ]
+        assert all(r["review"] == "group_grew" and r["attempts"] == 1 for r in book.rows)
+    write_history(right, left, dict(book.rows[-1], occurrence=3))
+    with pytest.raises(redroid_run.Stop, match="conflict"):
+        redroid_run.Journal(batch_args())
+
+
+@pytest.mark.parametrize("adjacent", [False, True])
+def test_run_column_ordinal_priority(replay, capsys, adjacent):
+    replay.pages = [column_page((590, 270))]
+    right = historical_card(replay, capsys)
+    replay.pages = [column_page((12, 270), (590, 270))]
+    left = redroid_run.geometry(replay.pages[0]).cards[0]
+    failed = dict(right, status="failed", reason="size", sha256=None)
+    saved = dict(right, occurrence=2)
+    skipped = dict(right, text=left.text, status="skipped", reason="removed", sha256=None)
+    write_history(failed, saved, skipped)
+    replay.month = "This week" if adjacent else "2026-12"
+    report = batch(replay, capsys)
+    assert report["bottom"] and report["already_saved"] == report["skipped"] == 1
+    assert [i["card"] for i in report["items"] if i["reason"] == "removed"] == [
+        1 if adjacent else 2
+    ]
+    taps = [] if adjacent else ["stamp", "tap 295 552", BACK]
+    assert replay.events == ROUTE + taps + [SWIPE] * 3
+    first, second, third = redroid_run.Journal(batch_args()).rows
+    assert second == saved and third == skipped
+    assert first["text"] == right["text"] and first["attempts"] == (1 if adjacent else 2)
+
+
+@pytest.mark.parametrize("case", ["same_month", "adjacent", "three_firsts", "two_seconds"])
+def test_run_column_nontransitive(replay, capsys, case):
+    replay.pages = [column_page((12, 270))]
+    old = historical_card(replay, capsys)
+    adjacent = case == "adjacent"
+    replay.month = "This week" if adjacent else "2026-12"
+    replay.pages = [column_page((590, 270))]
+    [card] = redroid_run.geometry(replay.pages[0]).cards
+    low = dict(old, cover=[v - 10 for v in card.cover])
+    high = dict(old, text=card.text, cover=[v + 10 for v in card.cover])
+    if case == "three_firsts":
+        history = [dict(old, text=card.text, cover=card.cover), low, dict(high, text=old["text"])]
+    elif case == "two_seconds":
+        # Each 2 has just one similar predecessor, so both ordinals load.
+        history = [
+            dict(old, cover=[v - 20 for v in card.cover]),
+            dict(low, occurrence=2),
+            dict(old, cover=card.cover, occurrence=2),
+        ]
+    else:
+        history = [low, high]
+    write_history(*history)
+    assert redroid_run.Journal(batch_args()).rows == history
+    report = batch(replay, capsys, code=int(not adjacent))
+    if adjacent:
+        assert report["bottom"] and report["already_saved"] == 1 and len(rows()) == 3
+        assert replay.inputs == ROUTE + ["tap 873 552", BACK] + [SWIPE] * 3
+    else:
+        assert report["stop"] == "duplicate" and not report["bottom"] and not report["seen"]
+        assert rows() == history and replay.events == ROUTE
 
 
 @pytest.mark.parametrize("status", ["saved", "already_saved", "private", "expired", "removed"])
@@ -8761,6 +9274,31 @@ def test_run_same_text_swapped(replay, capsys, shades):
     replay.on_input = change
     assert batch(replay, capsys, code=1)["stop"] == "lost_overlap"
     assert replay.inputs == ROUTE + ["tap 295 552", BACK]
+
+
+@pytest.mark.parametrize("swap", [False, True])
+def test_run_column_swap(replay, capsys, swap):
+    replay.t.add()
+
+    def pair(left, right):
+        page = column_page((12, 270), (590, 270))
+        for x, shade in ((13, left), (590, right)):
+            paint(page, (x, 270, 565, 564, shade), (x + 130, 270, 100, 564, shade + 32))
+        return page
+
+    def change(action):
+        if action == BACK and swap:
+            replay.pages[0] = pair(65, 60)
+
+    replay.pages = [pair(60, 65)]
+    replay.on_input = change
+    report = batch(replay, capsys, code=int(swap))
+    if swap:
+        assert report["stop"] == "lost_overlap"
+        assert replay.inputs == ROUTE + ["tap 295 552", BACK]
+    else:
+        assert report["bottom"] and report["seen"] == 2
+        assert replay.inputs == ROUTE + ["tap 295 552", BACK, "tap 873 552", BACK] + [SWIPE] * 3
 
 
 def test_run_plain_only_overlap(replay, capsys):
