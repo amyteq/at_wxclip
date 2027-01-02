@@ -7737,20 +7737,29 @@ def test_run_short_new_card_after_swipe(replay, capsys):
     assert replay.inputs == ROUTE + ["tap 873 659", BACK, SWIPE]
 
 
-@pytest.mark.parametrize("x", [12, 590])
+@pytest.mark.parametrize("x,neighbor", [(12, 590), (590, 12)])
 @pytest.mark.parametrize("visible", [53, 595])
-def test_run_nearly_gray_partial(x, visible):
+@pytest.mark.parametrize("shade", [None, 30, 130])
+def test_run_nearly_gray_partial(x, neighbor, visible, shade):
     y = 1780 - visible
     page = gallery([(x, y - 712, 700, 65), (x, y, 914, 237)])
-    paint(page, (x, y, 566, visible, 237), (x + 200, y, 1, visible, 235))
-    _, card = redroid_run.geometry(page).cards
+    paint(page, (x, y, 566, visible, 237))
+    if shade is None:
+        paint(page, (x + 200, y, 1, visible, 235))
+    else:
+        paint(page, (x + 20, y + 20, 60, 30, shade), (neighbor, y, 566, visible, 100))
+    layout = redroid_run.geometry(page)
+    assert layout.fixed == 223 and not layout.labels
+    _, card = [c for c in layout.cards if c.x == x]
     assert (card.y, card.end) == (y, 1780) and not card.complete
     assert not card.text and not card.other_text and card.cover is None
 
 
 @pytest.mark.parametrize("x,neighbor", [(12, 590), (590, 12)])
-@pytest.mark.parametrize("visible", [1, 49, 50, 53, 595, 685])
-def test_run_light_cover_scroll(replay, capsys, x, neighbor, visible):
+@pytest.mark.parametrize(
+    "visible,badge", [(n, False) for n in (1, 49, 50, 53, 595, 685)] + [(53, True)]
+)
+def test_run_light_cover_scroll(replay, capsys, x, neighbor, visible, badge):
     y = 1780 - visible
     document = visible == 685
     # Keep a textured neighbor across every swipe, including the stationary bottom.
@@ -7763,7 +7772,9 @@ def test_run_light_cover_scroll(replay, capsys, x, neighbor, visible):
         whole = 520
     cards.append((x, y, 914, 210 if document else 237))
     replay.pages = []
-    for dy in range(0, whole + 521, 520):
+    # Leave the badge visible when the top of its card scrolls out of view.
+    last = y - 247 if badge else whole + 520
+    for dy in [*range(0, whole + 1, 520), last]:
         page = gallery([(c, a - dy, h, v) for c, a, h, v in cards])
         start = y - dy
         if document:
@@ -7774,6 +7785,8 @@ def test_run_light_cover_scroll(replay, capsys, x, neighbor, visible):
         else:
             top = max(254, start)
             paint(page, (x, top, 566, min(1780, start + 778) - top, 237))
+            if badge:
+                paint(page, (x + 20, start + 20, 60, 30, 30))
         replay.pages.append(page)
     replay.t.add()
     for fresh in (True, False):
@@ -7788,7 +7801,7 @@ def test_run_light_cover_scroll(replay, capsys, x, neighbor, visible):
             tap = f"tap {x + 283} {y - whole + 389}"
             assert replay.inputs.count(tap) == 1
             assert replay.inputs[: replay.inputs.index(tap)].count(SWIPE) == whole // 520
-            if not document:
+            if not document and not badge:
                 assert sum(r["cover"] == [237] * 128 for r in rows()) == 1
             original = BOOK.read_bytes()
         else:
@@ -7814,12 +7827,15 @@ def test_run_gray_common_top(replay, capsys, x, month):
     assert row["card_date"] == ("2024-01-01" if month else "2024-02-01")
 
 
-@pytest.mark.parametrize("case", ["author", "gap11", "gap236", "panel", "13", "700"])
-def test_run_light_layout_guards(replay, capsys, case):
-    cards = [(12, 270, 700, 65)]
+@pytest.mark.parametrize(
+    "case,x",
+    [(case, 12) for case in ("author", "gap11", "gap236", "panel", "13", "700")] + [("panel", 590)],
+)
+def test_run_light_layout_guards(replay, capsys, case, x):
+    cards = [(x, 270, 700, 65)]
     if case in ("gap11", "gap236", "panel"):
         y = {"gap11": 981, "gap236": 982, "panel": 1040}[case]
-        cards.append((12, y, 700, 120))
+        cards.append((x, y, 700, 120))
     page = gallery(cards, [1000] if case == "panel" else [])
     reason = "card_layout"
     if case == "author":
@@ -7827,7 +7843,7 @@ def test_run_light_layout_guards(replay, capsys, case):
     elif case == "gap236":
         paint(page, (215, 974, 1, 1, 236))
     elif case == "panel":
-        paint(page, (12, 834, 566, 136, 65))
+        paint(page, (x, 834, 566, 136, 65))
     elif case in ("13", "700"):
         paint(page, (587, 254, 1, int(case), 255))
         reason = "column_gap"
@@ -8774,23 +8790,36 @@ def test_run_column_ordinal_priority(replay, capsys, adjacent):
     assert first["text"] == right["text"] and first["attempts"] == (1 if adjacent else 2)
 
 
-@pytest.mark.parametrize("adjacent", [False, True])
-def test_run_column_nontransitive(replay, capsys, adjacent):
+@pytest.mark.parametrize("case", ["same_month", "adjacent", "three_firsts", "two_seconds"])
+def test_run_column_nontransitive(replay, capsys, case):
     replay.pages = [column_page((12, 270))]
     old = historical_card(replay, capsys)
+    adjacent = case == "adjacent"
     replay.month = "This week" if adjacent else "2026-12"
     replay.pages = [column_page((590, 270))]
     [card] = redroid_run.geometry(replay.pages[0]).cards
     low = dict(old, cover=[v - 10 for v in card.cover])
     high = dict(old, text=card.text, cover=[v + 10 for v in card.cover])
-    write_history(low, high)
+    if case == "three_firsts":
+        history = [dict(old, text=card.text, cover=card.cover), low, dict(high, text=old["text"])]
+    elif case == "two_seconds":
+        # Each 2 has just one similar predecessor, so both ordinals load.
+        history = [
+            dict(old, cover=[v - 20 for v in card.cover]),
+            dict(low, occurrence=2),
+            dict(old, cover=card.cover, occurrence=2),
+        ]
+    else:
+        history = [low, high]
+    write_history(*history)
+    assert redroid_run.Journal(batch_args()).rows == history
     report = batch(replay, capsys, code=int(not adjacent))
     if adjacent:
         assert report["bottom"] and report["already_saved"] == 1 and len(rows()) == 3
         assert replay.inputs == ROUTE + ["tap 873 552", BACK] + [SWIPE] * 3
     else:
         assert report["stop"] == "duplicate" and not report["bottom"] and not report["seen"]
-        assert rows() == [low, high] and replay.events == ROUTE
+        assert rows() == history and replay.events == ROUTE
 
 
 @pytest.mark.parametrize("status", ["saved", "already_saved", "private", "expired", "removed"])
@@ -9245,6 +9274,31 @@ def test_run_same_text_swapped(replay, capsys, shades):
     replay.on_input = change
     assert batch(replay, capsys, code=1)["stop"] == "lost_overlap"
     assert replay.inputs == ROUTE + ["tap 295 552", BACK]
+
+
+@pytest.mark.parametrize("swap", [False, True])
+def test_run_column_swap(replay, capsys, swap):
+    replay.t.add()
+
+    def pair(left, right):
+        page = column_page((12, 270), (590, 270))
+        for x, shade in ((13, left), (590, right)):
+            paint(page, (x, 270, 565, 564, shade), (x + 130, 270, 100, 564, shade + 32))
+        return page
+
+    def change(action):
+        if action == BACK and swap:
+            replay.pages[0] = pair(65, 60)
+
+    replay.pages = [pair(60, 65)]
+    replay.on_input = change
+    report = batch(replay, capsys, code=int(swap))
+    if swap:
+        assert report["stop"] == "lost_overlap"
+        assert replay.inputs == ROUTE + ["tap 295 552", BACK]
+    else:
+        assert report["bottom"] and report["seen"] == 2
+        assert replay.inputs == ROUTE + ["tap 295 552", BACK, "tap 873 552", BACK] + [SWIPE] * 3
 
 
 def test_run_plain_only_overlap(replay, capsys):

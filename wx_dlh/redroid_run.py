@@ -718,7 +718,12 @@ class Gallery:
             # A closer match across positions can reveal a swap despite identical text.
             change = distance(a.cover, b.cover)
             for c, d in pairs:
-                if c.complete and d.complete and a.text == c.text and a.plain == d.plain:
+                if (
+                    c.complete
+                    and d.complete
+                    and a.text in (c.text, c.other_text)
+                    and a.plain == d.plain
+                ):
                     moved = distance(a.cover, d.cover)
                     require(moved >= min(change, distance(c.cover, d.cover)), "lost_overlap")
         return dy, pairs
@@ -759,8 +764,10 @@ def column_segments(gray, x, ink, top):
         if x == 12 and (occupied or ink[y - top]):
             # Without a preceding title panel, dark pixels along the left edge
             # of a mostly gray cover are still part of the card.
-            beside = gray.startswith(beside_label, y * WIDTH + 165) and (
-                end == TOP or title_panel(gray, x, end)
+            beside = (
+                gray.startswith(beside_label, y * WIDTH + 165)
+                and gray_row(gray, 590, y)
+                and (end == TOP or title_panel(gray, x, end))
             )
             ink[y - top] = ink[y - top] and beside
             occupied = occupied and not beside
