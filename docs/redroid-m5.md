@@ -511,7 +511,7 @@ scripts/redroid-m5/night.sh "$vm" "$until" --opened-elsewhere 40
 
 在第 9 节同一个 `WX_DLH_CAPTURE_DIR`（默认 `captures/`）内，`.redroid-run.jsonl` 每个卡位一行，目录要求本人所有且权限为 `0700`，文件为 `0600`。已有权限不合或发现链接会停止，不会更改权限。记录含会话与文字掩模摘要、封面灰度小图、同月出现序号及保存结果。卡片标题、作者只用于本地单卡登记，OCR 可能有误。
 
-共享记录在 `$XDG_CONFIG_HOME/wx-dlh/redroid/openings.json`。命令只看进程环境里的 `XDG_CONFIG_HOME`，请用绝对路径。未设置或为空时用 `~/.config/wx-dlh/redroid/openings.json`，库里的 `.env` 不改变这个位置。`redroid/` 专用目录必须在库外，权限为 `0700`。文件必须是单链接普通文件，权限为 `0600`。两者都要本人所有，不能是符号链接。
+共享记录在 `$XDG_CONFIG_HOME/wx-dlh/redroid/openings.json`。命令只看进程环境里的 `XDG_CONFIG_HOME`，请用绝对路径。未设置或为空时用 `~/.config/wx-dlh/redroid/openings.json`，库里的 `.env` 不改变这个位置。`redroid/` 专用目录必须在库外，权限为 `0700`。文件必须是单链接普通文件，权限为 `0600`。两者都要本人所有，不能是符号链接。配置根（默认 `~/.config`）和其中的 `wx-dlh/` 也不能是符号链接。
 
 文件只记一晚的起始日期 `night`、各库次数 `libraries` 和外部次数 `elsewhere`。库用解析后的存放目录绝对路径的 SHA-256 摘要标识，相对和绝对写法指向同一目录就共用一项。没有补登和当晚进度时，上一晚的文件留到新晚首次预记才替换。
 

@@ -263,9 +263,11 @@ class Openings:
             self.elsewhere = max(self.elsewhere, args.opened_elsewhere)
             self.write()
         else:
-            # Navigation itself sends input. Test creation without replacing a stale file.
-            with NamedTemporaryFile(dir=directory):
-                pass
+            # Navigation sends input. Test writes without replacing an expired record.
+            with NamedTemporaryFile(dir=directory) as probe:
+                probe.write(b"\0")
+                probe.flush()
+                os.fsync(probe.fileno())
 
     def load(self):
         try:

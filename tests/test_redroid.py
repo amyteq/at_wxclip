@@ -6320,9 +6320,41 @@ def test_openings_noon(replay, capsys, restart):
     assert rows()[0]["night"] == "2029-01-02" and rows()[0]["night_count"] == 1
 
 
-@pytest.mark.parametrize("after", ["shared", "journal", "neither"])
-def test_openings_write_order(replay, capsys, monkeypatch, after):
+@pytest.mark.parametrize("opened", [0, 1])
+def test_openings_clock_rollback(replay, capsys, monkeypatch, opened):
     replay.t.add()
+    replay.pages = [gallery([(12, 270, 700, 60), (590, 270, 700, 90)])]
+    replay.epoch = datetime(2029, 1, 2, 11, 59).timestamp()
+    path = seed_openings({"b" * 64: 50}, elsewhere=100)
+    before = None
+    reserve = redroid_run.Journal.reserve
+
+    def advance(action):
+        if action == ROUTE[-1]:
+            replay.epoch += 60
+
+    def rewind(book, row, limit):
+        nonlocal before
+        if replay.inputs.count(BACK) == opened:
+            assert book.openings.window == "2029-01-02"
+            before = path.read_bytes()
+            replay.epoch -= 3600
+        reserve(book, row, limit)
+
+    replay.on_input = advance
+    monkeypatch.setattr(redroid_run.Journal, "reserve", rewind)
+    assert batch(replay, capsys, "--count", "153", code=1)["stop"] == "conflict"
+    assert replay.inputs == ROUTE + ["tap 295 552", BACK] * opened
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    "after,noon", [("shared", False), ("journal", False), ("neither", False), ("journal", True)]
+)
+def test_openings_write_order(replay, capsys, monkeypatch, after, noon):
+    replay.t.add()
+    if noon:
+        replay.epoch = datetime(2029, 1, 2, 11, 59).timestamp()
     path = openings_path()
     replace_file = os.replace
     events = []
@@ -6332,6 +6364,8 @@ def test_openings_write_order(replay, capsys, monkeypatch, after):
         if dest == path:
             assert json.loads(path.read_bytes())["libraries"] == {library_key(): 1}
             events.append("shared")
+            if noon:
+                replay.epoch += 60
         elif dest == BOOK.absolute() and rows()[0]["status"] == "opening":
             events.append("journal")
         else:
@@ -6355,6 +6389,10 @@ def test_openings_write_order(replay, capsys, monkeypatch, after):
         assert not BOOK.exists()
     else:
         assert rows()[0]["night_count"] == 1
+        assert rows()[0]["night"] == json.loads(path.read_bytes())["night"] == "2029-01-01"
+    if noon:
+        assert redroid_run.night() == "2029-01-02"
+        return
     replay.page = CHAT
     replay.inputs.clear()
     assert batch(replay, capsys, "--count", "1")["stop"] == "count"
@@ -6498,12 +6536,22 @@ def test_openings_hard_link(replay, capsys):
     assert not replay.inputs and path.read_bytes() == before and path.stat().st_nlink == 2
 
 
-@pytest.mark.parametrize("case", ["relative", "same", "inside", "resolved"])
+@pytest.mark.parametrize(
+    "case", ["relative", "same", "inside", "resolved", "config_link", "home_link"]
+)
 def test_openings_location(replay, capsys, tmp_path, monkeypatch, case):
+    target = None
     if case == "relative":
         monkeypatch.setenv("XDG_CONFIG_HOME", "relative")
     elif case == "same":
         monkeypatch.setenv("WX_DLH_CAPTURE_DIR", str(openings_path().parent))
+    elif case in ("config_link", "home_link"):
+        root = Path(os.environ["XDG_CONFIG_HOME"])
+        link = root if case == "config_link" else root / "wx-dlh"
+        link.parent.mkdir(exist_ok=True)
+        target = tmp_path / "target"
+        target.mkdir()
+        link.symlink_to(target, target_is_directory=True)
     else:
         root = tmp_path / "store"
         if case == "resolved":
@@ -6514,10 +6562,22 @@ def test_openings_location(replay, capsys, tmp_path, monkeypatch, case):
         monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "store/capture/config"))
     assert batch(replay, capsys, "--opened-elsewhere", "2", code=1)["stop"] == "unsafe_path"
     assert not replay.inputs and not openings_path().exists()
+    if target is not None:
+        assert not list(target.iterdir())
 
 
-@pytest.mark.parametrize("failure", ["directory", "write", "fsync", "replace"])
-def test_openings_startup_io(replay, capsys, monkeypatch, failure):
+@pytest.mark.parametrize(
+    "failure,elsewhere",
+    [
+        ("directory", None),
+        ("write", None),
+        ("fsync", None),
+        ("write", "2"),
+        ("fsync", "2"),
+        ("replace", "2"),
+    ],
+)
+def test_openings_startup_io(replay, capsys, monkeypatch, failure, elsewhere):
     path = seed_openings({}, elsewhere=1)
     original = path.read_bytes()
     temporary = redroid_run.NamedTemporaryFile
@@ -6537,7 +6597,7 @@ def test_openings_startup_io(replay, capsys, monkeypatch, failure):
         monkeypatch.setattr(redroid_run, "NamedTemporaryFile", faulty_temp)
     else:
         monkeypatch.setattr(os, failure, fail)
-    options = [] if failure == "directory" else ["--opened-elsewhere", "2"]
+    options = ["--opened-elsewhere", elsewhere] if elsewhere else []
     assert batch(replay, capsys, *options, code=1)["stop"] == "tool_error"
     assert not replay.inputs and path.read_bytes() == original
     assert list(path.parent.iterdir()) == [path] and not BOOK.exists()
